@@ -48,6 +48,11 @@ shellcheck and typos. `ci` is the one check to require. `ci/tools.txt` and `ci/t
 lock-rules, released binaries that `scripts/pinned-binary.sh` downloads and checks; they are copied from the
 template, so a bump is made there and copied out, never here.
 
+## Releasing
+
+The CLI releases like every tinkworks tool: [RELEASING.md](RELEASING.md). The backends release separately, per
+toolchain, from `.github/workflows/backends.yml`.
+
 ## Main is red
 
 The run summary lists the merges it covers. Run the failed test alone at a commit in that range
