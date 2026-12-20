@@ -303,11 +303,32 @@ fn newest_published(rustc: &Rustc, base: &str, home: &Path) -> Result<String, Fa
     let part = scratch.join("SHA256SUMS");
     let newest = plan::newest_build(|n| {
         let tag = rustc.build_tag(n).unwrap_or_default();
-        fetch(&format!("{base}/{tag}/SHA256SUMS"), &part).is_ok()
+        exists(&format!("{base}/{tag}/SHA256SUMS"), &part)
     });
     let _ = fs::remove_dir_all(&scratch);
-    let tag = newest.and_then(|n| rustc.build_tag(n));
+    let tag = newest?.and_then(|n| rustc.build_tag(n));
     tag.ok_or_else(|| Fail(NO_BACKEND, format!("no release has a backend for rustc {} ({})", rustc.release, rustc.host)))
+}
+
+/// Whether `url` exists: a 404 (or a missing `file://`) is `Ok(false)`, and says nothing. Any other failure, such as a
+/// 503, is an error, so an outage never passes for "that build isn't there" and installs an older one.
+fn exists(url: &str, part: &Path) -> Result<bool, String> {
+    let out = Command::new("curl")
+        .args(["-sL", "--retry", "3", "-o"])
+        .arg(part)
+        .args(["-w", "%{http_code}"])
+        .arg(url)
+        .output()
+        .map_err(|e| format!("can't run curl: {e}"))?;
+    let _ = fs::remove_file(part);
+    let code = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    match (out.status.code(), code.as_str()) {
+        (Some(0), "404") | (Some(37), _) => Ok(false),
+        // 000 is what curl reports for a `file://` it read.
+        (Some(0), c) if c == "000" || c.starts_with('2') => Ok(true),
+        (Some(0), c) => Err(format!("{url}: HTTP {c}")),
+        (status, _) => Err(format!("{url}: curl {status:?}: {}", String::from_utf8_lossy(&out.stderr).trim())),
+    }
 }
 
 /// Downloads `url` to `part` with curl and returns its bytes; `part` is left for the caller to rename.

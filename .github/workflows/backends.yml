@@ -20,9 +20,6 @@ on:
         description: "Build and test, then print the release that would be published, and publish nothing"
         type: boolean
         default: false
-      build:
-        description: "Publish as this build number (default: the next). Fails if that release is published"
-        type: string
 
 concurrency:
   group: backends
@@ -120,7 +117,6 @@ jobs:
       - name: Publish a new rustc-${{ matrix.toolchain }} build
         env:
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
-          BUILD: ${{ inputs.build }}
         run: |
           set -euo pipefail
           cat dist/SHA256SUMS.* | sort -k2 >dist/SHA256SUMS

@@ -83,21 +83,25 @@ impl Rustc {
 }
 
 /// The newest build in a run of builds 1, 2, 3, ... that exist (`exists(n)`), found by doubling and then halving, so
-/// a long history costs a few requests. Builds are published in order with no gap; `None` when not even build 1 is.
-pub(crate) fn newest_build(mut exists: impl FnMut(u32) -> bool) -> Option<u32> {
-    if !exists(1) {
-        return None;
+/// a long history costs a few requests. Builds are published in order with no gap (the publish script numbers
+/// them as the newest plus one); `Ok(None)` when not even build 1 is, and the first error from `exists` is the error.
+pub(crate) fn newest_build<E>(mut exists: impl FnMut(u32) -> Result<bool, E>) -> Result<Option<u32>, E> {
+    if !exists(1)? {
+        return Ok(None);
     }
-    let (mut have, mut missing) = (1, 2);
-    while exists(missing) {
+    let (mut have, mut missing) = (1u32, 2u32);
+    while exists(missing)? {
         have = missing;
-        missing = missing.checked_mul(2)?;
+        match missing.checked_mul(2) {
+            Some(m) => missing = m,
+            None => return Ok(Some(have)),
+        }
     }
     while missing - have > 1 {
         let mid = have + (missing - have) / 2;
-        if exists(mid) { have = mid } else { missing = mid }
+        if exists(mid)? { have = mid } else { missing = mid }
     }
-    Some(have)
+    Ok(Some(have))
 }
 
 /// The file `cg_clif`'s build produces on `host`.
@@ -231,18 +235,25 @@ mod tests {
 
     #[test]
     fn the_newest_build_is_found_in_few_requests() {
-        assert_eq!(newest_build(|_| false), None);
+        assert_eq!(newest_build(|_| Ok::<_, String>(false)), Ok(None));
         for newest in [1, 2, 3, 4, 5, 8, 9, 100] {
             let mut asked = 0;
             assert_eq!(
                 newest_build(|n| {
                     asked += 1;
-                    n <= newest
+                    Ok::<_, String>(n <= newest)
                 }),
-                Some(newest)
+                Ok(Some(newest))
             );
             assert!(asked <= 16, "{asked} requests for {newest}");
         }
+    }
+
+    #[test]
+    fn the_newest_build_stops_at_an_error_and_at_the_top_of_the_range() {
+        assert_eq!(newest_build(|n| if n >= 3 { Err("503") } else { Ok(true) }), Err("503"));
+        // Everything exists: it stops at u32's limit instead of overflowing.
+        assert_eq!(newest_build(|_| Ok::<_, ()>(true)), Ok(Some(1 << 31)));
     }
 
     #[test]

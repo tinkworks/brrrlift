@@ -83,15 +83,19 @@ and no run uploads over an existing one:
 | `rustc-1.100.1` | the first build of 1.100.1's backend |
 | `rustc-1.100.1-2`, `-3`, ... | each rebuild, in order |
 
-`rustc-1.99.1` and `rustc-1.100.1` were replaced in place on 2026-12-20, so the files they hold now are not the ones
-published first; they are the first builds from here on and will not change again. Every brrrlift already out reads
-`rustc-<version>` and keeps working. A new one takes the newest build, so a rebuild reaches `brrrlift install` and
-nothing that pinned a tag.
+`rustc-1.99.1` and `rustc-1.100.1` were replaced in place on 2026-12-20, and they can be again: re-running an old
+`Backends` run, or dispatching from an old branch, uses that run's own workflow file, which uploads over the files. Only
+builds `-2` and up are made by the workflow that never replaces a file, so **pin those**. The first release of this
+change publishes `rustc-<version>-2`. Every brrrlift already out reads `rustc-<version>` and keeps working. A new one
+takes the newest build, so a rebuild reaches `brrrlift install` and nothing that pinned a tag.
+
+Build numbers are the newest published release or git tag plus one: there is no input to name one, so no number is
+skipped or reused, even after a release is deleted.
 
 A release is a draft until all its files and its `SHA256SUMS` are uploaded, and only then published, so a run that
 stops half way leaves a draft: downloads can't see it, `brrrlift install` doesn't offer it, and the next run replaces
 that draft. To see what a run would publish, run the workflow with `dry_run`: it builds and tests everything and
-prints the tag and the files, and creates nothing. Publishing a build that exists (`build: 1`) fails.
+prints the tag and the files, and creates nothing.
 
 ### Pin a file
 
@@ -106,7 +110,7 @@ curl -fsSL -o backend.so "$url" && echo "<sha256>  backend.so" | sha256sum -c -
 brrrlift install --tag "$tag"    # or let brrrlift fetch and check it, then `brrrlift cargo --tag "$tag" ...`
 ```
 
-Pin the tag, never "the newest": a pin that follows `rustc-<version>` alone gets the first build, which is also fixed.
+Pin a tag `-2` or later, never "the newest": a pin that follows `rustc-<version>` alone gets build 1, which can still be replaced as above.
 
 ### Immutable releases (the owner's step)
 

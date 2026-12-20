@@ -47,8 +47,13 @@ mod unix {
         }
 
         fn run(&self, args: &[&str]) -> Output {
+            self.run_with_path(args, &std::env::var("PATH").unwrap())
+        }
+
+        fn run_with_path(&self, args: &[&str], path: &str) -> Output {
             Command::new(env!("CARGO_BIN_EXE_brrrlift"))
                 .args(args)
+                .env("PATH", path)
                 .env("RUSTC", self.dir.join("rustc"))
                 .env("CARGO", self.dir.join("cargo"))
                 .env("BRRRLIFT_HOME", self.dir.join("home"))
@@ -191,6 +196,32 @@ mod unix {
     }
 
     #[test]
+    fn a_failed_request_is_an_error_not_a_missing_build() {
+        // A curl that answers 503 for build 3's SHA256SUMS: build 2 must not be installed in its place.
+        let w = World::new("outage", "1.99.1");
+        builds(&w, 3);
+        fs::create_dir_all(w.dir.join("bin")).unwrap();
+        script(
+            &w.dir.join("bin/curl"),
+            "#!/bin/sh\ncase \"$*\" in *-3/SHA256SUMS*) printf 503; exit 0 ;; esac\nexec /usr/bin/curl \"$@\"\n",
+        );
+        let path = format!("{}:{}", w.dir.join("bin").display(), std::env::var("PATH").unwrap());
+        let out = w.run_with_path(&["install"], &path);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("HTTP 503"), "{}", text(&out.stderr));
+        assert!(!w.installed_from("rustc-1.99.1-2").exists() && !w.installed_from("rustc-1.99.1-3").exists());
+    }
+
+    #[test]
+    fn a_normal_install_prints_nothing_about_the_build_it_did_not_find() {
+        let w = World::new("quiet", "1.99.1");
+        builds(&w, 2);
+        let out = w.run(&["install"]);
+        assert!(out.status.success());
+        assert_eq!(text(&out.stderr), "", "the probe past the newest build is not a failure");
+    }
+
+    #[test]
     fn a_wrong_sum_installs_nothing() {
         let w = World::new("wrong_sum", "1.99.1");
         w.release(b"tampered", &"0".repeat(64));
@@ -236,6 +267,9 @@ mod unix {
             fs::create_dir_all(dir.join("bin")).unwrap();
             fs::create_dir_all(dir.join("dist")).unwrap();
             fs::write(dir.join("listing"), existing).unwrap();
+            fs::write(dir.join("tags"), "").unwrap();
+            fs::write(dir.join("draft_ids"), "").unwrap();
+            fs::write(dir.join("is_draft"), "true\n").unwrap();
             for file in ["a.so", "b.dylib", "SHA256SUMS"] {
                 fs::write(dir.join("dist").join(file), file).unwrap();
             }
@@ -246,6 +280,9 @@ mod unix {
                      case \"$1 $2\" in\n\
                      'release list') cat {d}/listing ;;\n\
                      'release view') echo {n} ;;\n\
+                     'api repos/o/n/git/matching-refs/tags/'*) cat {d}/tags ;;\n\
+                     'api repos/o/n/releases') cat {d}/draft_ids ;;\n\
+                     'api repos/o/n/releases/'*) cat {d}/is_draft ;;\n\
                      esac\n",
                     d = dir.display(),
                     n = 3,
@@ -260,6 +297,7 @@ mod unix {
                 .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/publish-backends.sh"))
                 .args([toolchain, &self.dir.join("dist").display().to_string()])
                 .env("PATH", path)
+                .env("GH_REPO", "o/n")
                 .envs(extra.iter().copied())
                 .output()
                 .unwrap()
@@ -278,7 +316,7 @@ mod unix {
         let out = p.run("1.100.1", &[]);
         assert!(out.status.success(), "{}{}", text(&out.stderr), text(&out.stdout));
         let calls = p.calls();
-        let lines: Vec<&str> = calls.lines().filter(|l| !l.starts_with("release list")).collect();
+        let lines: Vec<&str> = calls.lines().filter(|l| !l.starts_with("release list") && !l.starts_with("api repos/o/n/git")).collect();
         assert!(lines[0].starts_with("release create rustc-1.100.1-3 --draft"), "{calls}");
         assert!(lines[1].starts_with("release upload rustc-1.100.1-3 ") && lines[1].contains("SHA256SUMS"), "{calls}");
         assert_eq!(lines.last().copied(), Some("release edit rustc-1.100.1-3 --draft=false"), "{calls}");
@@ -293,23 +331,50 @@ mod unix {
     }
 
     #[test]
-    fn a_published_release_is_never_published_again() {
+    fn there_is_no_way_to_name_a_build() {
+        // BUILD is ignored: the number is always the newest plus one, so no published release is ever the target.
         let p = Publisher::new("publish_again", LISTING);
-        for build in ["1", "2"] {
-            let out = p.run("1.100.1", &[("BUILD", build)]);
-            assert_eq!(out.status.code(), Some(1), "build {build}");
-            assert!(text(&out.stdout).contains("is published"), "{}", text(&out.stdout));
-        }
-        assert!(!p.calls().contains("release create") && !p.calls().contains("upload"), "{}", p.calls());
+        assert!(p.run("1.100.1", &[("BUILD", "1")]).status.success());
+        assert!(p.calls().contains("release create rustc-1.100.1-3 --draft"), "{}", p.calls());
+        assert!(!p.calls().contains("release create rustc-1.100.1 "), "{}", p.calls());
     }
 
     #[test]
-    fn a_draft_left_by_a_stopped_run_is_replaced_not_offered() {
+    fn a_gap_or_a_huge_number_cannot_be_made() {
+        // Builds 1 and 5 exist, so the next is 6 and never 2; a 20-digit tag is not a build of this toolchain.
+        let p = Publisher::new("publish_gap", "rustc-1.100.1 false\nrustc-1.100.1-5 false\nrustc-1.100.1-99999999999999999999 false\n");
+        assert!(p.run("1.100.1", &[]).status.success());
+        assert!(p.calls().contains("release create rustc-1.100.1-6 --draft"), "{}", p.calls());
+    }
+
+    #[test]
+    fn a_number_is_not_free_again_after_its_release_is_deleted() {
+        let p = Publisher::new("publish_tags", "rustc-1.100.1 false\n");
+        fs::write(p.dir.join("tags"), "rustc-1.100.1 false\nrustc-1.100.1-2 false\n").unwrap();
+        assert!(p.run("1.100.1", &[]).status.success());
+        assert!(p.calls().contains("release create rustc-1.100.1-3 --draft"), "{}", p.calls());
+    }
+
+    #[test]
+    fn a_draft_left_by_a_stopped_run_is_replaced_by_its_id_not_offered() {
         let p = Publisher::new("publish_stale_draft", "rustc-1.100.1 false\nrustc-1.100.1-2 true\n");
+        fs::write(p.dir.join("draft_ids"), "77\n").unwrap();
         assert!(p.run("1.100.1", &[]).status.success());
         let calls = p.calls();
         let at = |what: &str| calls.find(what).unwrap_or_else(|| panic!("{what} in {calls}"));
-        assert!(at("release delete rustc-1.100.1-2 --yes") < at("release create rustc-1.100.1-2 --draft"), "{calls}");
+        assert!(at("api repos/o/n/releases/77 --jq .draft") < at("api --method DELETE repos/o/n/releases/77"), "{calls}");
+        assert!(at("api --method DELETE repos/o/n/releases/77") < at("release create rustc-1.100.1-2 --draft"), "{calls}");
+        assert!(!calls.contains("release delete"), "{calls}");
+    }
+
+    #[test]
+    fn a_release_that_turned_out_published_is_not_deleted() {
+        let p = Publisher::new("publish_not_draft", "rustc-1.100.1 false\nrustc-1.100.1-2 true\n");
+        fs::write(p.dir.join("draft_ids"), "77\n").unwrap();
+        fs::write(p.dir.join("is_draft"), "false\n").unwrap();
+        let out = p.run("1.100.1", &[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(!p.calls().contains("DELETE") && !p.calls().contains("release create"), "{}", p.calls());
     }
 
     #[test]
@@ -328,7 +393,7 @@ mod unix {
         let out = p.run("1.100.1", &[("DRY_RUN", "true")]);
         assert!(out.status.success(), "{}", text(&out.stderr));
         assert!(text(&out.stdout).contains("release rustc-1.100.1-3"), "{}", text(&out.stdout));
-        assert_eq!(p.calls().lines().count(), 1, "only the listing: {}", p.calls());
+        assert_eq!(p.calls().lines().count(), 2, "only the two listings: {}", p.calls());
     }
 
     #[test]
@@ -338,6 +403,11 @@ mod unix {
         for text in [workflow, script] {
             let code: String = text.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<Vec<_>>().join("\n");
             assert!(!code.contains("--clobber"), "a published file must never be uploaded over");
+            assert!(!code.contains("delete-asset") && !code.contains("release delete"), "a release or a file is never deleted by name");
+            // The one delete is a draft's, by id, right after the script checked it is a draft.
+            for line in code.lines().filter(|l| l.to_lowercase().contains("delete")) {
+                assert!(line.contains("--method DELETE") && line.contains("releases/$id"), "{line}");
+            }
         }
     }
 }
