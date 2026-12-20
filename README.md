@@ -1,3 +1,85 @@
 # brrrlift
 
 Builds and installs upstream's Cranelift codegen backend for each pinned Rust toolchain, and runs cargo with it.
+
+Upstream's backend, [`rustc_codegen_cranelift`](https://github.com/rust-lang/rustc_codegen_cranelift), ships
+only as a nightly rustup component. brrrlift builds it from the exact rust-lang/rust commit your pinned stable
+compiler was built from, links it against that compiler's `rustc-dev`, and loads it into that compiler. No fork,
+no patches: the source is upstream's, at the commit `rustc -vV` names.
+
+## What it buys
+
+Measured on simee (`auto-mobile-oss/simee` at `5a0a56b9c992`, 52 crates, 4 vCPU Xeon VM, median of 3, fresh
+target dir each, 2026-12-19; method and every run in tinkworks/mek's `docs/brrrlift.md`,
+[mek#359](https://github.com/tinkworks/mek/issues/359)):
+
+| Step | LLVM | Cranelift |
+| --- | --- | --- |
+| Clean `cargo build --workspace` | 195.9 s | 144.0 s (-26.5%) |
+| First `cargo nextest run --no-run` | 344.2 s | 251.9 s (-26.8%) |
+| One-line change, rebuild | 6.9 to 25.4 s | within noise |
+| `cargo check`, clippy | unchanged: no code is generated | |
+
+It pays where much code is generated: cold builds and first test builds. Not the incremental loop.
+
+## Use
+
+```bash
+cargo install --git https://github.com/tinkworks/brrrlift
+cd your-repo                       # its rust-toolchain.toml picks the compiler
+brrrlift install                   # prebuilt backend for a stable toolchain, SHA-256 checked
+brrrlift build                     # or build it here from source (needs git; ~2.5 min on 4 vCPU)
+brrrlift cargo build --workspace   # cargo, with every rustc call on Cranelift
+brrrlift cargo nextest run
+```
+
+```console
+$ brrrlift build
+/home/u/.cache/brrrlift/1.99.1-58cf8f9c3/x86_64-unknown-linux-gnu/librustc_codegen_cranelift.so
+$ brrrlift cargo build --workspace
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 25s
+$ readelf -p .comment target/brrrlift/debug/simee | grep cranelift
+  [    2e]  rustc version 1.99.1 (58cf8f9c3 2026-10-13) with cranelift 0.134.0
+```
+
+| Command | |
+| --- | --- |
+| `brrrlift build [--toolchain T] [--out DIR]` | fetches only `compiler/rustc_codegen_cranelift` at the compiler's commit (about 10 MB, a second), adds `rustc-dev` and `llvm-tools`, builds it, compiles and runs a smoke program with it, installs it. `--out` also writes the release asset and its `SHA256SUMS` line |
+| `brrrlift install [--toolchain T]` | downloads release `rustc-<version>` from this repository, checks the SHA-256, installs it |
+| `brrrlift path` | the installed backend for this directory's compiler |
+| `brrrlift env` | the `NAME=value` environment that makes cargo use it, for CI and other tools |
+| `brrrlift cargo ARGS...` | runs cargo with that environment |
+
+How `cargo` uses it: brrrlift sets itself as `RUSTC_WRAPPER` and adds `-Zcodegen-backend=<backend>` to each rustc
+call, with `RUSTC_BOOTSTRAP=1` for rustc only (cargo and build scripts still see a stable compiler). A
+`RUSTC_WRAPPER` you already had (sccache) still runs, inside it. Your `RUSTFLAGS` and `.cargo/config.toml`
+rustflags are untouched. Output goes to `target/brrrlift` unless `CARGO_TARGET_DIR` is set, so switching between
+LLVM and Cranelift never rebuilds the other.
+
+Backends install under `$BRRRLIFT_HOME`, else `$XDG_CACHE_HOME/brrrlift`, else `~/.cache/brrrlift`, by release,
+commit and host. Releases: `$BRRRLIFT_RELEASES` (default this repository's GitHub releases).
+
+## Exit codes
+
+| Code | |
+| --- | --- |
+| 0 | done |
+| 1 | a step failed (rustup, git, the build, the smoke program, a SHA-256 mismatch) |
+| 2 | no backend for this compiler: none installed, no release has it, or it is not a stable release (`build` it) |
+| other | `brrrlift cargo` returns cargo's own code |
+
+## Releases
+
+[`toolchains.txt`](toolchains.txt) lists the stable toolchains with a published backend.
+`.github/workflows/backends.yml` builds each on x86_64 Linux, aarch64 Linux and Apple silicon macOS, compiles and
+tests a crate with it, and publishes release `rustc-<version>`. Add a line when a repository moves its pin.
+
+## Limits
+
+- **Unwinding**: code that catches a panic aborts instead (upstream
+  [issue 1567](https://github.com/rust-lang/rustc_codegen_cranelift/issues/1567)). On simee, 4 of 3769 tests in
+  three crates fail for this reason. Keep required checks and anything you ship on LLVM; use brrrlift for a
+  faster lane that isn't required.
+- `std::arch` SIMD intrinsics are partly supported upstream; inline asm and debuginfo are not tested here.
+- `opt-level` overrides do less: Cranelift's optimizer is not LLVM's.
+- Windows hosts: the names are there, the build has not been run.
