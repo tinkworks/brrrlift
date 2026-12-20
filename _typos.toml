@@ -4,3 +4,5 @@ locale = "en-us"
 [default.extend-words]
 # tinkworks/mek, the CI that consumes brrrlift.
 mek = "mek"
+# Windows' structured exception handling.
+SEH = "SEH"

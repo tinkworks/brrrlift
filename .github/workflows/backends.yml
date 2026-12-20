@@ -7,7 +7,8 @@ name: Backends
 on:
   push:
     branches: [main]
-    paths: [toolchains.txt, .github/workflows/backends.yml]
+    # What the backends are built from: the toolchains, brrrlift's build and its patches.
+    paths: [toolchains.txt, .github/workflows/backends.yml, src/**, patches/**, Cargo.lock]
   workflow_dispatch:
     inputs:
       toolchain:

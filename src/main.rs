@@ -2,10 +2,12 @@
 //!
 //! The decisions are in `plan.rs`; this file runs rustc, rustup, git, cargo and curl.
 
+mod patches;
 mod plan;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::{env, fs};
@@ -291,12 +293,24 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
         step("git", &mut git(&["checkout", "-q", "FETCH_HEAD"]))?;
     }
 
-    // cg_clif's own rust-toolchain.toml names a nightly; the toolchain asked for wins.
+    for (name, patch) in patches::PATCHES {
+        apply(&src, name, patch)?;
+    }
+
+    // cg_clif's own rust-toolchain.toml names a nightly; the toolchain asked for wins. `unwinding` is upstream's
+    // experimental panic=unwind support (off upstream only for its compile time, which simee's build didn't show);
+    // without it, code that catches a panic aborts. Windows' SEH has no support at all.
     let target = home.join("target").join(&rustc.commit);
+    let unwinding = plan::unwinds(&rustc.host);
+    let mut cargo = Command::new("cargo");
+    cargo.args(["build", "--release", "--locked"]);
+    if unwinding {
+        cargo.args(["--features", "unwinding"]);
+    }
     step(
         "cargo build",
-        Command::new("cargo")
-            .args(["build", "--release", "--locked", "--manifest-path"])
+        cargo
+            .arg("--manifest-path")
             .arg(src.join(CG_CLIF).join("Cargo.toml"))
             .env("RUSTUP_TOOLCHAIN", &toolchain)
             .env("RUSTC_BOOTSTRAP", "1")
@@ -310,7 +324,7 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
     let smoke = target.join("smoke");
     fs::create_dir_all(&smoke).map_err(|e| format!("{}: {e}", smoke.display()))?;
     let hello = smoke.join("hello.rs");
-    fs::write(&hello, "fn main() { println!(\"brrr {}\", 6 * 7); }\n").map_err(|e| format!("{}: {e}", hello.display()))?;
+    fs::write(&hello, plan::smoke_program(unwinding)).map_err(|e| format!("{}: {e}", hello.display()))?;
     let exe = smoke.join(if rustc.host.contains("-windows") { "hello.exe" } else { "hello" });
     let mut flag = OsString::from("-Zcodegen-backend=");
     flag.push(&built);
@@ -319,7 +333,7 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
         Command::new("rustc").arg(flag).arg(&hello).arg("-o").arg(&exe).env("RUSTUP_TOOLCHAIN", &toolchain).env("RUSTC_BOOTSTRAP", "1"),
     )?;
     let ran = Command::new(&exe).output().map_err(|e| format!("can't run the smoke program: {e}"))?;
-    if String::from_utf8_lossy(&ran.stdout).trim() != "brrr 42" {
+    if String::from_utf8_lossy(&ran.stdout).trim() != plan::SMOKE_OUTPUT {
         return Err(format!("the smoke program printed {:?}", String::from_utf8_lossy(&ran.stdout)).into());
     }
 
@@ -341,6 +355,31 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
     }
     println!("{}", dest.display());
     Ok(())
+}
+
+/// Applies `patch` to the source at `src`, unless it is there already (a source that has it upstream, or one patched
+/// by an earlier build). A patch that neither applies nor is there fails the build: upstream changed under it.
+fn apply(src: &Path, name: &str, patch: &str) -> Result<(), Fail> {
+    let git = |args: &[&str]| -> Result<bool, Fail> {
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(src)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("can't run git apply: {e}"))?;
+        child.stdin.take().ok_or("git apply has no stdin")?.write_all(patch.as_bytes()).map_err(|e| format!("git apply: {e}"))?;
+        Ok(child.wait().map_err(|e| format!("git apply: {e}"))?.success())
+    };
+    if git(&["apply", "--check", "--reverse", "-"])? {
+        return Ok(());
+    }
+    if git(&["apply", "-"])? {
+        eprintln!("brrrlift: applied {name}");
+        return Ok(());
+    }
+    Err(format!("patch {name} neither applies to this source nor is in it: update patches/").into())
 }
 
 /// The toolchain rustup picks in this directory, by its full name.

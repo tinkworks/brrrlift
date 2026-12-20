@@ -23,6 +23,8 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
   and is only ever loaded into that compiler.
 - `src/main.rs`: the commands, and the `RUSTC_WRAPPER` mode (cargo runs `brrrlift <rustc> <args>`).
   Must not break: `RUSTC_BOOTSTRAP` goes to rustc only, never to cargo or build scripts.
+- `src/patches.rs`, `patches/`: what brrrlift changes in upstream's source, each until upstream has it. A patch
+  that is in the source already is skipped; one that neither applies nor is there fails the build.
 - `tests/cli.rs`: the binary against a fake rustc and cargo, releases from `file://`.
 - `toolchains.txt`: the stable toolchains with a published backend.
 - `.github/workflows/backends.yml`: builds and publishes them per host.
@@ -33,7 +35,7 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
 2. Consumers: mek machines (backend file per toolchain in the image), ci-setup (fetch it keyed with the
    toolchain), a non-required simee lane (`brrrlift cargo nextest run`).
 3. CLI releases through rust-build's `releases.py add`, so `cargo binstall brrrlift` works.
-4. Unwinding upstream: the one gap that fails simee's tests.
+4. Send `patches/` upstream to rust-lang/rustc_codegen_cranelift, and drop each once a pinned toolchain has it.
 
 ## Validate
 

@@ -70,6 +70,26 @@ pub(crate) fn dylib_name(host: &str) -> &'static str {
     }
 }
 
+/// Whether the backend for `host` is built with upstream's `unwinding` feature: everywhere but Windows, whose SEH
+/// unwinding `cg_clif` can't do.
+pub(crate) fn unwinds(host: &str) -> bool {
+    !host.contains("-windows")
+}
+
+/// What the smoke program prints when the backend works.
+pub(crate) const SMOKE_OUTPUT: &str = "brrr 42";
+
+/// The program a new backend must compile and run before it is installed: arithmetic, and where it unwinds, a panic
+/// caught. Without unwinding, the catch would abort the program.
+pub(crate) fn smoke_program(unwinding: bool) -> String {
+    let catch = if unwinding {
+        "std::panic::set_hook(Box::new(|_| {}));\n    assert!(std::panic::catch_unwind(|| panic!(\"caught\")).is_err());\n    "
+    } else {
+        ""
+    };
+    format!("fn main() {{\n    {catch}println!(\"brrr {{}}\", 6 * 7);\n}}\n")
+}
+
 /// The rustc arguments a wrapper passes on: the same, plus `-Zcodegen-backend=<backend>`. A version query
 /// is left alone, and so is a command line that already names a backend.
 pub(crate) fn wrap_args(args: &[OsString], backend: &Path) -> Vec<OsString> {
@@ -174,6 +194,15 @@ mod tests {
         assert_eq!(sum_for(&sums, "two.so"), Some(b.as_str()));
         assert_eq!(sum_for(&sums, "three.so"), None);
         assert_eq!(sum_for("xyz  one.so", "one.so"), None);
+    }
+
+    #[test]
+    fn the_smoke_program_catches_a_panic_where_it_unwinds() {
+        assert!(unwinds("x86_64-unknown-linux-gnu") && unwinds("aarch64-apple-darwin"));
+        assert!(!unwinds("x86_64-pc-windows-msvc"));
+        assert!(smoke_program(true).contains("catch_unwind"));
+        assert!(!smoke_program(false).contains("catch_unwind"));
+        assert!(smoke_program(false).contains("println!(\"brrr {}\", 6 * 7)"));
     }
 
     #[test]
