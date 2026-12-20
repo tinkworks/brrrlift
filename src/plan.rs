@@ -70,10 +70,11 @@ pub(crate) fn dylib_name(host: &str) -> &'static str {
     }
 }
 
-/// Whether the backend for `host` is built with upstream's `unwinding` feature: everywhere but Windows, whose SEH
-/// unwinding `cg_clif` can't do.
+/// Whether the backend for `host` is built with upstream's `unwinding` feature: on Linux. Not on Windows, whose SEH
+/// unwinding `cg_clif` can't do, nor on macOS, where 1.99.1's and 1.100.1's `cg_clif` names the LSDA section
+/// `.gcc_except_table`, longer than Mach-O's 16 bytes, so every object fails to write (backends run 50568557492).
 pub(crate) fn unwinds(host: &str) -> bool {
-    !host.contains("-windows")
+    !host.contains("-windows") && !host.contains("-apple-")
 }
 
 /// What the smoke program prints when the backend works.
@@ -198,8 +199,8 @@ mod tests {
 
     #[test]
     fn the_smoke_program_catches_a_panic_where_it_unwinds() {
-        assert!(unwinds("x86_64-unknown-linux-gnu") && unwinds("aarch64-apple-darwin"));
-        assert!(!unwinds("x86_64-pc-windows-msvc"));
+        assert!(unwinds("x86_64-unknown-linux-gnu") && unwinds("aarch64-unknown-linux-gnu"));
+        assert!(!unwinds("x86_64-pc-windows-msvc") && !unwinds("aarch64-apple-darwin"));
         assert!(smoke_program(true).contains("catch_unwind"));
         assert!(!smoke_program(false).contains("catch_unwind"));
         assert!(smoke_program(false).contains("println!(\"brrr {}\", 6 * 7)"));
