@@ -45,10 +45,10 @@ $ readelf -p .comment target/brrrlift/debug/simee | grep cranelift
 | Command | |
 | --- | --- |
 | `brrrlift build [--toolchain T] [--out DIR]` | fetches only `compiler/rustc_codegen_cranelift` at the compiler's commit (about 10 MB, a second), applies `patches/`, adds `rustc-dev` and `llvm-tools`, builds it (with `unwinding` on Linux), compiles and runs a smoke program (which catches a panic where it unwinds), installs it. `--out` also writes the release asset and its `SHA256SUMS` line |
-| `brrrlift install [--toolchain T]` | downloads release `rustc-<version>` from this repository, checks the SHA-256, installs it |
-| `brrrlift path` | the installed backend for this directory's compiler |
-| `brrrlift env` | the `NAME=value` environment that makes cargo use it, for CI and other tools |
-| `brrrlift cargo ARGS...` | runs cargo with that environment |
+| `brrrlift install [--toolchain T] [--tag TAG]` | downloads the newest build for the toolchain from this repository's releases (or `TAG`, such as `rustc-1.100.1-2`), checks the SHA-256, installs it |
+| `brrrlift path [--tag TAG]` | the installed backend for this directory's compiler: the newest build installed, or `TAG` |
+| `brrrlift env [--tag TAG]` | the `NAME=value` environment that makes cargo use it, for CI and other tools |
+| `brrrlift cargo [--tag TAG] ARGS...` | runs cargo with that environment |
 
 How `cargo` uses it: brrrlift sets itself as `RUSTC_WRAPPER` and adds `-Zcodegen-backend=<backend>` to each rustc
 call, with `RUSTC_BOOTSTRAP=1` for rustc only (cargo and build scripts still see a stable compiler). A
@@ -56,8 +56,9 @@ call, with `RUSTC_BOOTSTRAP=1` for rustc only (cargo and build scripts still see
 rustflags are untouched. Output goes to `target/brrrlift` unless `CARGO_TARGET_DIR` is set, so switching between
 LLVM and Cranelift never rebuilds the other.
 
-Backends install under `$BRRRLIFT_HOME`, else `$XDG_CACHE_HOME/brrrlift`, else `~/.cache/brrrlift`, by release,
-commit and host. Releases: `$BRRRLIFT_RELEASES` (default this repository's GitHub releases).
+Backends install under `$BRRRLIFT_HOME`, else `$XDG_CACHE_HOME/brrrlift`, else `~/.cache/brrrlift`, by compiler
+(release and commit), host and release tag, so two builds of one backend sit side by side. `path`, `env` and `cargo`
+use the newest build installed (one `brrrlift build` made here counts as the oldest) unless given `--tag`. Releases: `$BRRRLIFT_RELEASES` (default this repository's GitHub releases).
 
 ## Exit codes
 
@@ -72,7 +73,50 @@ commit and host. Releases: `$BRRRLIFT_RELEASES` (default this repository's GitHu
 
 [`toolchains.txt`](toolchains.txt) lists the stable toolchains with a published backend.
 `.github/workflows/backends.yml` builds each on x86_64 Linux, aarch64 Linux and Apple silicon macOS, compiles and
-tests a crate with it, and publishes release `rustc-<version>`. Add a line when a repository moves its pin.
+tests a crate with it, and publishes it as a new release. Add a line when a repository moves its pin.
+
+**A published file never changes.** Others pin these files by SHA-256, so a rebuild is a new release under a new tag,
+and no run uploads over an existing one:
+
+| Tag | |
+| --- | --- |
+| `rustc-1.100.1` | the first build of 1.100.1's backend |
+| `rustc-1.100.1-2`, `-3`, ... | each rebuild, in order |
+
+`rustc-1.99.1` and `rustc-1.100.1` were replaced in place on 2026-12-20, so the files they hold now are not the ones
+published first; they are the first builds from here on and will not change again. Every brrrlift already out reads
+`rustc-<version>` and keeps working. A new one takes the newest build, so a rebuild reaches `brrrlift install` and
+nothing that pinned a tag.
+
+A release is a draft until all its files and its `SHA256SUMS` are uploaded, and only then published, so a run that
+stops half way leaves a draft: downloads can't see it, `brrrlift install` doesn't offer it, and the next run replaces
+that draft. To see what a run would publish, run the workflow with `dry_run`: it builds and tests everything and
+prints the tag and the files, and creates nothing. Publishing a build that exists (`build: 1`) fails.
+
+### Pin a file
+
+Name the tag, and the SHA-256 of the file for each host, from that release's `SHA256SUMS`:
+
+```bash
+tag=rustc-1.100.1-2
+curl -fsSL "https://github.com/tinkworks/brrrlift/releases/download/$tag/SHA256SUMS"
+# <sha256>  librustc_codegen_cranelift-x86_64-unknown-linux-gnu.so
+url=https://github.com/tinkworks/brrrlift/releases/download/$tag/librustc_codegen_cranelift-x86_64-unknown-linux-gnu.so
+curl -fsSL -o backend.so "$url" && echo "<sha256>  backend.so" | sha256sum -c -
+brrrlift install --tag "$tag"    # or let brrrlift fetch and check it, then `brrrlift cargo --tag "$tag" ...`
+```
+
+Pin the tag, never "the newest": a pin that follows `rustc-<version>` alone gets the first build, which is also fixed.
+
+### Immutable releases (the owner's step)
+
+Not turned on yet. In the repository: Settings, General, Releases, "Enable release immutability" (an organization
+can set it for all its repositories); this was read from GitHub's documentation, not checked on this repository.
+It applies to releases published after it is on, and adds what the workflow can only promise: a published release's
+assets can't be changed or deleted, its tag can't be moved or deleted and can't be reused, even by someone with write
+access or after the repository is recreated, and each release gets an attestation of its tag, commit and files
+(`gh release verify`). The workflow already creates a draft, uploads, then publishes, which is the order immutable
+releases need. Releases that exist now were published before the setting, so they stay as they are.
 
 ## Limits
 

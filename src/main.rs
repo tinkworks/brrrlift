@@ -48,7 +48,10 @@ enum Cmd {
     Install {
         #[arg(long)]
         toolchain: Option<String>,
-        /// Where releases are: `<base>/rustc-<release>/<asset>` (default: this repository's GitHub releases).
+        /// The release to install, such as `rustc-1.99.1-2` (default: the newest build for the toolchain).
+        #[arg(long)]
+        tag: Option<String>,
+        /// Where releases are: `<base>/<tag>/<asset>` (default: this repository's GitHub releases).
         #[arg(long, env = "BRRRLIFT_RELEASES", default_value = RELEASES)]
         releases: String,
     },
@@ -56,16 +59,25 @@ enum Cmd {
     Path {
         #[arg(long)]
         toolchain: Option<String>,
+        /// The installed release to use (default: the newest build installed).
+        #[arg(long)]
+        tag: Option<String>,
     },
     /// Prints the environment that makes cargo build with the backend, as `NAME=value` lines.
     Env {
         #[arg(long)]
         toolchain: Option<String>,
+        /// The installed release to use (default: the newest build installed).
+        #[arg(long)]
+        tag: Option<String>,
     },
     /// Runs cargo with the backend, in its own target directory (`target/brrrlift` unless one is set).
     Cargo {
         #[arg(long)]
         toolchain: Option<String>,
+        /// The installed release to use (default: the newest build installed).
+        #[arg(long)]
+        tag: Option<String>,
         /// cargo's arguments.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         args: Vec<OsString>,
@@ -107,21 +119,21 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<(), Fail> {
     match cli.command {
         Cmd::Build { toolchain, out } => build(toolchain.as_deref(), out.as_deref()),
-        Cmd::Install { toolchain, releases } => install(toolchain.as_deref(), &releases),
-        Cmd::Path { toolchain } => {
-            println!("{}", installed(toolchain.as_deref())?.1.display());
+        Cmd::Install { toolchain, tag, releases } => install(toolchain.as_deref(), tag.as_deref(), &releases),
+        Cmd::Path { toolchain, tag } => {
+            println!("{}", installed(toolchain.as_deref(), tag.as_deref())?.1.display());
             Ok(())
         }
-        Cmd::Env { toolchain } => {
-            for (name, value) in cargo_env(toolchain.as_deref())? {
+        Cmd::Env { toolchain, tag } => {
+            for (name, value) in cargo_env(toolchain.as_deref(), tag.as_deref())? {
                 println!("{name}={}", value.to_string_lossy());
             }
             Ok(())
         }
-        Cmd::Cargo { toolchain, args } => {
+        Cmd::Cargo { toolchain, tag, args } => {
             let status = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
                 .args(&args)
-                .envs(cargo_env(toolchain.as_deref())?)
+                .envs(cargo_env(toolchain.as_deref(), tag.as_deref())?)
                 .status()
                 .map_err(|e| format!("can't run cargo: {e}"))?;
             match status.code() {
@@ -155,8 +167,8 @@ fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
 }
 
 /// The environment `brrrlift cargo` runs cargo with.
-fn cargo_env(toolchain: Option<&str>) -> Result<Vec<(&'static str, OsString)>, Fail> {
-    let (_, backend) = installed(toolchain)?;
+fn cargo_env(toolchain: Option<&str>, tag: Option<&str>) -> Result<Vec<(&'static str, OsString)>, Fail> {
+    let (_, backend) = installed(toolchain, tag)?;
     let me = env::current_exe().map_err(|e| format!("can't find brrrlift's own path: {e}"))?;
     let mut vars = vec![
         ("BRRRLIFT_BACKEND", backend.into_os_string()),
@@ -202,30 +214,71 @@ fn home() -> Result<PathBuf, Fail> {
     Ok(Path::new(&user).join(".cache").join("brrrlift"))
 }
 
-/// The compiler, and its installed backend; exit 2 when it has none.
-fn installed(toolchain: Option<&str>) -> Result<(Rustc, PathBuf), Fail> {
+/// The compiler, and its installed backend: the release `tag` names, else the newest build installed, else the one
+/// `brrrlift build` made here; exit 2 when it has none.
+fn installed(toolchain: Option<&str>, tag: Option<&str>) -> Result<(Rustc, PathBuf), Fail> {
     let rustc = probe(toolchain)?;
-    let path = rustc.backend_path(&home()?);
+    let home = home()?;
+    let path = match tag {
+        Some(tag) => {
+            check_tag(&rustc, tag)?;
+            rustc.build_path(&home, tag)
+        }
+        None => newest_installed(&rustc, &home).unwrap_or_else(|| rustc.backend_path(&home)),
+    };
     if !path.is_file() {
         let how = if rustc.is_stable() { "`brrrlift install` or `brrrlift build`" } else { "`brrrlift build`" };
-        return Err(Fail(NO_BACKEND, format!("no backend for rustc {} ({}): run {how}", rustc.release, rustc.host)));
+        let which = tag.map_or_else(String::new, |t| format!(" from {t}"));
+        return Err(Fail(NO_BACKEND, format!("no backend{which} for rustc {} ({}): run {how}", rustc.release, rustc.host)));
     }
     Ok((rustc, path))
 }
 
-fn install(toolchain: Option<&str>, releases: &str) -> Result<(), Fail> {
+/// `tag` must be a release of this compiler's backends.
+fn check_tag(rustc: &Rustc, tag: &str) -> Result<(), Fail> {
+    if rustc.tag_build(tag).is_none() {
+        let shape = rustc.build_tag(2).map_or_else(|| "a stable release".into(), |t| format!("{} or {t}", t.trim_end_matches("-2")));
+        return Err(format!("{tag} is not a release of rustc {}'s backend: expected {shape}, ...", rustc.release).into());
+    }
+    Ok(())
+}
+
+/// The installed backend of the highest build of `rustc`, if any release was installed.
+fn newest_installed(rustc: &Rustc, home: &Path) -> Option<PathBuf> {
+    let dir = rustc.backend_path(home).parent()?.to_owned();
+    fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            let build = rustc.tag_build(&name)?;
+            let path = rustc.build_path(home, &name);
+            path.is_file().then_some((build, path))
+        })
+        .max()
+        .map(|(_, path)| path)
+}
+
+fn install(toolchain: Option<&str>, tag: Option<&str>, releases: &str) -> Result<(), Fail> {
     let rustc = probe(toolchain)?;
-    let Some(tag) = rustc.release_tag() else {
+    if rustc.release_tag().is_none() {
         return Err(Fail(
             NO_BACKEND,
             format!("rustc {} is not a stable release, so no release has its backend: run `brrrlift build`", rustc.release),
         ));
+    }
+    let home = home()?;
+    let base = releases.trim_end_matches('/');
+    let tag = match tag {
+        Some(tag) => {
+            check_tag(&rustc, tag)?;
+            tag.to_owned()
+        }
+        None => newest_published(&rustc, base, &home)?,
     };
-    let dest = rustc.backend_path(&home()?);
+    let dest = rustc.build_path(&home, &tag);
     let dir = dest.parent().ok_or("backend path has no parent")?;
     fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
     let asset = rustc.asset_name();
-    let base = releases.trim_end_matches('/');
     let sums = fetch(&format!("{base}/{tag}/SHA256SUMS"), &dir.join("SHA256SUMS.part"))
         .map_err(|e| Fail(NO_BACKEND, format!("no release {tag} with a backend for {}: {e}", rustc.host)))?;
     let sums = String::from_utf8_lossy(&sums).into_owned();
@@ -240,6 +293,21 @@ fn install(toolchain: Option<&str>, releases: &str) -> Result<(), Fail> {
     fs::rename(&part, &dest).map_err(|e| format!("can't install {}: {e}", dest.display()))?;
     println!("{}", dest.display());
     Ok(())
+}
+
+/// The tag of the newest published build for `rustc`: releases are published in order, each one's `SHA256SUMS` only
+/// there once all its files are (a release starts as a draft), so a build exists when its `SHA256SUMS` does.
+fn newest_published(rustc: &Rustc, base: &str, home: &Path) -> Result<String, Fail> {
+    let scratch = home.join(format!("probe-{}", std::process::id()));
+    fs::create_dir_all(&scratch).map_err(|e| format!("can't create {}: {e}", scratch.display()))?;
+    let part = scratch.join("SHA256SUMS");
+    let newest = plan::newest_build(|n| {
+        let tag = rustc.build_tag(n).unwrap_or_default();
+        fetch(&format!("{base}/{tag}/SHA256SUMS"), &part).is_ok()
+    });
+    let _ = fs::remove_dir_all(&scratch);
+    let tag = newest.and_then(|n| rustc.build_tag(n));
+    tag.ok_or_else(|| Fail(NO_BACKEND, format!("no release has a backend for rustc {} ({})", rustc.release, rustc.host)))
 }
 
 /// Downloads `url` to `part` with curl and returns its bytes; `part` is left for the caller to rename.

@@ -1,9 +1,11 @@
 name: Backends
 
 # Builds upstream's Cranelift backend for every toolchain in toolchains.txt on every host, from that
-# compiler's own source commit, and publishes them as the GitHub release `rustc-<version>` (one file per
-# host and a SHA256SUMS) that `brrrlift install` downloads. A merge that changes toolchains.txt runs it;
-# so can anyone, for one toolchain or all.
+# compiler's own source commit, and publishes them as a new GitHub release (one file per host and a SHA256SUMS)
+# that `brrrlift install` downloads: `rustc-<version>`, then `rustc-<version>-2`, `-3` for each rebuild. Others pin
+# those files by SHA-256, so a published release is never uploaded over (scripts/publish-backends.sh), and a
+# release stays a draft until every file is up. A merge that changes toolchains.txt runs it; so can anyone, for
+# one toolchain or all, and with `dry_run` it builds everything and prints the release it would publish.
 on:
   push:
     branches: [main]
@@ -13,6 +15,13 @@ on:
     inputs:
       toolchain:
         description: "One toolchain, such as 1.99.1 (default: every line of toolchains.txt)"
+        type: string
+      dry_run:
+        description: "Build and test, then print the release that would be published, and publish nothing"
+        type: boolean
+        default: false
+      build:
+        description: "Publish as this build number (default: the next). Fails if that release is published"
         type: string
 
 concurrency:
@@ -99,20 +108,21 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: backend-${{ matrix.toolchain }}-*
           path: dist
           merge-multiple: true
-      - name: Publish rustc-${{ matrix.toolchain }}
+      # A new release, a draft until every file is up. An existing tag's files are never uploaded over.
+      - name: Publish a new rustc-${{ matrix.toolchain }} build
+        env:
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          BUILD: ${{ inputs.build }}
         run: |
           set -euo pipefail
           cat dist/SHA256SUMS.* | sort -k2 >dist/SHA256SUMS
           rm dist/SHA256SUMS.*
-          cat dist/SHA256SUMS
-          tag="rustc-$TOOLCHAIN"
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --target "$GITHUB_SHA" --title "Cranelift backend for rustc $TOOLCHAIN" \
-              --notes "Upstream rustc_codegen_cranelift, built from rustc $TOOLCHAIN's own source commit. Install with \`brrrlift install --toolchain $TOOLCHAIN\`."
-          fi
-          gh release upload "$tag" dist/* --clobber
+          scripts/publish-backends.sh "$TOOLCHAIN" dist
