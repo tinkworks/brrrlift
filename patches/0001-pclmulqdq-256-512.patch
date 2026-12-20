@@ -1,0 +1,52 @@
+diff --git a/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs b/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs
+index 136e989..ec480e9 100644
+--- a/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs
++++ b/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs
+@@ -893,6 +893,47 @@ fn select4(
+             );
+         }
+ 
++        "llvm.x86.pclmulqdq.256" | "llvm.x86.pclmulqdq.512" => {
++            // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm512_clmulepi64_epi128
++            // The same carry-less multiply as `_mm_clmulepi64_si128`, with the same imm8, in each 128-bit lane.
++            intrinsic_args!(fx, args => (a, b, _imm8); intrinsic);
++
++            let imm8 =
++                if let Some(imm8) = crate::constant::mir_operand_get_const_val(fx, &args[2].node) {
++                    imm8
++                } else {
++                    fx.tcx.dcx().span_fatal(
++                        span,
++                        "Index argument for `_mm256_clmulepi64_epi128` or `_mm512_clmulepi64_epi128` is not a constant",
++                    );
++                };
++            let imm8 = imm8.to_u8();
++
++            let lanes = ret.layout().size.bytes() / 16;
++            for i in 0..lanes {
++                let a_lane = a.value_typed_lane(fx, fx.tcx.types.u128, i).load_scalar(fx);
++                let b_lane = b.value_typed_lane(fx, fx.tcx.types.u128, i).load_scalar(fx);
++                let ret_lane = ret.place_typed_lane(fx, fx.tcx.types.u128, i);
++                codegen_inline_asm_inner(
++                    fx,
++                    &[InlineAsmTemplatePiece::String(format!("pclmulqdq xmm0, xmm1, {imm8}").into())],
++                    &[
++                        CInlineAsmOperand::InOut {
++                            reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::xmm0)),
++                            _late: true,
++                            in_value: a_lane,
++                            out_place: Some(ret_lane),
++                        },
++                        CInlineAsmOperand::In {
++                            reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::xmm1)),
++                            value: b_lane,
++                        },
++                    ],
++                    InlineAsmOptions::NOSTACK | InlineAsmOptions::PURE | InlineAsmOptions::NOMEM,
++                );
++            }
++        }
++
+         "llvm.x86.aesni.aeskeygenassist" => {
+             // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_aeskeygenassist_si128&ig_expand=261
+             intrinsic_args!(fx, args => (a, _imm8); intrinsic);

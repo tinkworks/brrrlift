@@ -44,7 +44,7 @@ $ readelf -p .comment target/brrrlift/debug/simee | grep cranelift
 
 | Command | |
 | --- | --- |
-| `brrrlift build [--toolchain T] [--out DIR]` | fetches only `compiler/rustc_codegen_cranelift` at the compiler's commit (about 10 MB, a second), adds `rustc-dev` and `llvm-tools`, builds it, compiles and runs a smoke program with it, installs it. `--out` also writes the release asset and its `SHA256SUMS` line |
+| `brrrlift build [--toolchain T] [--out DIR]` | fetches only `compiler/rustc_codegen_cranelift` at the compiler's commit (about 10 MB, a second), applies `patches/`, adds `rustc-dev` and `llvm-tools`, builds it with `unwinding`, compiles and runs a smoke program that catches a panic, installs it. `--out` also writes the release asset and its `SHA256SUMS` line |
 | `brrrlift install [--toolchain T]` | downloads release `rustc-<version>` from this repository, checks the SHA-256, installs it |
 | `brrrlift path` | the installed backend for this directory's compiler |
 | `brrrlift env` | the `NAME=value` environment that makes cargo use it, for CI and other tools |
@@ -76,10 +76,13 @@ tests a crate with it, and publishes release `rustc-<version>`. Add a line when 
 
 ## Limits
 
-- **Unwinding**: code that catches a panic aborts instead (upstream
-  [issue 1567](https://github.com/rust-lang/rustc_codegen_cranelift/issues/1567)). On simee, 4 of 3769 tests in
-  three crates fail for this reason. Keep required checks and anything you ship on LLVM; use brrrlift for a
-  faster lane that isn't required.
-- `std::arch` SIMD intrinsics are partly supported upstream; inline asm and debuginfo are not tested here.
-- `opt-level` overrides do less: Cranelift's optimizer is not LLVM's.
+- **Unwinding** is upstream's experimental `unwinding` feature, which brrrlift turns on (upstream leaves it off for
+  its compile time; simee's clean build took 85.7 s with it and 85.9 s without, one run each on a 4 vCPU Linux VM,
+  2026-12-20). With it, simee-core's four panic-catching tests pass. Windows can't unwind under cg_clif at all;
+  x86_64 macOS isn't supported upstream.
+- brrrlift carries one patch until upstream has it (`patches/`): the 256- and 512-bit `pclmulqdq` intrinsics, without
+  which crc32fast (png, zip) aborted on a host with VPCLMULQDQ. Other `std::arch` intrinsics may still be missing:
+  such code aborts naming the intrinsic.
+- Inline asm and debuginfo are not tested here. `opt-level` overrides do less: Cranelift's optimizer is not LLVM's.
 - Windows hosts: the names are there, the build has not been run.
+- Keep shipped artifacts on LLVM.
