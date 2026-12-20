@@ -279,8 +279,8 @@ fn install(toolchain: Option<&str>, tag: Option<&str>, releases: &str) -> Result
     let dir = dest.parent().ok_or("backend path has no parent")?;
     fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
     let asset = rustc.asset_name();
-    let sums = fetch(&format!("{base}/{tag}/SHA256SUMS"), &dir.join("SHA256SUMS.part"))
-        .map_err(|e| Fail(NO_BACKEND, format!("no release {tag} with a backend for {}: {e}", rustc.host)))?;
+    let sums = fetch_opt(&format!("{base}/{tag}/SHA256SUMS"), &dir.join("SHA256SUMS.part"))?
+        .ok_or_else(|| Fail(NO_BACKEND, format!("no release {tag} with a backend for {}", rustc.host)))?;
     let sums = String::from_utf8_lossy(&sums).into_owned();
     let want = plan::sum_for(&sums, &asset).ok_or_else(|| Fail(NO_BACKEND, format!("release {tag} has no {asset}")))?;
     let part = dir.join(format!("{asset}.part"));
@@ -313,41 +313,49 @@ fn newest_published(rustc: &Rustc, base: &str, home: &Path) -> Result<String, Fa
 /// Whether `url` exists: a 404 (or a missing `file://`) is `Ok(false)`, and says nothing. Any other failure, such as a
 /// 503, is an error, so an outage never passes for "that build isn't there" and installs an older one.
 fn exists(url: &str, part: &Path) -> Result<bool, String> {
+    let found = get(url, part)?;
+    let _ = fs::remove_file(part);
+    Ok(found)
+}
+
+/// Downloads `url` to `part` with curl; `Ok(false)` for a 404, and `part` is left for the caller when found. A server
+/// that goes quiet fails after the connect timeout or 30 seconds under 1 kB/s, rather than hanging.
+fn get(url: &str, part: &Path) -> Result<bool, String> {
     let out = Command::new("curl")
-        .args(["-sL", "--retry", "3", "-o"])
+        .args(["-sL", "--retry", "3", "--connect-timeout", "10", "--speed-limit", "1000", "--speed-time", "30", "-o"])
         .arg(part)
         .args(["-w", "%{http_code}"])
         .arg(url)
         .output()
         .map_err(|e| format!("can't run curl: {e}"))?;
-    let _ = fs::remove_file(part);
     let code = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    match (out.status.code(), code.as_str()) {
+    let found = match (out.status.code(), code.as_str()) {
         (Some(0), "404") | (Some(37), _) => Ok(false),
         // 000 is what curl reports for a `file://` it read.
         (Some(0), c) if c == "000" || c.starts_with('2') => Ok(true),
         (Some(0), c) => Err(format!("{url}: HTTP {c}")),
         (status, _) => Err(format!("{url}: curl {status:?}: {}", String::from_utf8_lossy(&out.stderr).trim())),
+    };
+    if found != Ok(true) {
+        let _ = fs::remove_file(part);
     }
+    found
 }
 
-/// Downloads `url` to `part` with curl and returns its bytes; `part` is left for the caller to rename.
-fn fetch(url: &str, part: &Path) -> Result<Vec<u8>, String> {
-    let status = Command::new("curl")
-        .args(["-fsSL", "--retry", "3", "-o"])
-        .arg(part)
-        .arg(url)
-        .status()
-        .map_err(|e| format!("can't run curl: {e}"))?;
-    if !status.success() {
-        let _ = fs::remove_file(part);
-        return Err(format!("{url}: curl {status}"));
+/// Downloads `url` to `part` and returns its bytes, `None` for a 404; `part` is left for the caller to rename.
+fn fetch_opt(url: &str, part: &Path) -> Result<Option<Vec<u8>>, String> {
+    if !get(url, part)? {
+        return Ok(None);
     }
     let bytes = fs::read(part).map_err(|e| format!("{}: {e}", part.display()))?;
-    if part.extension().is_some_and(|e| e == "part") && part.file_name().is_some_and(|n| n == "SHA256SUMS.part") {
+    if part.file_name().is_some_and(|n| n == "SHA256SUMS.part") {
         let _ = fs::remove_file(part);
     }
-    Ok(bytes)
+    Ok(Some(bytes))
+}
+
+fn fetch(url: &str, part: &Path) -> Result<Vec<u8>, String> {
+    fetch_opt(url, part)?.ok_or_else(|| format!("{url}: not found"))
 }
 
 fn sha256(bytes: &[u8]) -> String {

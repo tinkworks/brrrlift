@@ -89,8 +89,10 @@ builds `-2` and up are made by the workflow that never replaces a file, so **pin
 change publishes `rustc-<version>-2`. Every brrrlift already out reads `rustc-<version>` and keeps working. A new one
 takes the newest build, so a rebuild reaches `brrrlift install` and nothing that pinned a tag.
 
-Build numbers are the newest published release or git tag plus one: there is no input to name one, so no number is
-skipped or reused, even after a release is deleted.
+Build numbers are the newest published release or git tag plus one: there is no input to name one. Published releases
+and their tags are never deleted: `brrrlift install` finds the newest build by walking up from build 1, so a deleted
+one in the middle would hide every later build. The workflow refuses to publish while any number up to the newest
+(releases and tags together) has no published release, and names it.
 
 A release is a draft until all its files and its `SHA256SUMS` are uploaded, and only then published, so a run that
 stops half way leaves a draft: downloads can't see it, `brrrlift install` doesn't offer it, and the next run replaces

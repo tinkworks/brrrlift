@@ -25,18 +25,26 @@ files=("$dir"/*)
 
 base="rustc-$toolchain"
 newest=0
+declare -A published=()
 stale_draft=false
-# Lines of `<tag> <true|false: draft>`.
+# Lines of `<tag> <true|false: draft>`; the tags' lines end in `tag`.
 listing=$(gh release list --limit 1000 --json tagName,isDraft --jq '.[] | "\(.tagName) \(.isDraft)"')
 # A git tag outlives a deleted release, so its number is taken too.
-tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$base" --jq '.[].ref | sub("^refs/tags/"; "") | . + " false"')
+tags=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$base" --jq '.[].ref | sub("^refs/tags/"; "") | . + " tag"')
 while read -r tag draft; do
   if [[ "$tag" == "$base" ]]; then n=1
   elif [[ "$tag" =~ ^${base//./\\.}-([2-9]|[1-9][0-9]{0,8})$ ]]; then n=${BASH_REMATCH[1]}
   else continue; fi
   if [[ "$draft" == true ]]; then continue; fi
   ((n > newest)) && newest=$n
+  [[ "$draft" == false ]] && published[$n]=1
 done <<<"$listing"$'\n'"$tags"
+# A downloader finds the newest build by walking up from build 1, so every number up to the newest needs a published
+# release. A deleted release (or a tag left without one) is a gap no later build can fill: published releases and their
+# tags are never deleted.
+for ((n = 1; n <= newest; n++)); do
+  [[ -n "${published[$n]:-}" ]] || { echo "::error::build $n of $base has no published release (deleted?): releases are never deleted, so this needs the owner"; exit 1; }
+done
 next=$((newest + 1))
 if ((next == 1)); then tag=$base; else tag="$base-$next"; fi
 if grep -qx "$tag true" <<<"$listing"; then stale_draft=true; fi
@@ -50,7 +58,7 @@ if [[ "$dry" == true ]]; then
 fi
 
 # Never write over a published release or a used tag: the number above is new, so this only fires in a race.
-if grep -qx "$tag false" <<<"$listing"$'\n'"$tags"; then
+if grep -qxE "$tag (false|tag)" <<<"$listing"$'\n'"$tags"; then
   echo "::error::release $tag exists; its files are never replaced"
   exit 1
 fi

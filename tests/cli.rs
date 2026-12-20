@@ -213,6 +213,20 @@ mod unix {
     }
 
     #[test]
+    fn a_503_on_a_named_tag_is_exit_1_not_a_missing_release() {
+        let w = World::new("outage_tag", "1.99.1");
+        builds(&w, 1);
+        fs::create_dir_all(w.dir.join("bin")).unwrap();
+        script(&w.dir.join("bin/curl"), "#!/bin/sh\nprintf 503\nexit 0\n");
+        let path = format!("{}:{}", w.dir.join("bin").display(), std::env::var("PATH").unwrap());
+        let out = w.run_with_path(&["install", "--tag", "rustc-1.99.1"], &path);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("HTTP 503"), "{}", text(&out.stderr));
+        // A tag that is not there is still exit 2.
+        assert_eq!(w.run(&["install", "--tag", "rustc-1.99.1-9"]).status.code(), Some(2));
+    }
+
+    #[test]
     fn a_normal_install_prints_nothing_about_the_build_it_did_not_find() {
         let w = World::new("quiet", "1.99.1");
         builds(&w, 2);
@@ -340,19 +354,48 @@ mod unix {
     }
 
     #[test]
-    fn a_gap_or_a_huge_number_cannot_be_made() {
-        // Builds 1 and 5 exist, so the next is 6 and never 2; a 20-digit tag is not a build of this toolchain.
-        let p = Publisher::new("publish_gap", "rustc-1.100.1 false\nrustc-1.100.1-5 false\nrustc-1.100.1-99999999999999999999 false\n");
+    fn a_gap_is_refused_and_a_huge_number_is_not_a_build() {
+        // Builds 1 and 5 are published: the next would be 6, but build 2 is missing, so nothing is made.
+        let p = Publisher::new("publish_gap", "rustc-1.100.1 false\nrustc-1.100.1-5 false\n");
+        let out = p.run("1.100.1", &[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stdout).contains("build 2 of"), "{}", text(&out.stdout));
+        assert!(!p.calls().contains("release create"), "{}", p.calls());
+        // A 20-digit tag is not a build of this toolchain, so it does not make the next number overflow.
+        let p = Publisher::new("publish_huge", "rustc-1.100.1 false\nrustc-1.100.1-99999999999999999999 false\n");
         assert!(p.run("1.100.1", &[]).status.success());
-        assert!(p.calls().contains("release create rustc-1.100.1-6 --draft"), "{}", p.calls());
+        assert!(p.calls().contains("release create rustc-1.100.1-2 --draft"), "{}", p.calls());
     }
 
     #[test]
     fn a_number_is_not_free_again_after_its_release_is_deleted() {
         let p = Publisher::new("publish_tags", "rustc-1.100.1 false\n");
-        fs::write(p.dir.join("tags"), "rustc-1.100.1 false\nrustc-1.100.1-2 false\n").unwrap();
-        assert!(p.run("1.100.1", &[]).status.success());
-        assert!(p.calls().contains("release create rustc-1.100.1-3 --draft"), "{}", p.calls());
+        fs::write(p.dir.join("tags"), "rustc-1.100.1-2 tag\n").unwrap();
+        // The tag has no published release: that is a gap, and nothing is created.
+        let out = p.run("1.100.1", &[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stdout).contains("build 2 of rustc-1.100.1 has no published release"), "{}", text(&out.stdout));
+        assert!(!p.calls().contains("release create"), "{}", p.calls());
+    }
+
+    #[test]
+    fn a_deleted_release_is_a_gap_and_nothing_is_published_over_it() {
+        // Middle deleted: builds 1, 3, 4 and 5 are published, their tags too.
+        let p = Publisher::new(
+            "publish_deleted_middle",
+            "rustc-1.100.1 false\nrustc-1.100.1-3 false\nrustc-1.100.1-4 false\nrustc-1.100.1-5 false\n",
+        );
+        fs::write(p.dir.join("tags"), "rustc-1.100.1-2 tag\n").unwrap();
+        let out = p.run("1.100.1", &[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stdout).contains("build 2 of rustc-1.100.1 has no published release"), "{}", text(&out.stdout));
+        // Newest deleted, its tag left: 3 is the newest number, and has no release.
+        let p = Publisher::new("publish_deleted_newest", "rustc-1.100.1 false\nrustc-1.100.1-2 false\n");
+        fs::write(p.dir.join("tags"), "rustc-1.100.1-3 tag\n").unwrap();
+        let out = p.run("1.100.1", &[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stdout).contains("build 3 of"), "{}", text(&out.stdout));
+        assert!(!p.calls().contains("release create"), "{}", p.calls());
     }
 
     #[test]
