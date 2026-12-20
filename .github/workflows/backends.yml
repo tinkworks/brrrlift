@@ -1,0 +1,117 @@
+name: Backends
+
+# Builds upstream's Cranelift backend for every toolchain in toolchains.txt on every host, from that
+# compiler's own source commit, and publishes them as the GitHub release `rustc-<version>` (one file per
+# host and a SHA256SUMS) that `brrrlift install` downloads. A merge that changes toolchains.txt runs it;
+# so can anyone, for one toolchain or all.
+on:
+  push:
+    branches: [main]
+    paths: [toolchains.txt, .github/workflows/backends.yml]
+  workflow_dispatch:
+    inputs:
+      toolchain:
+        description: "One toolchain, such as 1.99.1 (default: every line of toolchains.txt)"
+        type: string
+
+concurrency:
+  group: backends
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      toolchains: ${{ steps.plan.outputs.toolchains }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          ONE: ${{ inputs.toolchain }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$ONE" ]]; then
+            [[ "$ONE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$ONE is not a stable version"; exit 1; }
+            list="$ONE"
+          else
+            list=$(sed 's/#.*//' toolchains.txt | awk 'NF { print $1 }')
+          fi
+          echo "toolchains=$(printf '%s\n' "$list" | jq -Rnc '[inputs | select(length > 0)]')" | tee -a "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ${{ fromJSON(needs.plan.outputs.toolchains) }}
+        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      TOOLCHAIN: ${{ matrix.toolchain }}
+      BRRRLIFT_HOME: ${{ github.workspace }}/.brrrlift
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # brrrlift itself builds with rust-toolchain.toml's Rust; the backend with the toolchain it is for.
+      - run: rustup toolchain install "$TOOLCHAIN" --profile minimal
+      - run: cargo build --release --locked
+      - name: Build, smoke-test and install the backend
+        run: |
+          set -euo pipefail
+          target/release/brrrlift build --toolchain "$TOOLCHAIN" --out dist
+          host=$(rustup run "$TOOLCHAIN" rustc -vV | sed -n 's/^host: //p')
+          mv dist/SHA256SUMS "dist/SHA256SUMS.$host"
+          echo "HOST=$host" >>"$GITHUB_ENV"
+      # The installed backend builds a new crate and runs its test, through `brrrlift cargo`.
+      - name: Test through brrrlift cargo
+        run: |
+          set -euo pipefail
+          brrrlift="$PWD/target/release/brrrlift"
+          cargo new -q --lib --vcs none "$RUNNER_TEMP/smoke"
+          cd "$RUNNER_TEMP/smoke"
+          "$brrrlift" cargo --toolchain "$TOOLCHAIN" test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: backend-${{ matrix.toolchain }}-${{ env.HOST }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, build]
+    strategy:
+      matrix:
+        toolchain: ${{ fromJSON(needs.plan.outputs.toolchains) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TOOLCHAIN: ${{ matrix.toolchain }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: backend-${{ matrix.toolchain }}-*
+          path: dist
+          merge-multiple: true
+      - name: Publish rustc-${{ matrix.toolchain }}
+        run: |
+          set -euo pipefail
+          cat dist/SHA256SUMS.* | sort -k2 >dist/SHA256SUMS
+          rm dist/SHA256SUMS.*
+          cat dist/SHA256SUMS
+          tag="rustc-$TOOLCHAIN"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --target "$GITHUB_SHA" --title "Cranelift backend for rustc $TOOLCHAIN" \
+              --notes "Upstream rustc_codegen_cranelift, built from rustc $TOOLCHAIN's own source commit. Install with \`brrrlift install --toolchain $TOOLCHAIN\`."
+          fi
+          gh release upload "$tag" dist/* --clobber

@@ -1,0 +1,4 @@
+# The stable toolchains brrrlift publishes a backend for, one per line: a GitHub release `rustc-<version>`
+# each, with one backend per host in `.github/workflows/backends.yml`. Add the pin a repository moves to.
+1.99.1   # auto-mobile-oss/simee
+1.100.1  # tinkworks/mek, tinkworks/rust-build and its tools

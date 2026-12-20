@@ -1,0 +1,187 @@
+//! The decisions, with no I/O: which compiler this is, where its backend lives, what a release calls it,
+//! and how a rustc command line changes to use it.
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
+/// What `rustc -vV` says about one compiler. A backend is built from, and only loads into, the compiler
+/// with this exact `commit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Rustc {
+    /// `1.99.1`, `1.103.0-nightly`.
+    pub(crate) release: String,
+    /// The full rust-lang/rust commit the compiler was built from.
+    pub(crate) commit: String,
+    /// The host triple, which is also the backend's target.
+    pub(crate) host: String,
+}
+
+impl Rustc {
+    /// Reads `rustc -vV`'s output.
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        let field = |name: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && *value != "unknown")
+                .map(str::to_owned)
+        };
+        let release = field("release").ok_or("`rustc -vV` names no release")?;
+        let commit = field("commit-hash").ok_or("`rustc -vV` names no commit-hash (a compiler built from a local tree?)")?;
+        if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("`rustc -vV`'s commit-hash is not a full commit: {commit}"));
+        }
+        let host = field("host").ok_or("`rustc -vV` names no host")?;
+        Ok(Self { release, commit, host })
+    }
+
+    /// A stable release (`1.99.1`) has a GitHub release of prebuilt backends; a nightly or beta has none.
+    pub(crate) fn is_stable(&self) -> bool {
+        self.release.split('.').count() == 3 && self.release.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    }
+
+    /// The tag of the GitHub release that holds this compiler's backends.
+    pub(crate) fn release_tag(&self) -> Option<String> {
+        self.is_stable().then(|| format!("rustc-{}", self.release))
+    }
+
+    /// Where the backend for this compiler is installed under `home`. The commit is in the name, so two
+    /// nightlies of the same release never share a file.
+    pub(crate) fn backend_path(&self, home: &Path) -> PathBuf {
+        home.join(format!("{}-{}", self.release, &self.commit[..9])).join(&self.host).join(dylib_name(&self.host))
+    }
+
+    /// The backend's file name in a release: one file per host.
+    pub(crate) fn asset_name(&self) -> String {
+        let name = dylib_name(&self.host);
+        let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+        format!("{stem}-{}.{ext}", self.host)
+    }
+}
+
+/// The file `cg_clif`'s build produces on `host`.
+pub(crate) fn dylib_name(host: &str) -> &'static str {
+    if host.contains("-windows") {
+        "rustc_codegen_cranelift.dll"
+    } else if host.contains("-apple-") {
+        "librustc_codegen_cranelift.dylib"
+    } else {
+        "librustc_codegen_cranelift.so"
+    }
+}
+
+/// The rustc arguments a wrapper passes on: the same, plus `-Zcodegen-backend=<backend>`. A version query
+/// is left alone, and so is a command line that already names a backend.
+pub(crate) fn wrap_args(args: &[OsString], backend: &Path) -> Vec<OsString> {
+    let names_backend = args.iter().any(|a| a.as_encoded_bytes().starts_with(b"-Zcodegen-backend"));
+    let asks_version = args.iter().any(|a| a == "-vV" || a == "-V" || a == "--version");
+    let mut out = args.to_vec();
+    if !names_backend && !asks_version {
+        let mut flag = OsString::from("-Zcodegen-backend=");
+        flag.push(backend.as_os_str());
+        out.push(flag);
+    }
+    out
+}
+
+/// The SHA-256 a `SHA256SUMS` file (`sha256sum`'s format) gives `name`.
+pub(crate) fn sum_for<'a>(sums: &'a str, name: &str) -> Option<&'a str> {
+    sums.lines().find_map(|line| {
+        let (sum, file) = line.split_once(char::is_whitespace)?;
+        let file = file.trim_start().trim_start_matches('*');
+        (file == name && sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sum)
+    })
+}
+
+/// True when `arg`, the first argument brrrlift got, is a subcommand or a flag of its own and not a
+/// rustc that cargo handed to it as `RUSTC_WRAPPER`.
+pub(crate) fn is_own_argument(arg: &OsStr) -> bool {
+    let bytes = arg.as_encoded_bytes();
+    bytes.starts_with(b"-") || matches!(bytes, b"build" | b"install" | b"path" | b"env" | b"cargo" | b"help")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STABLE: &str = "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nbinary: rustc\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\ncommit-date: 2026-10-13\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.1\nLLVM version: 23.1.1\n";
+
+    fn stable() -> Rustc {
+        Rustc::parse(STABLE).unwrap()
+    }
+
+    #[test]
+    fn reads_rustc_vv() {
+        let r = stable();
+        assert_eq!(r.release, "1.99.1");
+        assert_eq!(r.commit, "58cf8f9c35b355199727627d07ae34a4e2846d67");
+        assert_eq!(r.host, "x86_64-unknown-linux-gnu");
+    }
+
+    #[test]
+    fn a_compiler_with_no_commit_is_refused() {
+        let local = STABLE.replace("58cf8f9c35b355199727627d07ae34a4e2846d67", "unknown");
+        assert!(Rustc::parse(&local).unwrap_err().contains("commit-hash"));
+        let short = STABLE.replace("58cf8f9c35b355199727627d07ae34a4e2846d67", "58cf8f9c3");
+        assert!(Rustc::parse(&short).unwrap_err().contains("not a full commit"));
+        assert!(Rustc::parse("").is_err());
+    }
+
+    #[test]
+    fn only_a_stable_release_has_a_release_tag() {
+        assert_eq!(stable().release_tag().as_deref(), Some("rustc-1.99.1"));
+        let nightly = Rustc { release: "1.103.0-nightly".into(), ..stable() };
+        assert_eq!(nightly.release_tag(), None);
+        let beta = Rustc { release: "1.101.0-beta.3".into(), ..stable() };
+        assert_eq!(beta.release_tag(), None);
+    }
+
+    #[test]
+    fn the_backend_path_names_release_commit_and_host() {
+        assert_eq!(
+            stable().backend_path(Path::new("/c")),
+            Path::new("/c/1.99.1-58cf8f9c3/x86_64-unknown-linux-gnu/librustc_codegen_cranelift.so")
+        );
+    }
+
+    #[test]
+    fn asset_and_dylib_names_follow_the_host() {
+        assert_eq!(stable().asset_name(), "librustc_codegen_cranelift-x86_64-unknown-linux-gnu.so");
+        let mac = Rustc { host: "aarch64-apple-darwin".into(), ..stable() };
+        assert_eq!(mac.asset_name(), "librustc_codegen_cranelift-aarch64-apple-darwin.dylib");
+        let win = Rustc { host: "x86_64-pc-windows-msvc".into(), ..stable() };
+        assert_eq!(win.asset_name(), "rustc_codegen_cranelift-x86_64-pc-windows-msvc.dll");
+    }
+
+    #[test]
+    fn the_wrapper_adds_the_backend_once_and_not_to_version_queries() {
+        let backend = Path::new("/b/lib.so");
+        let args: Vec<OsString> = ["--crate-name", "x", "src/lib.rs"].map(OsString::from).to_vec();
+        let wrapped = wrap_args(&args, backend);
+        assert_eq!(wrapped.last().unwrap(), "-Zcodegen-backend=/b/lib.so");
+        assert_eq!(wrapped.len(), 4);
+        assert_eq!(wrap_args(&wrapped, backend), wrapped);
+        let version = vec![OsString::from("-vV")];
+        assert_eq!(wrap_args(&version, backend), version);
+    }
+
+    #[test]
+    fn sums_are_read_in_sha256sums_format() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let sums = format!("{a}  one.so\n{b} *two.so\nnot a line\n");
+        assert_eq!(sum_for(&sums, "one.so"), Some(a.as_str()));
+        assert_eq!(sum_for(&sums, "two.so"), Some(b.as_str()));
+        assert_eq!(sum_for(&sums, "three.so"), None);
+        assert_eq!(sum_for("xyz  one.so", "one.so"), None);
+    }
+
+    #[test]
+    fn own_arguments_are_told_from_a_rustc_path() {
+        assert!(is_own_argument(OsStr::new("cargo")));
+        assert!(is_own_argument(OsStr::new("--version")));
+        assert!(!is_own_argument(OsStr::new("/home/u/.rustup/toolchains/1.99.1/bin/rustc")));
+        assert!(!is_own_argument(OsStr::new("rustc")));
+        assert!(!is_own_argument(OsStr::new("clippy-driver")));
+    }
+}

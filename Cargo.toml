@@ -9,7 +9,8 @@ repository = "https://github.com/tinkworks/brrrlift"
 publish = false
 
 [dependencies]
-clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "env"] }
+sha2 = { version = "0.10", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"

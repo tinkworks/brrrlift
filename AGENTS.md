@@ -16,6 +16,25 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
   `CARGO_TARGET_TMPDIR`.
 - A number in the README names the machine, the date and the command that reproduces it.
 
+## Map
+
+- `src/plan.rs`: the decisions, no I/O: reading `rustc -vV`, where a backend lives and what a release calls it,
+  the wrapper's rustc arguments, `SHA256SUMS`. Must not break: a backend is keyed by the compiler's full commit,
+  and is only ever loaded into that compiler.
+- `src/main.rs`: the commands, and the `RUSTC_WRAPPER` mode (cargo runs `brrrlift <rustc> <args>`).
+  Must not break: `RUSTC_BOOTSTRAP` goes to rustc only, never to cargo or build scripts.
+- `tests/cli.rs`: the binary against a fake rustc and cargo, releases from `file://`.
+- `toolchains.txt`: the stable toolchains with a published backend.
+- `.github/workflows/backends.yml`: builds and publishes them per host.
+
+## Next
+
+1. First `Backends` run on main, then `brrrlift install` on a Mac (aarch64-apple-darwin never built here yet).
+2. Consumers: mek machines (backend file per toolchain in the image), ci-setup (fetch it keyed with the
+   toolchain), a non-required simee lane (`brrrlift cargo nextest run`).
+3. CLI releases through rust-build's `releases.py add`, so `cargo binstall brrrlift` works.
+4. Unwinding upstream: the one gap that fails simee's tests.
+
 ## Validate
 
 ```bash

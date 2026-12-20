@@ -1,14 +1,360 @@
 //! Builds and installs upstream's Cranelift codegen backend for each pinned Rust toolchain, and runs cargo with it.
+//!
+//! The decisions are in `plan.rs`; this file runs rustc, rustup, git, cargo and curl.
 
-use std::process::ExitCode;
+mod plan;
 
-use clap::Parser;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::{env, fs};
+
+use clap::{Parser, Subcommand};
+use sha2::{Digest, Sha256};
+
+use crate::plan::Rustc;
+
+/// Where releases are downloaded from: `<base>/<tag>/<asset>`.
+const RELEASES: &str = "https://github.com/tinkworks/brrrlift/releases/download";
+/// The rust-lang/rust repository a backend's source is fetched from, at the compiler's own commit.
+const RUST_REPO: &str = "https://github.com/rust-lang/rust";
+const CG_CLIF: &str = "compiler/rustc_codegen_cranelift";
+
+/// Exit code when there is no backend for this compiler: not installed, or no release has one.
+const NO_BACKEND: u8 = 2;
 
 #[derive(Parser)]
 #[command(name = "brrrlift", version, about)]
-struct Cli {}
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Builds the backend from the compiler's own source commit and installs it.
+    Build {
+        /// The rustup toolchain (default: the one rustup picks here, from rust-toolchain.toml).
+        #[arg(long)]
+        toolchain: Option<String>,
+        /// Also copy it here under its release name, and add its line to SHA256SUMS there.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Downloads the prebuilt backend for a stable toolchain, checks its SHA-256 and installs it.
+    Install {
+        #[arg(long)]
+        toolchain: Option<String>,
+        /// Where releases are: `<base>/rustc-<release>/<asset>` (default: this repository's GitHub releases).
+        #[arg(long, env = "BRRRLIFT_RELEASES", default_value = RELEASES)]
+        releases: String,
+    },
+    /// Prints the installed backend's path. Exits 2 if there is none.
+    Path {
+        #[arg(long)]
+        toolchain: Option<String>,
+    },
+    /// Prints the environment that makes cargo build with the backend, as `NAME=value` lines.
+    Env {
+        #[arg(long)]
+        toolchain: Option<String>,
+    },
+    /// Runs cargo with the backend, in its own target directory (`target/brrrlift` unless one is set).
+    Cargo {
+        #[arg(long)]
+        toolchain: Option<String>,
+        /// cargo's arguments.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        args: Vec<OsString>,
+    },
+}
+
+/// A failure, and the exit code it ends with.
+struct Fail(u8, String);
+
+impl From<String> for Fail {
+    fn from(message: String) -> Self {
+        Self(1, message)
+    }
+}
+
+impl From<&str> for Fail {
+    fn from(message: &str) -> Self {
+        Self(1, message.to_owned())
+    }
+}
 
 fn main() -> ExitCode {
-    let Cli {} = Cli::parse();
-    ExitCode::SUCCESS
+    let args: Vec<OsString> = env::args_os().collect();
+    // cargo runs `$RUSTC_WRAPPER <rustc> <args>`: brrrlift is that wrapper when `brrrlift cargo` set it up.
+    if let (Some(backend), Some(first)) = (env::var_os("BRRRLIFT_BACKEND"), args.get(1))
+        && !plan::is_own_argument(first)
+    {
+        return wrap(Path::new(&backend), &args[1], &args[2..]);
+    }
+    match run(Cli::parse_from(args)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Fail(code, message)) => {
+            eprintln!("brrrlift: {message}");
+            ExitCode::from(code)
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<(), Fail> {
+    match cli.command {
+        Cmd::Build { toolchain, out } => build(toolchain.as_deref(), out.as_deref()),
+        Cmd::Install { toolchain, releases } => install(toolchain.as_deref(), &releases),
+        Cmd::Path { toolchain } => {
+            println!("{}", installed(toolchain.as_deref())?.1.display());
+            Ok(())
+        }
+        Cmd::Env { toolchain } => {
+            for (name, value) in cargo_env(toolchain.as_deref())? {
+                println!("{name}={}", value.to_string_lossy());
+            }
+            Ok(())
+        }
+        Cmd::Cargo { toolchain, args } => {
+            let status = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+                .args(&args)
+                .envs(cargo_env(toolchain.as_deref())?)
+                .status()
+                .map_err(|e| format!("can't run cargo: {e}"))?;
+            match status.code() {
+                Some(0) => Ok(()),
+                code => Err(Fail(code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1), format!("cargo exited with {status}"))),
+            }
+        }
+    }
+}
+
+/// Runs rustc (or the wrapper that was set before brrrlift's, such as sccache) with the backend.
+fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
+    let args = plan::wrap_args(args, backend);
+    let mut command = match env::var_os("BRRRLIFT_INNER_WRAPPER").filter(|w| !w.is_empty()) {
+        Some(inner) => {
+            let mut c = Command::new(inner);
+            c.arg(rustc);
+            c
+        }
+        None => Command::new(rustc),
+    };
+    // `-Z` needs it, and only rustc gets it: cargo and build scripts still see a stable compiler.
+    command.args(&args).env("RUSTC_BOOTSTRAP", "1");
+    match command.status() {
+        Ok(status) => ExitCode::from(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1)),
+        Err(e) => {
+            eprintln!("brrrlift: can't run {}: {e}", rustc.to_string_lossy());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The environment `brrrlift cargo` runs cargo with.
+fn cargo_env(toolchain: Option<&str>) -> Result<Vec<(&'static str, OsString)>, Fail> {
+    let (_, backend) = installed(toolchain)?;
+    let me = env::current_exe().map_err(|e| format!("can't find brrrlift's own path: {e}"))?;
+    let mut vars = vec![
+        ("BRRRLIFT_BACKEND", backend.into_os_string()),
+        ("RUSTC_WRAPPER", me.into_os_string()),
+        ("BRRRLIFT_INNER_WRAPPER", env::var_os("RUSTC_WRAPPER").unwrap_or_default()),
+    ];
+    // An LLVM build and a Cranelift build never share a target directory: switching would rebuild everything.
+    if env::var_os("CARGO_TARGET_DIR").is_none() {
+        vars.push(("CARGO_TARGET_DIR", OsString::from("target/brrrlift")));
+    }
+    if let Some(t) = toolchain {
+        vars.push(("RUSTUP_TOOLCHAIN", t.into()));
+    }
+    Ok(vars)
+}
+
+/// The compiler `toolchain` names, or the one rustup (or `$RUSTC`) picks in this directory.
+fn probe(toolchain: Option<&str>) -> Result<Rustc, Fail> {
+    let mut command = match toolchain {
+        Some(t) => {
+            let mut c = Command::new("rustup");
+            c.args(["run", t, "rustc"]);
+            c
+        }
+        None => Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())),
+    };
+    let out = command.arg("-vV").output().map_err(|e| format!("can't run rustc -vV: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("rustc -vV failed: {}", String::from_utf8_lossy(&out.stderr).trim()).into());
+    }
+    Ok(Rustc::parse(&String::from_utf8_lossy(&out.stdout))?)
+}
+
+/// `$BRRRLIFT_HOME`, else `$XDG_CACHE_HOME/brrrlift`, else `~/.cache/brrrlift`.
+fn home() -> Result<PathBuf, Fail> {
+    if let Some(h) = env::var_os("BRRRLIFT_HOME") {
+        return Ok(h.into());
+    }
+    if let Some(c) = env::var_os("XDG_CACHE_HOME") {
+        return Ok(Path::new(&c).join("brrrlift"));
+    }
+    let user = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).ok_or("no HOME: set BRRRLIFT_HOME")?;
+    Ok(Path::new(&user).join(".cache").join("brrrlift"))
+}
+
+/// The compiler, and its installed backend; exit 2 when it has none.
+fn installed(toolchain: Option<&str>) -> Result<(Rustc, PathBuf), Fail> {
+    let rustc = probe(toolchain)?;
+    let path = rustc.backend_path(&home()?);
+    if !path.is_file() {
+        let how = if rustc.is_stable() { "`brrrlift install` or `brrrlift build`" } else { "`brrrlift build`" };
+        return Err(Fail(NO_BACKEND, format!("no backend for rustc {} ({}): run {how}", rustc.release, rustc.host)));
+    }
+    Ok((rustc, path))
+}
+
+fn install(toolchain: Option<&str>, releases: &str) -> Result<(), Fail> {
+    let rustc = probe(toolchain)?;
+    let Some(tag) = rustc.release_tag() else {
+        return Err(Fail(
+            NO_BACKEND,
+            format!("rustc {} is not a stable release, so no release has its backend: run `brrrlift build`", rustc.release),
+        ));
+    };
+    let dest = rustc.backend_path(&home()?);
+    let dir = dest.parent().ok_or("backend path has no parent")?;
+    fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    let asset = rustc.asset_name();
+    let base = releases.trim_end_matches('/');
+    let sums = fetch(&format!("{base}/{tag}/SHA256SUMS"), &dir.join("SHA256SUMS.part"))
+        .map_err(|e| Fail(NO_BACKEND, format!("no release {tag} with a backend for {}: {e}", rustc.host)))?;
+    let sums = String::from_utf8_lossy(&sums).into_owned();
+    let want = plan::sum_for(&sums, &asset).ok_or_else(|| Fail(NO_BACKEND, format!("release {tag} has no {asset}")))?;
+    let part = dir.join(format!("{asset}.part"));
+    let bytes = fetch(&format!("{base}/{tag}/{asset}"), &part)?;
+    let got = sha256(&bytes);
+    if got != want {
+        let _ = fs::remove_file(&part);
+        return Err(format!("{asset}: SHA-256 is {got}, SHA256SUMS says {want}").into());
+    }
+    fs::rename(&part, &dest).map_err(|e| format!("can't install {}: {e}", dest.display()))?;
+    println!("{}", dest.display());
+    Ok(())
+}
+
+/// Downloads `url` to `part` with curl and returns its bytes; `part` is left for the caller to rename.
+fn fetch(url: &str, part: &Path) -> Result<Vec<u8>, String> {
+    let status = Command::new("curl")
+        .args(["-fsSL", "--retry", "3", "-o"])
+        .arg(part)
+        .arg(url)
+        .status()
+        .map_err(|e| format!("can't run curl: {e}"))?;
+    if !status.success() {
+        let _ = fs::remove_file(part);
+        return Err(format!("{url}: curl {status}"));
+    }
+    let bytes = fs::read(part).map_err(|e| format!("{}: {e}", part.display()))?;
+    if part.extension().is_some_and(|e| e == "part") && part.file_name().is_some_and(|n| n == "SHA256SUMS.part") {
+        let _ = fs::remove_file(part);
+    }
+    Ok(bytes)
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().fold(String::with_capacity(64), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
+    let rustc = probe(toolchain)?;
+    let toolchain = match toolchain {
+        Some(t) => t.to_owned(),
+        None => active_toolchain()?,
+    };
+    let home = home()?;
+    // rustc-dev to link against rustc_driver, llvm-tools for the libLLVM it links.
+    step("rustup", Command::new("rustup").args(["component", "add", "rustc-dev", "llvm-tools", "--toolchain", &toolchain]))?;
+
+    // Only cg_clif's directory, at the compiler's own commit: about 10 MB and a second, not the whole tree.
+    let src = home.join("src").join(&rustc.commit);
+    if !src.join(CG_CLIF).join("Cargo.toml").is_file() {
+        fs::create_dir_all(&src).map_err(|e| format!("can't create {}: {e}", src.display()))?;
+        let git = |args: &[&str]| {
+            let mut c = Command::new("git");
+            c.arg("-C").arg(&src).args(args);
+            c
+        };
+        step("git", &mut git(&["init", "-q"]))?;
+        step("git", &mut git(&["sparse-checkout", "set", "--no-cone", &format!("/{CG_CLIF}/")]))?;
+        step("git", &mut git(&["fetch", "-q", "--depth", "1", "--filter=blob:none", RUST_REPO, &rustc.commit]))?;
+        step("git", &mut git(&["checkout", "-q", "FETCH_HEAD"]))?;
+    }
+
+    // cg_clif's own rust-toolchain.toml names a nightly; the toolchain asked for wins.
+    let target = home.join("target").join(&rustc.commit);
+    step(
+        "cargo build",
+        Command::new("cargo")
+            .args(["build", "--release", "--locked", "--manifest-path"])
+            .arg(src.join(CG_CLIF).join("Cargo.toml"))
+            .env("RUSTUP_TOOLCHAIN", &toolchain)
+            .env("RUSTC_BOOTSTRAP", "1")
+            .env("CARGO_TARGET_DIR", &target)
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTFLAGS"),
+    )?;
+    let built = target.join("release").join(plan::dylib_name(&rustc.host));
+
+    // It must compile and run a program before it is installed.
+    let smoke = target.join("smoke");
+    fs::create_dir_all(&smoke).map_err(|e| format!("{}: {e}", smoke.display()))?;
+    let hello = smoke.join("hello.rs");
+    fs::write(&hello, "fn main() { println!(\"brrr {}\", 6 * 7); }\n").map_err(|e| format!("{}: {e}", hello.display()))?;
+    let exe = smoke.join(if rustc.host.contains("-windows") { "hello.exe" } else { "hello" });
+    let mut flag = OsString::from("-Zcodegen-backend=");
+    flag.push(&built);
+    step(
+        "smoke compile",
+        Command::new("rustc").arg(flag).arg(&hello).arg("-o").arg(&exe).env("RUSTUP_TOOLCHAIN", &toolchain).env("RUSTC_BOOTSTRAP", "1"),
+    )?;
+    let ran = Command::new(&exe).output().map_err(|e| format!("can't run the smoke program: {e}"))?;
+    if String::from_utf8_lossy(&ran.stdout).trim() != "brrr 42" {
+        return Err(format!("the smoke program printed {:?}", String::from_utf8_lossy(&ran.stdout)).into());
+    }
+
+    let dest = rustc.backend_path(&home);
+    let dir = dest.parent().ok_or("backend path has no parent")?;
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    fs::copy(&built, &dest).map_err(|e| format!("can't install {}: {e}", dest.display()))?;
+    if let Some(out) = out {
+        let bytes = fs::read(&built).map_err(|e| format!("{}: {e}", built.display()))?;
+        fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+        let asset = rustc.asset_name();
+        fs::write(out.join(&asset), &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+        let sums = out.join("SHA256SUMS");
+        let text = fs::read_to_string(&sums).unwrap_or_default();
+        let mut lines: Vec<String> = text.lines().filter(|l| !l.ends_with(&format!(" {asset}"))).map(str::to_owned).collect();
+        lines.push(format!("{}  {asset}", sha256(&bytes)));
+        lines.sort_by(|a, b| a.get(66..).cmp(&b.get(66..)));
+        fs::write(&sums, lines.join("\n") + "\n").map_err(|e| format!("{}: {e}", sums.display()))?;
+    }
+    println!("{}", dest.display());
+    Ok(())
+}
+
+/// The toolchain rustup picks in this directory, by its full name.
+fn active_toolchain() -> Result<String, Fail> {
+    let out = Command::new("rustup").args(["show", "active-toolchain"]).output().map_err(|e| format!("can't run rustup: {e}"))?;
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .filter(|_| out.status.success())
+        .map(str::to_owned)
+        .ok_or_else(|| "rustup names no active toolchain here: pass --toolchain".into())
+}
+
+fn step(what: &str, command: &mut Command) -> Result<(), Fail> {
+    let status = command.status().map_err(|e| format!("can't run {what}: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("{what} failed: {status}").into()) }
 }
