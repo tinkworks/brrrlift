@@ -85,6 +85,21 @@ jobs:
           cargo new -q --lib --vcs none "$RUNNER_TEMP/smoke"
           cd "$RUNNER_TEMP/smoke"
           "$brrrlift" cargo --toolchain "$TOOLCHAIN" test
+      # patches/0002's intrinsics give the same results on the backend as on LLVM (x86_64 hosts only).
+      - name: x86 intrinsics match LLVM
+        if: runner.arch == 'X64'
+        run: |
+          set -euo pipefail
+          check="$PWD/patches/checks/x86-intrinsics.rs"
+          backend=$(target/release/brrrlift path --toolchain "$TOOLCHAIN")
+          mkdir "$RUNNER_TEMP/x86"
+          cd "$RUNNER_TEMP/x86"
+          rustup run "$TOOLCHAIN" rustc --edition 2021 -O "$check" -o llvm
+          RUSTC_BOOTSTRAP=1 rustup run "$TOOLCHAIN" rustc --edition 2021 -Zcodegen-backend="$backend" "$check" -o clif
+          ./llvm >llvm.txt
+          ./clif >clif.txt
+          test "$(wc -l <llvm.txt)" -gt 100
+          cmp llvm.txt clif.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: backend-${{ matrix.toolchain }}-${{ env.HOST }}

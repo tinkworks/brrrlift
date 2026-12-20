@@ -1,0 +1,157 @@
+diff --git a/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs b/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs
+index 136e989..c2263f0 100644
+--- a/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs
++++ b/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs
+@@ -173,7 +173,7 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
+             }
+         }
+ 
+-        "llvm.x86.sse.max.ps" => {
++        "llvm.x86.sse.max.ps" | "llvm.x86.avx.max.ps.256" => {
+             // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_max_ps&ig_expand=4357
+             intrinsic_args!(fx, args => (a, b); intrinsic);
+ 
+@@ -186,7 +186,7 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
+             );
+         }
+ 
+-        "llvm.x86.sse.min.ps" => {
++        "llvm.x86.sse.min.ps" | "llvm.x86.avx.min.ps.256" => {
+             // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_min_ps&ig_expand=4489
+             intrinsic_args!(fx, args => (a, b); intrinsic);
+ 
+@@ -503,7 +503,10 @@ fn select4(
+                 },
+             );
+         }
+-        "llvm.x86.sse2.psra.w" => {
++        "llvm.x86.sse2.psra.w"
++        | "llvm.x86.sse2.psra.d"
++        | "llvm.x86.avx2.psra.w"
++        | "llvm.x86.avx2.psra.d" => {
+             intrinsic_args!(fx, args => (a, count); intrinsic);
+ 
+             let count_lane = count.force_stack(fx).0.load(fx, types::I64, MemFlagsData::trusted());
+@@ -628,7 +631,7 @@ fn select4(
+             }
+         }
+ 
+-        "llvm.x86.ssse3.pmul.hr.sw.128" => {
++        "llvm.x86.ssse3.pmul.hr.sw.128" | "llvm.x86.avx2.pmul.hr.sw" => {
+             // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_mulhrs_epi16&ig_expand=4782
+             intrinsic_args!(fx, args => (a, b); intrinsic);
+ 
+@@ -1346,6 +1349,113 @@ fn select4(
+             );
+         }
+ 
++        "llvm.x86.sse2.psrl.w"
++        | "llvm.x86.sse2.psrl.d"
++        | "llvm.x86.sse2.psrl.q"
++        | "llvm.x86.avx2.psrl.w"
++        | "llvm.x86.avx2.psrl.d"
++        | "llvm.x86.avx2.psrl.q"
++        | "llvm.x86.sse2.psll.w"
++        | "llvm.x86.sse2.psll.d"
++        | "llvm.x86.sse2.psll.q"
++        | "llvm.x86.avx2.psll.w"
++        | "llvm.x86.avx2.psll.d"
++        | "llvm.x86.avx2.psll.q" => {
++            // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_srl_epi32
++            // Every lane is shifted by the low 64 bits of `count`; a count of the lane's width or more gives 0.
++            intrinsic_args!(fx, args => (a, count); intrinsic);
++
++            let left = intrinsic.contains(".psll.");
++            let count_lane = count.force_stack(fx).0.load(fx, types::I64, MemFlagsData::trusted());
++            let lane_ty = fx.clif_type(a.layout().ty.simd_size_and_type(fx.tcx).1).unwrap();
++            let lane_bits = fx.bcx.ins().iconst(types::I64, i64::from(lane_ty.bits()));
++            let in_range = fx.bcx.ins().icmp(IntCC::UnsignedLessThan, count_lane, lane_bits);
++
++            // FIXME use vector instructions when possible
++            simd_for_each_lane(fx, a, ret, &|fx, _lane_ty, _res_lane_ty, a_lane| {
++                let shifted = if left {
++                    fx.bcx.ins().ishl(a_lane, count_lane)
++                } else {
++                    fx.bcx.ins().ushr(a_lane, count_lane)
++                };
++                let zero = fx.bcx.ins().iconst(lane_ty, 0);
++                fx.bcx.ins().select(in_range, shifted, zero)
++            });
++        }
++
++        "llvm.x86.sse.rcp.ps"
++        | "llvm.x86.avx.rcp.ps.256"
++        | "llvm.x86.sse.rsqrt.ps"
++        | "llvm.x86.avx.rsqrt.ps.256" => {
++            // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_rcp_ps
++            // The instructions return an approximation with a relative error of at most 1.5 * 2^-12; the
++            // exact quotient is inside that bound, though it is not the bits the hardware returns.
++            intrinsic_args!(fx, args => (a); intrinsic);
++
++            let rsqrt = intrinsic.contains("rsqrt");
++            simd_for_each_lane(fx, a, ret, &|fx, _lane_ty, _res_lane_ty, a_lane| {
++                let one = fx.bcx.ins().f32const(1.0);
++                let divisor = if rsqrt { fx.bcx.ins().sqrt(a_lane) } else { a_lane };
++                fx.bcx.ins().fdiv(one, divisor)
++            });
++        }
++
++        "llvm.x86.avx.cvt.ps2dq.256" => {
++            // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm256_cvtps_epi32
++            // `llvm.x86.sse2.cvtps2dq` on each 128-bit half, for the same reason it is inline asm.
++            intrinsic_args!(fx, args => (a); intrinsic);
++
++            for half in 0..2 {
++                let a_half = a.value_typed_lane(fx, fx.tcx.types.u128, half).load_scalar(fx);
++                let ret_half = ret.place_typed_lane(fx, fx.tcx.types.u128, half);
++                codegen_inline_asm_inner(
++                    fx,
++                    &[InlineAsmTemplatePiece::String("cvtps2dq xmm0, xmm0".into())],
++                    &[CInlineAsmOperand::InOut {
++                        reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::xmm0)),
++                        _late: true,
++                        in_value: a_half,
++                        out_place: Some(ret_half),
++                    }],
++                    InlineAsmOptions::NOSTACK | InlineAsmOptions::PURE | InlineAsmOptions::NOMEM,
++                );
++            }
++        }
++
++        "llvm.x86.vcvtps2ph.256" => {
++            // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm256_cvtps_ph
++            // `llvm.x86.vcvtps2ph.128` on each half: four floats in, four halves (64 bits) out.
++            intrinsic_args!(fx, args => (a, _imm8); intrinsic);
++
++            let imm8 =
++                if let Some(imm8) = crate::constant::mir_operand_get_const_val(fx, &args[1].node) {
++                    imm8
++                } else {
++                    fx.tcx
++                        .dcx()
++                        .span_fatal(span, "Index argument for `_mm256_cvtps_ph` is not a constant");
++                };
++            let imm8 = imm8.to_u32();
++
++            for half in 0..2 {
++                let a_half = a.value_typed_lane(fx, fx.tcx.types.u128, half).load_scalar(fx);
++                let ret_half = ret.place_typed_lane(fx, fx.tcx.types.u64, half);
++                codegen_inline_asm_inner(
++                    fx,
++                    &[InlineAsmTemplatePiece::String(
++                        format!("vcvtps2ph xmm0, xmm0, {imm8}").into(),
++                    )],
++                    &[CInlineAsmOperand::InOut {
++                        reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::xmm0)),
++                        _late: true,
++                        in_value: a_half,
++                        out_place: Some(ret_half),
++                    }],
++                    InlineAsmOptions::NOSTACK | InlineAsmOptions::PURE | InlineAsmOptions::NOMEM,
++                );
++            }
++        }
++
+         _ => {
+             fx.tcx
+                 .dcx()
