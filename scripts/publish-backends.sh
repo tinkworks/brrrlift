@@ -43,7 +43,7 @@ done <<<"$listing"$'\n'"$tags"
 # release. A deleted release (or a tag left without one) is a gap no later build can fill: published releases and their
 # tags are never deleted.
 for ((n = 1; n <= newest; n++)); do
-  [[ -n "${published[$n]:-}" ]] || { echo "::error::build $n of $base has no published release (deleted?): releases are never deleted, so this needs the owner"; exit 1; }
+  [[ -n "${published[$n]:-}" ]] || { echo "::error::build $n of $base has no published release: a published release is never removed, so this needs the owner"; exit 1; }
 done
 next=$((newest + 1))
 if ((next == 1)); then tag=$base; else tag="$base-$next"; fi
