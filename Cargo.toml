@@ -6,6 +6,18 @@ edition = "2024"
 rust-version = "1.100"
 license = "FSL-1.1-ALv2"
 repository = "https://github.com/tinkworks/brrrlift"
+readme = "README.md"
+keywords = ["cranelift", "cargo", "build", "compiler", "codegen"]
+categories = ["development-tools", "development-tools::build-utils"]
+# patches/ is compiled in (src/patches.rs include_str!), so the package needs it.
+include = ["src/**", "patches/**", "README.md", "CHANGELOG.md", "LICENSE-FSL.md"]
+
+# The release archives are named `<name>-<target>-v<version>.tar.gz` with the binary at the top
+# (release.yml, build job): cargo-binstall's default, written out so a change to one shows in the other.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }-v{ version }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
 
 [dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "env"] }
