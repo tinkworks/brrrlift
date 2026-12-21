@@ -25,7 +25,7 @@ It pays where much code is generated: cold builds and first test builds. Not the
 ## Use
 
 ```bash
-cargo install --git https://github.com/tinkworks/brrrlift
+cargo binstall brrrlift            # or: cargo install brrrlift (from 0.1.0)
 cd your-repo                       # its rust-toolchain.toml picks the compiler
 brrrlift install                   # prebuilt backend for a stable toolchain, SHA-256 checked
 brrrlift build                     # or build it here from source (needs git; ~2.5 min on 4 vCPU)
