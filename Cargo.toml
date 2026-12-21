@@ -1,7 +1,7 @@
 [package]
 name = "brrrlift"
 description = "Builds and installs upstream's Cranelift codegen backend for each pinned Rust toolchain, and runs cargo with it."
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 license = "FSL-1.1-ALv2"
