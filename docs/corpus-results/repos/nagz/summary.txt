@@ -1,0 +1,12 @@
+name	nagz
+url	https://github.com/tinkworks/nagz
+commit	a67b69cff719997a325bc5c1ba75a0eddb765cd3
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	726 tests: 726 passed; build 37 s, tests 184 s, target 686 MB, nextest exit 0
+clif	726 tests: 724 passed, 1 timed out, 1 killed by a signal; build 32 s, tests 262 s, target 750 MB, nextest exit 100
+differences	2: 1 differs every time, 1 flaky on LLVM too
+unsupported in test binaries	0

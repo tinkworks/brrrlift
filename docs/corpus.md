@@ -10,7 +10,7 @@ as such, and none of them counts as a result. The explanation of each difference
 follow when it ends. Per-repository results (summary, each test by name on both sides, the reruns) are in
 [`docs/corpus-results/`](corpus-results/).
 
-### tinkworks repositories: 26 of 32 finished
+### tinkworks repositories: 27 of 32 finished
 
 | Repository | Commit | Toolchain, backend | LLVM | Cranelift | Differing, after 5 reruns each | Unsupported names in test binaries |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -23,6 +23,7 @@ follow when it ends. Per-repository results (summary, each test by name on both 
 | kae-spectra-sys | `add07df424c9` | 1.99.1, `rustc-1.99.1-5` | 21 tests: 20 passed, 1 skipped | 21 tests: 20 passed, 1 skipped | 0 | 0 |
 | lock-rules | `3ed609325626` | 1.100.1, `rustc-1.100.1-5` | 167 tests: 165 passed, 2 skipped | 167 tests: 165 passed, 2 skipped | 0 | 0 |
 | lorz | `1b54428d37ae` | 1.99.1, `rustc-1.99.1-5` | 1 tests: 1 passed | 1 tests: 1 passed | 0 | 0 |
+| nagz | `a67b69cff719` | 1.100.1, `rustc-1.100.1-5` | 726 tests: 726 passed | 726 tests: 724 passed, 1 timed out, 1 killed by a signal | 2: 1 differs every time, 1 flaky on LLVM too | 0 |
 | one-unit | `6852bc8f4ae9` | 1.100.1, `rustc-1.100.1-5` | 262 tests: 262 passed | 262 tests: 262 passed | 0 | 0 |
 | perf-report | `d521ff5c7c2c` | 1.100.1, `rustc-1.100.1-5` | 102 tests: 100 passed, 2 failed | 102 tests: 100 passed, 2 failed | 0 | 0 |
 | pgmig | `35bf900e1eae` | 1.100.1, `rustc-1.100.1-5` | 1043 tests: 1042 passed, 1 skipped | 1043 tests: 1042 passed, 1 skipped | 0 | 0 |
@@ -41,7 +42,7 @@ follow when it ends. Per-repository results (summary, each test by name on both 
 | tlala | `a7be076fedb2` | 1.100.1, `rustc-1.100.1-5` | 30 tests: 30 passed | 30 tests: 30 passed | 0 | 0 |
 | tot | `24f65a0bbbae` | 1.99.1, `rustc-1.99.1-5` | 393 tests: 389 passed, 4 skipped | 393 tests: 389 passed, 4 skipped | 0 | 0 |
 
-Not finished, not run yet: nagz, rok, pgmem, mek, waaagh, spectra.
+Not finished, not run yet: rok, pgmem, mek, waaagh, spectra.
 
 ### Widely used crates: 0 of 14 finished
 
