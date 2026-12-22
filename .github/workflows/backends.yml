@@ -132,6 +132,18 @@ jobs:
       - name: lldb on the backend
         if: runner.os == 'macOS'
         run: patches/checks/lldb.sh "$TOOLCHAIN" "$(target/release/brrrlift path --toolchain "$TOOLCHAIN")" "$RUNNER_TEMP/lldb"
+      # Statics of every kind of type patches/0006 describes print as on LLVM, in gdb on x86_64 Linux and in lldb on
+      # macOS, and llvm-dwarfdump --verify finds no errors in the backend's objects (patches/checks/debug-types.sh, a few
+      # seconds).
+      - name: Debug types match LLVM
+        if: (runner.os == 'Linux' && runner.arch == 'X64') || runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          if [[ $RUNNER_OS == Linux ]]; then
+            command -v gdb >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q gdb; }
+            compgen -c llvm-dwarfdump | grep -q . || { sudo apt-get update -q && sudo apt-get install -y -q llvm; }
+          fi
+          patches/checks/debug-types.sh "$TOOLCHAIN" "$(target/release/brrrlift path --toolchain "$TOOLCHAIN")" "$RUNNER_TEMP/types"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: backend-${{ matrix.toolchain }}-${{ env.HOST }}

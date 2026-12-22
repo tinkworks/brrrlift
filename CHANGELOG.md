@@ -24,6 +24,12 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
   ([#44](https://github.com/tinkworks/brrrlift/issues/44)). Builds `-7` and `-8` broke them; it needs `-9` or later, or one
   built with this version. If `brrrlift build` then says that patch 0004 neither applies nor is in the source, an
   unreleased version patched it: delete `src` in `~/.cache/brrrlift` (or in `$BRRRLIFT_HOME`).
+- gdb and lldb show structs, enums (`Option` too), unions, references, raw pointers, `Box`, `&str`, slices, trait
+  objects, function pointers and atomics in a program built with the backend as in one built with LLVM, where they
+  showed raw bytes or a bare pointer, and gdb loads rustc's pretty printers for `Vec`, `String`, `HashMap` and the rest
+  ([#49](https://github.com/tinkworks/brrrlift/issues/49)). With `debug = 1` a program now has no types and no
+  statics in its debug info, as on LLVM. It needs build `-11` or later, or one built with this version, and a clean
+  target folder as above.
 
 ## [0.1.0] - 2026-12-21
 

@@ -247,9 +247,10 @@ releases need. Releases that exist now were published before the setting, so the
 - On Apple silicon `scripts/check-panics.sh` compares a program that catches panics in some 30 ways with LLVM's, builds a
   `no_std` crate with `panic = "abort"` as a program, a staticlib in a C program and a library in a std program, and runs
   for each Mac backend before it is published. A panic can't start in or cross inline assembly (upstream's limit).
-- brrrlift carries five patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
+- brrrlift carries six patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
   form Apple's linker takes, which with `panic = "abort"` name `rust_eh_personality` only where LLVM's objects do (0004).
-  Two, a call's line in a backtrace (0003) and debug info on macOS (0005), are under "Inline asm, backtraces and debuggers" below. Two are for x86: the 256- and 512-bit `pclmulqdq` intrinsics,
+  Three, a call's line in a backtrace (0003), debug info on macOS (0005) and debug info types (0006), are under "Inline
+  asm, backtraces and debuggers" below. Two are for x86: the 256- and 512-bit `pclmulqdq` intrinsics,
   without which crc32fast (png, zip) aborted on a host with VPCLMULQDQ, and 24 more x86 intrinsics (the shifts by a
   count in a register, `rcp`, `rsqrt` and the 256-bit `min`, `max`, `cvt.ps2dq` and `vcvtps2ph`), without which
   a desktop app's tests aborted in `_mm_srl_epi32`. The latter (0002) makes upstream's 128-bit `min` and `max` return
@@ -285,13 +286,23 @@ releases need. Releases that exist now were published before the setting, so the
     (some of std's in dev builds, more in optimized ones), the backend's debug info doesn't say so: LLVM shows a frame
     for each function, the backend one, with the outer function's name and the inlined function's line.
   - lldb breaks on a line, steps over and into calls, `finish`es with the returned value and walks the stack as on LLVM,
-    with `"unpacked"` and `"packed"` (`patches/checks/lldb.sh`). It prints statics that are numbers, `bool`s, `char`s, or
-    arrays or tuples of those; a struct or an enum (so an atomic or an `Option` too) shows as raw bytes, and a `&str` or
-    a slice as a bare pointer, where LLVM's show their fields. Stepping past a function's closing
-    brace can take one `next` more than on LLVM.
+    with `"unpacked"` and `"packed"` (`patches/checks/lldb.sh`). Stepping past a function's closing brace can take one
+    `next` more than on LLVM.
   - gdb breaks on a line, steps over and into calls, `finish`es with the returned value and walks the stack as on LLVM
     (`patches/checks/debugger.sh`). Neither debugger shows arguments or local variables: the backend writes no
     debuginfo for them ([#36](https://github.com/tinkworks/brrrlift/issues/36)).
+  - With patch 0006 both debuggers print a static of these types as on LLVM: structs, tuple structs, generic and
+    packed ones, enums (fieldless, with fields, with negative tags, niche-encoded like `Option<&T>` and
+    `Option<Option<bool>>`), unions, references, raw pointers, `Box`, `&str`, slices, trait objects, function
+    pointers, atomics and recursive types; `Vec`, `String`, `HashMap`, `Rc`, `Arc`, `Cell` and `RefCell` through
+    rustc's pretty printers, which gdb now loads from the program (`.debug_gdb_scripts`), as from LLVM's.
+    `patches/checks/debug-types.sh` prints 67 statics with `print` and `ptype` in gdb on x86_64 Linux and with `target
+    variable` in lldb on macOS, compares each with LLVM's, and runs `llvm-dwarfdump --verify` on the backend's
+    objects. Closures, coroutines and function items still show as raw bytes. So does an enum with fields and a tag wider
+    than 64 bits, such as `Option<u128>` and `Option<NonZeroU128>`: the debuggers can't read such a tag, and on LLVM's
+    build lldb shows a `Some(1 << 100)` as `None`. An enum without fields does if a value needs more than 64 bits.
+    With `debug = 1` there are no types and no statics, as on LLVM. Builds before `-11` show every struct and enum as
+    raw bytes, and a `&str` or a slice as a bare pointer ([#49](https://github.com/tinkworks/brrrlift/issues/49)).
 - `opt-level` overrides do less: Cranelift's optimizer is not LLVM's.
 - Windows hosts: the names are there, the build has not been run.
 - Keep shipped artifacts on LLVM.
