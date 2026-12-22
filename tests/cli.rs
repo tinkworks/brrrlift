@@ -454,92 +454,370 @@ mod unix {
         }
     }
 
-    /// `scripts/measure-memory.py` in a scratch directory: its records, read and summed without a build.
+    /// `scripts/measure-memory.py` in a scratch directory, with a fake rustc, linker (`cc`), cargo and brrrlift first
+    /// on PATH. The fake cargo appends `TARGET=<its CARGO_TARGET_DIR> <its args>` to `calls`; with `FAKE_RUSTC` set
+    /// it runs one rustc, of crate `foo`, through `RUSTC_WRAPPER` the way cargo does.
     struct Measure {
         dir: PathBuf,
     }
 
     const MEASURE_SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/measure-memory.py");
 
-    const RUNS_HEAD: &str = "backend\trun\tjobs\tcgu\tdeps_opt\twall_s\texit\toom_kills\tcgroup_peak_mib\tbuild_peak_mib\t\
-                             rustc_peak_mib\trustc_peak_crate\tlink_peak_mib\tlink_peak_crate\tunfinished\tprocs\n";
+    /// runs.tsv's columns, in order, and the value a test row has unless it names another.
+    const RUN_DEFAULTS: [(&str, &str); 26] = [
+        ("backend", "llvm"),
+        ("run", "1"),
+        ("jobs", "default"),
+        ("cgu", "256"),
+        ("deps_opt", "profile"),
+        ("memory_max", "-"),
+        ("wall_s", "1.0"),
+        ("exit", "0"),
+        ("oom_kills", "0"),
+        ("cgroup_peak_mib", "-"),
+        ("build_peak_mib", "-"),
+        ("build_peak_from", "cgroup anon"),
+        ("rustc_peak_mib", "-"),
+        ("rustc_peak_crate", "-"),
+        ("link_peak_mib", "-"),
+        ("link_peak_crate", "-"),
+        ("rustcs", "1"),
+        ("links", "1"),
+        ("rustc_signaled", "-"),
+        ("unfinished", "-"),
+        ("load1", "0.00"),
+        ("rustc", "1.100.1-012345678"),
+        ("backend_build", "llvm"),
+        ("finished_utc", "-"),
+        ("procs", "p.procs.tsv"),
+        ("command", "cargo build"),
+    ];
+
+    /// A line of runs.tsv: the defaults, with `fields` in their place.
+    fn run_line(fields: &[(&str, &str)]) -> String {
+        for (k, _) in fields {
+            assert!(RUN_DEFAULTS.iter().any(|(d, _)| d == k), "no column {k}");
+        }
+        RUN_DEFAULTS.iter().map(|(k, v)| fields.iter().find(|(f, _)| f == k).map_or(*v, |(_, x)| *x)).collect::<Vec<_>>().join("\t")
+    }
+
+    /// A run that measured each peak (build, memory.peak, rustc, link), its largest rustc `a` and link `t`.
+    fn peak_line(fields: &[(&str, &str)], wall: &str, peaks: [&str; 4]) -> String {
+        let [build, cgroup, rustc, link] = peaks;
+        let more = [
+            ("wall_s", wall),
+            ("build_peak_mib", build),
+            ("cgroup_peak_mib", cgroup),
+            ("rustc_peak_mib", rustc),
+            ("rustc_peak_crate", "a"),
+            ("link_peak_mib", link),
+            ("link_peak_crate", "t"),
+        ];
+        run_line(&fields.iter().copied().chain(more).collect::<Vec<_>>())
+    }
+
+    const FAKE_RUSTC: &str = r#"#!/usr/bin/env python3
+import os, subprocess, sys
+a = sys.argv[1:]
+if a == ["-vV"]:
+    r = os.environ.get("FAKE_RELEASE", "1.100.1")
+    print(f"rustc {r}\ncommit-hash: 0123456789abcdef\nhost: x86_64-unknown-linux-gnu\nrelease: {r}")
+    sys.exit(0)
+if a == ["-V"]:
+    print("rustc fake")
+    sys.exit(0)
+b = bytearray(int(os.environ.get("FAKE_RUSTC_MIB", "1")) << 20)
+for i in range(0, len(b), 4096):
+    b[i] = 1
+if os.environ.get("FAKE_RUSTC_KILL"):
+    os.kill(os.getpid(), 9)
+linker = [x[7:] for x in a if x.startswith("linker=")]
+if linker:
+    subprocess.check_call([linker[-1], "-o", "out/foo-1"])
+"#;
+
+    const FAKE_CC: &str = r#"#!/usr/bin/env python3
+import os, time
+b = bytearray(int(os.environ.get("FAKE_CC_MIB", "1")) << 20)
+for i in range(0, len(b), 4096):
+    b[i] = 1
+time.sleep(float(os.environ.get("FAKE_CC_SECS", "0")))
+"#;
+
+    const FAKE_CARGO: &str = r#"#!/bin/sh
+echo "TARGET=$CARGO_TARGET_DIR $*" >> "$FAKE_DIR/calls"
+[ "$1" = fetch ] && exit 0
+if [ -n "$FAKE_RUSTC" ]; then
+  "$RUSTC_WRAPPER" "$FAKE_RUSTC" --crate-name foo --crate-type bin -C "linker=$FAKE_DIR/bin/cc" || exit $?
+fi
+[ -n "$FAKE_IN_CLIF" ] && exit "${FAKE_CLIF_EXIT:-0}"
+exit 0
+"#;
+
+    const FAKE_BRRRLIFT: &str = r#"#!/bin/sh
+case "$1" in
+path) echo "/backends/${FAKE_BACKEND:-rustc-1.100.1-4}/librustc_codegen_cranelift.so" ;;
+cargo) shift; FAKE_IN_CLIF=1 exec cargo "$@" ;;
+*) exit 64 ;;
+esac
+"#;
 
     impl Measure {
-        fn new(name: &str, runs: &[&str]) -> Self {
+        fn new(name: &str, runs: &[String]) -> Self {
             let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
             let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
+            fs::create_dir_all(dir.join("bin")).unwrap();
             if !runs.is_empty() {
-                fs::write(dir.join("runs.tsv"), format!("{RUNS_HEAD}{}\n", runs.join("\n"))).unwrap();
+                let head: Vec<&str> = RUN_DEFAULTS.iter().map(|(k, _)| *k).collect();
+                fs::write(dir.join("runs.tsv"), format!("{}\n{}\n", head.join("\t"), runs.join("\n"))).unwrap();
+            }
+            for (name, text) in [("rustc", FAKE_RUSTC), ("cc", FAKE_CC), ("cargo", FAKE_CARGO), ("brrrlift", FAKE_BRRRLIFT)] {
+                script(&dir.join("bin").join(name), text);
             }
             Self { dir }
         }
 
         fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
-            Command::new("python3")
-                .arg(MEASURE_SCRIPT)
-                .args(args)
-                .current_dir(&self.dir)
-                .env("MEASURE_OUT", &self.dir)
-                .env_remove("MEASURE_MEMORY_RECORDS")
-                .env_remove("MEASURE_REAL_LINKER")
+            let path = format!("{}:{}", self.dir.join("bin").display(), std::env::var("PATH").unwrap());
+            let mut cmd = Command::new("python3");
+            cmd.arg(MEASURE_SCRIPT).args(args).current_dir(&self.dir);
+            for var in [
+                "MEASURE_MEMORY_RECORDS",
+                "MEASURE_REAL_LINKER",
+                "MEASURE_MEMORY_MAX",
+                "MEASURE_TARGET_PARENT",
+                "MEASURE_DEPS_OPT",
+                "MEASURE_RUNS",
+                "MEASURE_JOBS",
+                "MEASURE_CGUS",
+                "RUSTC_WRAPPER",
+            ] {
+                cmd.env_remove(var);
+            }
+            cmd.env("MEASURE_OUT", &self.dir)
+                .env("PATH", path)
+                .env("BRRRLIFT", self.dir.join("bin/brrrlift"))
+                .env("FAKE_DIR", &self.dir)
+                .env("MEASURE_CGROUP_PARENT", "none")
                 .envs(env.iter().copied())
                 .output()
                 .unwrap()
         }
+
+        /// What the fake cargo was asked to do: one line per call.
+        fn calls(&self) -> Vec<String> {
+            fs::read_to_string(self.dir.join("calls")).unwrap_or_default().lines().map(String::from).collect()
+        }
+
+        fn builds(&self) -> usize {
+            self.calls().iter().filter(|c| !c.contains(" fetch")).count()
+        }
+
+        /// runs.tsv, one map from column to value per run.
+        fn runs(&self) -> Vec<std::collections::HashMap<String, String>> {
+            let text = fs::read_to_string(self.dir.join("runs.tsv")).unwrap();
+            let mut lines = text.lines();
+            let head: Vec<&str> = lines.next().unwrap().split('\t').collect();
+            lines.map(|l| head.iter().map(ToString::to_string).zip(l.split('\t').map(String::from)).collect()).collect()
+        }
+
+        /// A directory that looks like a cgroup v2 parent with `controllers` delegated, and none of its files.
+        fn fake_cgroup(&self, controllers: &str) -> String {
+            let cg = self.dir.join("cgroup");
+            fs::create_dir_all(&cg).unwrap();
+            fs::write(cg.join("cgroup.subtree_control"), format!("{controllers}\n")).unwrap();
+            cg.display().to_string()
+        }
     }
 
-    /// A run's line in runs.tsv: wall seconds, exit, the peaks (build, memory.peak, rustc, link), the largest rustc's
-    /// crate and what was still running.
-    fn run_line(backend: &str, run: u32, cell: (&str, &str), wall: &str, exit: u32, peaks: [u32; 4], names: (&str, &str)) -> String {
-        let [build, cgroup, rustc, link] = peaks;
-        let (crate_, unfinished) = names;
-        let oom = u32::from(exit != 0);
-        format!(
-            "{backend}\t{run}\t{}\t{}\tprofile\t{wall}\t{exit}\t{oom}\t{cgroup}\t{build}\t{rustc}\t{crate_}\t{link}\tt\t{unfinished}\t{backend}-{run}.procs.tsv",
-            cell.0, cell.1
-        )
+    /// The table's lines with numbers, the headings of each setup and the failed runs.
+    fn table_lines(out: &str) -> Vec<&str> {
+        out.lines().filter(|l| l.starts_with("| default") || l.starts_with("| 1 ") || l.starts_with('`') || l.starts_with("- ")).collect()
     }
 
     #[test]
-    fn the_memory_table_is_the_median_and_range_of_each_cell_and_cranelift_over_llvm() {
-        let cell = ("default", "256");
+    fn the_memory_table_takes_medians_over_passed_runs_of_one_setup_and_one_kind_of_peak() {
+        let clif = [("backend", "clif"), ("backend_build", "rustc-1.100.1-4")];
+        let cell = [("jobs", "1"), ("cgu", "16")];
+        let rss = [("jobs", "1"), ("cgu", "16"), ("build_peak_from", "RSS sum")];
         let m = Measure::new(
             "measure_table",
             &[
-                &run_line("llvm", 1, cell, "10.0", 0, [1000, 1500, 500, 300], ("a", "-")),
-                &run_line("clif", 1, cell, "20.0", 0, [2200, 3500, 520, 310], ("a", "-")),
-                &run_line("clif", 2, cell, "9.0", 101, [1800, 3500, 540, 310], ("b", "b,link:t")),
-                &run_line("llvm", 2, cell, "12.0", 0, [1200, 1500, 510, 300], ("a", "-")),
-                &run_line("llvm", 3, cell, "11.0", 0, [1100, 1500, 490, 300], ("a", "-")),
-                &run_line("clif", 3, cell, "15.0", 0, [2000, 3500, 520, 310], ("a", "-")),
-                // Two runs: the median is their mean; no Cranelift runs, so no ratio.
-                &run_line("llvm", 1, ("1", "16"), "5.0", 0, [400, 600, 300, 200], ("a", "-")),
-                &run_line("llvm", 2, ("1", "16"), "6.0", 0, [500, 600, 301, 200], ("a", "-")),
+                peak_line(&[], "10.0", ["1000", "1500", "500", "300"]),
+                peak_line(&clif, "20.0", ["2200", "3500", "520", "310"]),
+                // Failed: it is no median's, only a lower bound.
+                peak_line(
+                    &[clif[0], clif[1], ("run", "2"), ("exit", "101"), ("oom_kills", "1"), ("rustc_peak_crate", "b")]
+                        .into_iter()
+                        .chain([("rustc_signaled", "b"), ("unfinished", "b,link:t")])
+                        .collect::<Vec<_>>(),
+                    "9.0",
+                    ["1800", "3500", "540", "310"],
+                ),
+                peak_line(&[("run", "2")], "12.0", ["1200", "1500", "510", "300"]),
+                peak_line(&[("run", "3")], "11.0", ["1100", "1500", "490", "300"]),
+                peak_line(&[clif[0], clif[1], ("run", "3")], "15.0", ["2000", "3500", "520", "310"]),
+                // Two kinds of build peak in one cell: each its own row; `-` is no value.
+                peak_line(&cell, "5.0", ["400", "600", "300", "200"]),
+                peak_line(&[cell[0], cell[1], ("run", "2")], "6.0", ["500", "600", "301", "200"]),
+                peak_line(&[rss[0], rss[1], rss[2], ("run", "3")], "7.0", ["900", "-", "300", "200"]),
+                peak_line(&[rss[0], rss[1], rss[2], ("run", "4")], "8.0", ["-", "-", "302", "200"]),
+                // Another command: another setup, never in the same median.
+                run_line(&[("command", "cargo test"), ("wall_s", "3.0"), ("build_peak_mib", "50")]),
             ],
         );
         let out = m.run(&["table"], &[]);
-        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(out.status.code(), Some(1), "a failed run in the table: {}", text(&out.stderr));
         let table = text(&out.stdout);
-        let rows: Vec<&str> = table.lines().filter(|l| l.starts_with("| default") || l.starts_with("| 1 ")).collect();
         assert_eq!(
-            rows,
+            table_lines(&table),
             [
-                "| default | 256 | profile | llvm | 3, 0 | 11.0 (10.0–12.0) | 1100 (1000–1200) | 1500 (1500–1500) | 500 (490–510) (a) | 300 (300–300) (t) |",
-                "| default | 256 | profile | clif | 2, 1 (exit 101, oom_kill 1, running b,link:t) | 15.0 (9.0–20.0) | 2000 (1800–2200) | 3500 (3500–3500) | 520 (520–540) (a, b) | 310 (310–310) (t) |",
-                "| 1 | 16 | profile | llvm | 2, 0 | 5.5 (5.0–6.0) | 450 (400–500) | 600 (600–600) | 300 (300–301) (a) | 200 (200–200) (t) |",
-                "| default | 256 | profile | 1.36 | 1.82 | 2.33 | 1.04 | 1.03 |",
+                "`cargo build`, memory.max -, rustc 1.100.1-012345678:",
+                "| default | 256 | profile | llvm | cgroup anon | 3, 0 | 11.0 (10.0–12.0) | 1100 (1000–1200) | 1500 (1500–1500) | 500 (490–510) (a) | 300 (300–300) (t) |",
+                "| default | 256 | profile | clif rustc-1.100.1-4 | cgroup anon | 2, 1 | 17.5 (15.0–20.0) | 2100 (2000–2200) | 3500 (3500–3500) | 520 (520–520) (a) | 310 (310–310) (t) |",
+                "| 1 | 16 | profile | llvm | cgroup anon | 2, 0 | 5.5 (5.0–6.0) | 450 (400–500) | 600 (600–600) | 300 (300–301) (a) | 200 (200–200) (t) |",
+                "| 1 | 16 | profile | llvm | RSS sum | 2, 0 | 7.5 (7.0–8.0) | 900 | - | 301 (300–302) (a) | 200 (200–200) (t) |",
+                "| default | 256 | profile | clif rustc-1.100.1-4 | cgroup anon | 1.59 | 1.91 | 2.33 | 1.04 | 1.03 |",
+                "`cargo test`, memory.max -, rustc 1.100.1-012345678:",
+                "| default | 256 | profile | llvm | cgroup anon | 1, 0 | 3.0 | 50 | - | - | - |",
+                "- `cargo build`, memory.max -, rustc 1.100.1-012345678, jobs default, codegen-units 256, deps profile, \
+                 clif rustc-1.100.1-4, run 2: exit 101, oom_kill 1, rustc killed by a signal: b, still running: b,link:t; \
+                 at least: wall 9.0 s, build 1800 (cgroup anon), memory.peak 3500, rustc 540 (b), link 310 (t)",
             ],
             "{table}"
         );
     }
 
     #[test]
-    fn the_memory_top_ranks_rustcs_and_links_by_their_median_peak_and_skips_unfinished_ones() {
-        let cell = ("default", "256");
+    fn the_memory_matrix_fetches_first_writes_the_machine_and_fails_when_a_build_failed() {
+        let m = Measure::new("measure_matrix_failed", &[]);
+        let env = [("MEASURE_RUNS", "1"), ("MEASURE_JOBS", "1"), ("MEASURE_CGUS", "16"), ("FAKE_CLIF_EXIT", "101")];
+        let out = m.run(&["matrix", "cargo build --locked"], &env);
+        assert_eq!(out.status.code(), Some(1), "{}{}", text(&out.stdout), text(&out.stderr));
+        let calls = m.calls();
+        assert!(calls[0].ends_with(" fetch --locked"), "fetched first: {calls:?}");
+        assert_eq!(m.builds(), 2, "{calls:?}");
+        let table = text(&out.stdout);
+        let lines = table_lines(&table);
+        assert!(lines.contains(&"| 1 | 16 | profile | clif rustc-1.100.1-4 | RSS sum | 0, 1 | - | - | - | - | - |"), "{table}");
+        assert!(lines.iter().any(|l| l.starts_with("- ") && l.contains("run 1: exit 101")), "{table}");
+        let machine = fs::read_to_string(m.dir.join("machine.txt")).unwrap();
+        for want in ["cpus: ", "MemTotal", "model: ", "rustc fake"] {
+            assert!(machine.contains(want), "{want} in {machine}");
+        }
+        // Done already: nothing is built again, and the table still has the failed run.
+        let out = m.run(&["matrix", "cargo build --locked"], &env[..3]);
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(m.builds(), 2);
+    }
+
+    #[test]
+    fn the_memory_matrix_measures_again_for_another_command_limit_rustc_or_backend_build() {
+        let m = Measure::new("measure_matrix_key", &[]);
+        let base = [("MEASURE_RUNS", "1"), ("MEASURE_JOBS", "1"), ("MEASURE_CGUS", "16")];
+        let matrix = |command: &str, more: &[(&str, &str)]| {
+            let env: Vec<(&str, &str)> = base.iter().chain(more).copied().collect();
+            let out = m.run(&["matrix", command], &env);
+            assert_eq!(out.status.code(), Some(0), "{}{}", text(&out.stdout), text(&out.stderr));
+            text(&out.stdout)
+        };
+        matrix("cargo build", &[]);
+        assert_eq!(m.builds(), 2);
+        matrix("cargo build", &[]);
+        assert_eq!(m.builds(), 2, "the same question is answered");
+        matrix("cargo build --locked", &[]);
+        assert_eq!(m.builds(), 4, "another command");
+        matrix("cargo build", &[("FAKE_RELEASE", "1.100.2")]);
+        assert_eq!(m.builds(), 6, "another rustc");
+        matrix("cargo build", &[("FAKE_BACKEND", "rustc-1.100.1-5")]);
+        assert_eq!(m.builds(), 7, "another backend build: Cranelift's runs only");
+        let cg = m.fake_cgroup("memory pids");
+        let table = matrix("cargo build", &[("MEASURE_CGROUP_PARENT", &cg), ("MEASURE_MEMORY_MAX", "100M")]);
+        assert_eq!(m.builds(), 9, "another memory.max");
+        assert_eq!(
+            table_lines(&table).iter().filter(|l| l.starts_with('`')).copied().collect::<Vec<_>>(),
+            [
+                "`cargo build`, memory.max -, rustc 1.100.1-012345678:",
+                "`cargo build --locked`, memory.max -, rustc 1.100.1-012345678:",
+                "`cargo build`, memory.max -, rustc 1.100.2-012345678:",
+                "`cargo build`, memory.max 100M, rustc 1.100.1-012345678:",
+            ],
+            "{table}"
+        );
+        // A cgroup whose files can't be read measured nothing: `-`, never 0.
+        let limited: Vec<_> = m.runs().into_iter().filter(|r| r["memory_max"] == "100M").collect();
+        assert_eq!(limited.len(), 2);
+        for r in limited {
+            assert_eq!(
+                (r["build_peak_from"].as_str(), r["build_peak_mib"].as_str(), r["cgroup_peak_mib"].as_str()),
+                ("cgroup anon", "-", "-")
+            );
+        }
+    }
+
+    #[test]
+    fn the_memory_limit_fails_before_the_build_without_a_cgroup_to_hold_it() {
+        let m = Measure::new("measure_limit", &[]);
+        let run = ["run", "llvm", "1", "default", "256", "cargo build"];
+        let out = m.run(&run, &[("MEASURE_MEMORY_MAX", "100M")]);
+        assert_eq!(out.status.code(), Some(69), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("MEASURE_MEMORY_MAX"), "{}", text(&out.stderr));
+        let cg = m.fake_cgroup("pids");
+        let out = m.run(&run, &[("MEASURE_MEMORY_MAX", "100M"), ("MEASURE_CGROUP_PARENT", &cg)]);
+        assert_eq!(out.status.code(), Some(69), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("memory controller"), "{}", text(&out.stderr));
+        assert!(m.calls().is_empty(), "no build ran: {:?}", m.calls());
+
+        // The parent of this process's cgroup; a cgroup namespace's root, `0::/`, is its own.
+        let out = Command::new("python3")
+            .args(["-I", "-B", "-c"])
+            .arg(format!(
+                "import importlib.util as u\ns = u.spec_from_file_location('m', '{MEASURE_SCRIPT}')\nm = u.module_from_spec(s)\n\
+                 s.loader.exec_module(m)\nprint(m.cgroup_parent('/'), m.cgroup_parent('/a/b.scope'), m.cgroup_parent('/a'))"
+            ))
+            .output()
+            .unwrap();
+        assert_eq!(text(&out.stdout).trim(), "/sys/fs/cgroup /sys/fs/cgroup/a /sys/fs/cgroup", "{}", text(&out.stderr));
+    }
+
+    #[test]
+    fn the_memory_build_peak_without_a_cgroup_counts_the_detached_link() {
+        let m = Measure::new("measure_rss_link", &[]);
+        let rustc = m.dir.join("bin/rustc").display().to_string();
+        let env = [("FAKE_RUSTC", rustc.as_str()), ("FAKE_RUSTC_MIB", "10"), ("FAKE_CC_MIB", "200"), ("FAKE_CC_SECS", "1.5")];
+        let out = m.run(&["run", "llvm", "1", "default", "256", "cargo build"], &env);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let r = &m.runs()[0];
+        assert_eq!(r["build_peak_from"], "RSS sum");
+        let mib = |k: &str| r[k].parse::<u32>().unwrap_or_else(|_| panic!("{k}: {r:?}"));
+        assert!(mib("link_peak_mib") >= 200, "{r:?}");
+        assert!(mib("rustc_peak_mib") < 200, "{r:?}");
+        assert!(mib("build_peak_mib") >= 200, "the link is the build's too: {r:?}");
+    }
+
+    #[test]
+    fn the_memory_run_names_a_killed_rustc_and_builds_in_a_target_under_its_output() {
+        let m = Measure::new("measure_killed", &[]);
+        let rustc = m.dir.join("bin/rustc").display().to_string();
+        let out = m.run(&["run", "clif", "1", "1", "16", "cargo build"], &[("FAKE_RUSTC", &rustc), ("FAKE_RUSTC_KILL", "1")]);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        let r = &m.runs()[0];
+        assert_eq!((r["exit"].as_str(), r["rustc_signaled"].as_str(), r["backend_build"].as_str()), ("137", "foo", "rustc-1.100.1-4"));
+        let target = m.calls()[0].split(' ').next().unwrap().trim_start_matches("TARGET=").to_string();
+        assert!(target.starts_with(&format!("{}/", m.dir.display())), "{target}");
+        assert!(!Path::new(&target).exists(), "removed after the build: {target}");
+
+        let out = m.run(&["run", "llvm", "1", "1", "16", "cargo build"], &[("MEASURE_TARGET_PARENT", "/dev/shm")]);
+        assert_eq!(out.status.code(), Some(78), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("tmpfs"), "{}", text(&out.stderr));
+        assert_eq!(m.calls().len(), 1, "no build in memory");
+    }
+
+    #[test]
+    fn the_memory_top_takes_each_runs_largest_then_the_median_over_runs() {
         let m = Measure::new(
             "measure_top",
-            &[&run_line("llvm", 1, cell, "1", 0, [0; 4], ("a", "-")), &run_line("llvm", 2, cell, "1", 0, [0; 4], ("a", "-"))],
+            &[run_line(&[("procs", "llvm-1.procs.tsv")]), run_line(&[("run", "2"), ("procs", "llvm-2.procs.tsv")])],
         );
         let head = "event\tpid\trole\tcrate\tkind\tdep\topt\tcgu\tdebug\tstart\twall_s\tmaxrss_kib\tstatus\n";
         let end =
@@ -553,9 +831,15 @@ mod unix {
             ),
         )
         .unwrap();
+        // Two crates named `a` in one run, as a dependency and a workspace crate can be: the run's largest counts.
         fs::write(
             m.dir.join("llvm-2.procs.tsv"),
-            format!("{head}{}{}", end("rustc", "a", "lib", 307_200), end("rustc", "b", "test", 256_000)),
+            format!(
+                "{head}{}{}{}",
+                end("rustc", "a", "lib", 307_200),
+                end("rustc", "a", "lib", 51_200),
+                end("rustc", "b", "test", 256_000)
+            ),
         )
         .unwrap();
         let out = m.run(&["top", "default", "256"], &[]);
@@ -575,15 +859,21 @@ mod unix {
         let out = m.run(&[], &[]);
         assert_eq!(out.status.code(), Some(64));
         assert!(text(&out.stderr).contains("measure-memory.py matrix"), "the usage names the one command: {}", text(&out.stderr));
-        let out = m.run(&["run", "gcc", "1", "default", "256", "cargo build"], &[]);
-        assert_eq!(out.status.code(), Some(64), "{}", text(&out.stderr));
-        let out = m.run(&["run", "llvm", "1", "default", "256", "make"], &[]);
-        assert_eq!(out.status.code(), Some(64), "{}", text(&out.stderr));
+        for command in
+            ["cargo build", "make", "cargo build --release", "cargo build --profile bench", "cargo +1.100.1 build --profile=bench"]
+        {
+            let backend = if command == "cargo build" { "gcc" } else { "llvm" };
+            let out = m.run(&["run", backend, "1", "default", "256", command], &[]);
+            assert_eq!(out.status.code(), Some(64), "{command}: {}", text(&out.stderr));
+        }
+        assert!(m.calls().is_empty(), "{:?}", m.calls());
     }
 
     /// The script as `RUSTC_WRAPPER`, around a fake rustc that holds 60 MiB and runs a linker that holds 150 MiB.
     #[test]
     fn the_memory_wrapper_records_rustc_and_its_link_apart_and_exits_as_rustc_did() {
+        use std::os::unix::process::ExitStatusExt;
+
         let m = Measure::new("measure_wrapper", &[]);
         let hold = |mib: u32, then: &str| {
             format!(
@@ -595,7 +885,8 @@ mod unix {
             &m.dir.join("rustc"),
             &hold(
                 60,
-                "a = sys.argv[1:]\nlinker = [x[7:] for x in a if x.startswith('linker=')][-1]\nsubprocess.check_call([linker, '-o', 'out/foo-1'])\nsys.exit(int(os.environ['FAKE_EXIT']))",
+                "a = sys.argv[1:]\nlinker = [x[7:] for x in a if x.startswith('linker=')][-1]\nsubprocess.check_call([linker, '-o', 'out/foo-1'])\n\
+                 e = os.environ['FAKE_EXIT']\nos.kill(os.getpid(), 9) if e == 'kill' else sys.exit(int(e))",
             ),
         );
         let records = m.dir.join("procs.tsv");
@@ -603,14 +894,14 @@ mod unix {
         let linker = format!("linker={}", m.dir.join("cc").display());
         let args =
             [rustc.as_str(), "--crate-name", "foo", "--crate-type", "bin", "-C", &linker, "-C", "opt-level=0", "-C", "codegen-units=16"];
-        let env = |exit| {
+        let env = |exit: &str| {
             [
                 ("MEASURE_MEMORY_RECORDS", records.display().to_string()),
                 ("MEASURE_MEMORY_LINKERS", m.dir.join("linkers").display().to_string()),
-                ("FAKE_EXIT", exit),
+                ("FAKE_EXIT", exit.to_string()),
             ]
         };
-        let out = Command::new(MEASURE_SCRIPT).args(args).envs(env("0".into())).output().unwrap();
+        let out = Command::new(MEASURE_SCRIPT).args(args).envs(env("0")).output().unwrap();
         assert!(out.status.success(), "{}", text(&out.stderr));
         let lines = fs::read_to_string(&records).unwrap();
         let end = |role: &str| -> Vec<String> {
@@ -631,11 +922,14 @@ mod unix {
         assert_eq!(lines.lines().filter(|l| l.starts_with("start\t")).count(), 2, "{lines}");
         assert_eq!(fs::read_link(m.dir.join("linkers/cc")).unwrap(), Path::new(MEASURE_SCRIPT), "named as the real linker");
 
-        let out = Command::new(MEASURE_SCRIPT).args(args).envs(env("3".into())).output().unwrap();
+        let out = Command::new(MEASURE_SCRIPT).args(args).envs(env("3")).output().unwrap();
         assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
         assert!(
             fs::read_to_string(&records).unwrap().lines().any(|l| l.starts_with("end\t") && l.ends_with("\t3")),
             "the exit is recorded"
         );
+        let out = Command::new(MEASURE_SCRIPT).args(args).envs(env("kill")).output().unwrap();
+        assert_eq!(out.status.signal(), Some(9), "killed as rustc was: {}", text(&out.stderr));
+        assert!(fs::read_to_string(&records).unwrap().lines().any(|l| l.ends_with("\tsignal 9")), "the signal is recorded");
     }
 }
