@@ -100,7 +100,14 @@ tests that abort stop before they answer. There are five causes.
 
 Not counted: tests that failed or timed out on LLVM too in the reruns ("flaky on LLVM too", "the same in the reruns"):
 nagz's `a_flat_file_is_checked_however_long_it_is` (29.6–30 s on LLVM), and three rok tests that timed out on one side
-in the first run (two on LLVM, one on Cranelift) and passed 5 of 5 on both in the reruns.
+in the first run (two on LLVM, one on Cranelift) and passed 5 of 5 on both in the reruns. Two tests that watch a tree of
+processes failed once under Cranelift and passed 5 of 5 on both sides in the reruns: spectra's
+`measure::tests::a_signal_is_passed_to_the_whole_tree_and_the_record_is_written` (a `sleep` under `sh` was not yet seen
+when the signal went out) and kae-spectra-proc's `live::a_child_and_its_child_are_descendants_and_one_group`. Both look
+like races that Cranelift's slower code makes likelier; neither repeated.
+
+All of the differences above are from the second pass. A first pass, on a slower VM, was lost with its logs when the VM
+restarted, except for the four timing differences in [#47](https://github.com/tinkworks/brrrlift/issues/47).
 
 ## What the tests don't reach
 
