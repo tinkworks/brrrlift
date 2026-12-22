@@ -10,7 +10,7 @@ as such, and none of them counts as a result. The explanation of each difference
 follow when it ends. Per-repository results (summary, each test by name on both sides, the reruns) are in
 [`docs/corpus-results/`](corpus-results/).
 
-### tinkworks repositories: 23 of 32 finished
+### tinkworks repositories: 24 of 32 finished
 
 | Repository | Commit | Toolchain, backend | LLVM | Cranelift | Differing, after 5 reruns each | Unsupported names in test binaries |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -24,6 +24,7 @@ follow when it ends. Per-repository results (summary, each test by name on both 
 | lorz | `1b54428d37ae` | 1.99.1, `rustc-1.99.1-5` | 1 tests: 1 passed | 1 tests: 1 passed | 0 | 0 |
 | one-unit | `6852bc8f4ae9` | 1.100.1, `rustc-1.100.1-5` | 262 tests: 262 passed | 262 tests: 262 passed | 0 | 0 |
 | perf-report | `d521ff5c7c2c` | 1.100.1, `rustc-1.100.1-5` | 102 tests: 100 passed, 2 failed | 102 tests: 100 passed, 2 failed | 0 | 0 |
+| pgmig | `35bf900e1eae` | 1.100.1, `rustc-1.100.1-5` | 1043 tests: 1042 passed, 1 skipped | 1043 tests: 1042 passed, 1 skipped | 0 | 0 |
 | release-plan | `f4ea0c3e0ff7` | 1.100.1, `rustc-1.100.1-5` | 220 tests: 220 passed | 220 tests: 220 passed | 0 | 0 |
 | repo-rules | `074bcd7a12ab` | 1.100.1, `rustc-1.100.1-5` | 103 tests: 98 passed, 5 failed | 103 tests: 98 passed, 5 failed | 0 | 0 |
 | repo-upkeep | `5789ae7ec6d7` | 1.100.1, `rustc-1.100.1-5` | 68 tests: 68 passed | 68 tests: 68 passed | 0 | 0 |
@@ -38,7 +39,7 @@ follow when it ends. Per-repository results (summary, each test by name on both 
 | tlala | `a7be076fedb2` | 1.100.1, `rustc-1.100.1-5` | 30 tests: 30 passed | 30 tests: 30 passed | 0 | 0 |
 | tot | `24f65a0bbbae` | 1.99.1, `rustc-1.99.1-5` | 393 tests: 389 passed, 4 skipped | 393 tests: 389 passed, 4 skipped | 0 | 0 |
 
-Not finished, not run yet: pgmig, erk, rust-build, nagz, rok, pgmem, mek, waaagh, spectra.
+Not finished, not run yet: erk, rust-build, nagz, rok, pgmem, mek, waaagh, spectra.
 
 ### Widely used crates: 0 of 14 finished
 

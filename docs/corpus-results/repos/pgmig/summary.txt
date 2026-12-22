@@ -1,0 +1,12 @@
+name	pgmig
+url	https://github.com/tinkworks/pgmig
+commit	35bf900e1eae75cafc57910e0eed3d089e199329
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	1043 tests: 1042 passed, 1 skipped; build 63 s, tests 540 s, target 1156 MB, nextest exit 0
+clif	1043 tests: 1042 passed, 1 skipped; build 64 s, tests 680 s, target 1581 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0
