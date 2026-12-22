@@ -19,6 +19,11 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     // lines of context (`git diff -U2`), not three: the third differs between 1.99.1's source and 1.100.1's.
     // `scripts/check-panics.sh` compares a program that catches panics with LLVM's.
     ("0004-macos-arm64-unwinding", include_str!("../patches/0004-macos-arm64-unwinding.patch")),
+    // Debug info in Mach-O objects as LLVM writes it: offsets between debug sections as plain numbers, addresses with
+    // their section's own address, and each function also with line tables only. Without it backtraces and lldb found
+    // wrong functions and lines, or none (#39). ELF's objects are unchanged. Also `git diff -U2`, without `index` lines.
+    // `patches/checks/backtrace.sh` and `lldb.sh` compare with LLVM's.
+    ("0005-macos-debug-lines", include_str!("../patches/0005-macos-debug-lines.patch")),
 ];
 
 #[cfg(test)]

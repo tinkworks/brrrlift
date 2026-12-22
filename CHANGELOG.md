@@ -8,6 +8,8 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
 
 - Apple silicon: a program built with the backend catches panics and drops values as they pass, as on Linux
   ([#19](https://github.com/tinkworks/brrrlift/issues/19)). It needs a backend built with this version.
+- macOS: backtraces of code the backend built name the right functions, files and lines, and lldb stops at a line and
+  prints statics ([#39](https://github.com/tinkworks/brrrlift/issues/39)). It needs a backend built with this version.
 
 ## [0.1.0] - 2026-12-21
 
