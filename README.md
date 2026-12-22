@@ -200,6 +200,27 @@ releases need. Releases that exist now were published before the setting, so the
   whole test binary, with every test after it.
 - Tests that time a panic closely can fail: Cranelift's binaries are bigger (2.6 times, for spectra's daemon tests), and the
   first backtrace of a process reads all of it (spectra's 30 ms deadline, `docs/ci-jobs.md`). `RUST_BACKTRACE=0` is the fix.
-- Inline asm and debuginfo are not tested here. `opt-level` overrides do less: Cranelift's optimizer is not LLVM's.
+- **Inline asm, backtraces and debuggers**: `Backends` tests them against LLVM for 1.99.1 and 1.100.1 on each host it
+  builds: x86_64 Linux, aarch64 Linux and Apple silicon macOS (first run 2026-12-22). gdb is tested on x86_64 Linux
+  only; lldb is not tested.
+  - `asm!` gives LLVM's results with inputs, outputs, `inout` and `lateout`, fixed and scratch registers,
+    `clobber_abi("C")`, `options(pure, nomem, nostack, preserves_flags, readonly, att_syntax)` (`att_syntax` on x86_64
+    only) and `const` operands, at opt-level 0 and 3, and so do `global_asm!` and naked functions, on all three hosts
+    (`patches/checks/asm.sh`). Two forms don't compile: `sym` operands, which upstream has behind a feature brrrlift
+    doesn't turn on yet ([#37](https://github.com/tinkworks/brrrlift/issues/37)), and `label` blocks (asm goto,
+    [#38](https://github.com/tinkworks/brrrlift/issues/38)).
+  - On Linux, a panic's backtrace, and a captured one, name LLVM's functions, files and lines, through generic
+    functions, closures, a trait object, a `Drop` and a dependency, with full debuginfo (names, files and lines
+    compared) and with line tables only (files and lines) (`patches/checks/backtrace.sh`). Not a call written over
+    several lines, such as `.collect()` at the end of a chain: the backend names the line the expression starts on
+    ([#35](https://github.com/tinkworks/brrrlift/issues/35)), and a method call's column is its receiver's, not the
+    method's.
+  - **On macOS, backtraces of your code are wrong**: with cargo's debuginfo setting there (`split-debuginfo =
+    "unpacked"`) frames name the wrong functions, files and lines, and with a dSYM no file or line
+    ([#39](https://github.com/tinkworks/brrrlift/issues/39)); seen in `Backends` only, not on a Mac by hand.
+  - gdb breaks on a line, steps over and into calls, `finish`es with the returned value and walks the stack as on LLVM
+    (`patches/checks/debugger.sh`). It shows no arguments and no local variables: the backend writes no debuginfo for
+    them ([#36](https://github.com/tinkworks/brrrlift/issues/36)).
+- `opt-level` overrides do less: Cranelift's optimizer is not LLVM's.
 - Windows hosts: the names are there, the build has not been run.
 - Keep shipped artifacts on LLVM.
