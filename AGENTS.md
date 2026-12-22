@@ -37,6 +37,8 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
   records through the waits.
 - `scripts/check-panics.sh`, `patches/checks/panics/`: a program of two crates that catches panics, built with LLVM, the
   backend and both; `Backends` compares what they print on macOS.
+- `patches/checks/backtrace.sh`, `debugger.sh`, `lldb.sh`: backtraces, gdb (Linux) and lldb (macOS) on programs built with
+  LLVM and with the backend; `Backends` runs each where it applies.
 - `docs/ci-jobs.md`, `scripts/measure-job.sh`: which CI jobs gain from Cranelift, measured, and the script that measures a job
   (`scripts/o0-only-wrapper.sh` is the experiment's wrapper).
 - `tests/cli.rs`: the binary against a fake rustc and cargo, releases from `file://`.

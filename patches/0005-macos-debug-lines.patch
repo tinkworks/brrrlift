@@ -1,0 +1,151 @@
+diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/emit.rs b/compiler/rustc_codegen_cranelift/src/debuginfo/emit.rs
+--- a/compiler/rustc_codegen_cranelift/src/debuginfo/emit.rs
++++ b/compiler/rustc_codegen_cranelift/src/debuginfo/emit.rs
+@@ -29,5 +29,7 @@
+         root.set(gimli::DW_AT_ranges, AttributeValue::RangeListRef(unit_range_list_id));
+ 
+-        let mut sections = Sections::new(WriterRelocate::new(self.endian));
++        let mut writer = WriterRelocate::new(self.endian);
++        writer.offsets_in_place = product.object.format() == object::BinaryFormat::MachO;
++        let mut sections = Sections::new(writer);
+         self.dwarf.write(&mut sections).unwrap();
+ 
+@@ -72,9 +74,17 @@
+     pub(super) relocs: Vec<DebugReloc>,
+     pub(super) writer: EndianVec<RunTimeEndian>,
++    /// Write an offset into another debug section as a plain number, not as a relocation. LLVM does
++    /// so for Mach-O: Apple's linker leaves the debug sections in the object files, and std's
++    /// backtraces read them there without applying relocations.
++    pub(super) offsets_in_place: bool,
+ }
+ 
+ impl WriterRelocate {
+     pub(super) fn new(endian: RunTimeEndian) -> Self {
+-        WriterRelocate { relocs: Vec::new(), writer: EndianVec::new(endian) }
++        WriterRelocate {
++            relocs: Vec::new(),
++            writer: EndianVec::new(endian),
++            offsets_in_place: false,
++        }
+     }
+ 
+@@ -140,4 +150,7 @@
+ 
+     fn write_offset(&mut self, val: usize, section: SectionId, size: u8) -> Result<()> {
++        if self.offsets_in_place {
++            return self.write_udata(val as u64, size);
++        }
+         let offset = self.len() as u32;
+         self.relocs.push(DebugReloc {
+@@ -158,4 +171,7 @@
+         size: u8,
+     ) -> Result<()> {
++        if self.offsets_in_place {
++            return self.write_udata_at(offset, val as u64, size);
++        }
+         self.relocs.push(DebugReloc {
+             offset: offset as u32,
+diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs b/compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs
+--- a/compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs
++++ b/compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs
+@@ -27,4 +27,5 @@
+ 
+ pub(crate) use self::emit::{DebugReloc, DebugRelocName};
++pub(crate) use self::object::write_macho;
+ pub(crate) use self::types::TypeDebugContext;
+ pub(crate) use self::unwind::{EXCEPTION_HANDLER_CATCH, EXCEPTION_HANDLER_CLEANUP, UnwindContext};
+@@ -222,5 +223,8 @@
+         let (file_id, line, column) = self.get_span_loc(tcx, function_span, function_span);
+ 
+-        if tcx.sess.opts.debuginfo == DebugInfo::LineTablesOnly {
++        // `dsymutil` drops the line table of a unit that has no functions, so Mach-O gets them here
++        // too, as from LLVM, but without their scopes and types.
++        let line_tables_only = tcx.sess.opts.debuginfo == DebugInfo::LineTablesOnly;
++        if line_tables_only && !tcx.sess.target.is_like_darwin {
+             return FunctionDebugContext {
+                 entry_id: None,
+@@ -230,5 +234,9 @@
+         }
+ 
+-        let scope = self.item_namespace(tcx, tcx.parent(instance.def_id()));
++        let scope = if line_tables_only {
++            self.dwarf.unit.root()
++        } else {
++            self.item_namespace(tcx, tcx.parent(instance.def_id()))
++        };
+ 
+         let mut name = String::new();
+@@ -278,5 +286,5 @@
+         entry.set(gimli::DW_AT_decl_line, AttributeValue::Udata(line));
+ 
+-        if !fn_abi.ret.is_ignore() {
++        if !line_tables_only && !fn_abi.ret.is_ignore() {
+             let return_dw_ty = self.debug_type(tcx, type_dbg, fn_abi.ret.layout.ty);
+             let entry = self.dwarf.unit.get_mut(entry_id);
+diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/object.rs b/compiler/rustc_codegen_cranelift/src/debuginfo/object.rs
+--- a/compiler/rustc_codegen_cranelift/src/debuginfo/object.rs
++++ b/compiler/rustc_codegen_cranelift/src/debuginfo/object.rs
+@@ -3,5 +3,8 @@
+ use gimli::SectionId;
+ use object::write::{Relocation, StandardSection, StandardSegment};
+-use object::{RelocationEncoding, RelocationFlags, SectionKind};
++use object::{
++    Object as _, ObjectSection as _, RelocationEncoding, RelocationFlags, RelocationTarget,
++    SectionKind,
++};
+ use rustc_data_structures::fx::FxHashMap;
+ 
+@@ -111,2 +114,30 @@
+     }
+ }
++
++/// Write a Mach-O object that has debug info. A relocation against a section, as the debug sections
++/// have, wants the target's address in the object file at its place, but what is there is the
++/// target's offset in its section: only the writer knows where each section goes, so add that here.
++/// Without it only the first section's addresses are right.
++pub(crate) fn write_macho(
++    object: &object::write::Object<'_>,
++    file: &mut impl std::io::Write,
++) -> Result<(), Box<dyn std::error::Error>> {
++    let mut bytes = object.write()?;
++    let mut section_addresses = Vec::new();
++    let written = object::File::parse(&*bytes)?;
++    for section in written.sections().filter(|section| section.kind() == SectionKind::Debug) {
++        let (start, _) = section.file_range().unwrap();
++        for (offset, reloc) in section.relocations() {
++            let RelocationTarget::Section(target) = reloc.target() else { continue };
++            assert_eq!(reloc.size(), 64);
++            let address = written.section_by_index(target)?.address();
++            section_addresses.push((usize::try_from(start + offset)?, address));
++        }
++    }
++    for (place, address) in section_addresses {
++        let place: &mut [u8; 8] = (&mut bytes[place..place + 8]).try_into()?;
++        *place = (u64::from_le_bytes(*place) + address).to_le_bytes();
++    }
++    file.write_all(&bytes)?;
++    Ok(())
++}
+diff --git a/compiler/rustc_codegen_cranelift/src/driver/aot.rs b/compiler/rustc_codegen_cranelift/src/driver/aot.rs
+--- a/compiler/rustc_codegen_cranelift/src/driver/aot.rs
++++ b/compiler/rustc_codegen_cranelift/src/driver/aot.rs
+@@ -92,4 +92,5 @@
+ ) -> Result<CompiledModule, String> {
+     let mut product = module.finish();
++    let has_debug = debug.is_some();
+ 
+     if let Some(mut debug) = debug {
+@@ -116,5 +117,12 @@
+ 
+     let mut file = BufWriter::new(file);
+-    if let Err(err) = product.object.write_stream(&mut file) {
++    let macho_debug = has_debug
++        && product.object.format() == cranelift_object::object::BinaryFormat::MachO;
++    let written = if macho_debug {
++        crate::debuginfo::write_macho(&product.object, &mut file)
++    } else {
++        product.object.write_stream(&mut file)
++    };
++    if let Err(err) = written {
+         return Err(format!("error writing object file: {}", err));
+     }
