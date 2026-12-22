@@ -453,4 +453,189 @@ mod unix {
             }
         }
     }
+
+    /// `scripts/measure-memory.py` in a scratch directory: its records, read and summed without a build.
+    struct Measure {
+        dir: PathBuf,
+    }
+
+    const MEASURE_SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/measure-memory.py");
+
+    const RUNS_HEAD: &str = "backend\trun\tjobs\tcgu\tdeps_opt\twall_s\texit\toom_kills\tcgroup_peak_mib\tbuild_peak_mib\t\
+                             rustc_peak_mib\trustc_peak_crate\tlink_peak_mib\tlink_peak_crate\tunfinished\tprocs\n";
+
+    impl Measure {
+        fn new(name: &str, runs: &[&str]) -> Self {
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            if !runs.is_empty() {
+                fs::write(dir.join("runs.tsv"), format!("{RUNS_HEAD}{}\n", runs.join("\n"))).unwrap();
+            }
+            Self { dir }
+        }
+
+        fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+            Command::new("python3")
+                .arg(MEASURE_SCRIPT)
+                .args(args)
+                .current_dir(&self.dir)
+                .env("MEASURE_OUT", &self.dir)
+                .env_remove("MEASURE_MEMORY_RECORDS")
+                .env_remove("MEASURE_REAL_LINKER")
+                .envs(env.iter().copied())
+                .output()
+                .unwrap()
+        }
+    }
+
+    /// A run's line in runs.tsv: wall seconds, exit, the peaks (build, memory.peak, rustc, link), the largest rustc's
+    /// crate and what was still running.
+    fn run_line(backend: &str, run: u32, cell: (&str, &str), wall: &str, exit: u32, peaks: [u32; 4], names: (&str, &str)) -> String {
+        let [build, cgroup, rustc, link] = peaks;
+        let (crate_, unfinished) = names;
+        let oom = u32::from(exit != 0);
+        format!(
+            "{backend}\t{run}\t{}\t{}\tprofile\t{wall}\t{exit}\t{oom}\t{cgroup}\t{build}\t{rustc}\t{crate_}\t{link}\tt\t{unfinished}\t{backend}-{run}.procs.tsv",
+            cell.0, cell.1
+        )
+    }
+
+    #[test]
+    fn the_memory_table_is_the_median_and_range_of_each_cell_and_cranelift_over_llvm() {
+        let cell = ("default", "256");
+        let m = Measure::new(
+            "measure_table",
+            &[
+                &run_line("llvm", 1, cell, "10.0", 0, [1000, 1500, 500, 300], ("a", "-")),
+                &run_line("clif", 1, cell, "20.0", 0, [2200, 3500, 520, 310], ("a", "-")),
+                &run_line("clif", 2, cell, "9.0", 101, [1800, 3500, 540, 310], ("b", "b,link:t")),
+                &run_line("llvm", 2, cell, "12.0", 0, [1200, 1500, 510, 300], ("a", "-")),
+                &run_line("llvm", 3, cell, "11.0", 0, [1100, 1500, 490, 300], ("a", "-")),
+                &run_line("clif", 3, cell, "15.0", 0, [2000, 3500, 520, 310], ("a", "-")),
+                // Two runs: the median is their mean; no Cranelift runs, so no ratio.
+                &run_line("llvm", 1, ("1", "16"), "5.0", 0, [400, 600, 300, 200], ("a", "-")),
+                &run_line("llvm", 2, ("1", "16"), "6.0", 0, [500, 600, 301, 200], ("a", "-")),
+            ],
+        );
+        let out = m.run(&["table"], &[]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let table = text(&out.stdout);
+        let rows: Vec<&str> = table.lines().filter(|l| l.starts_with("| default") || l.starts_with("| 1 ")).collect();
+        assert_eq!(
+            rows,
+            [
+                "| default | 256 | profile | llvm | 3, 0 | 11.0 (10.0–12.0) | 1100 (1000–1200) | 1500 (1500–1500) | 500 (490–510) (a) | 300 (300–300) (t) |",
+                "| default | 256 | profile | clif | 2, 1 (exit 101, oom_kill 1, running b,link:t) | 15.0 (9.0–20.0) | 2000 (1800–2200) | 3500 (3500–3500) | 520 (520–540) (a, b) | 310 (310–310) (t) |",
+                "| 1 | 16 | profile | llvm | 2, 0 | 5.5 (5.0–6.0) | 450 (400–500) | 600 (600–600) | 300 (300–301) (a) | 200 (200–200) (t) |",
+                "| default | 256 | profile | 1.36 | 1.82 | 2.33 | 1.04 | 1.03 |",
+            ],
+            "{table}"
+        );
+    }
+
+    #[test]
+    fn the_memory_top_ranks_rustcs_and_links_by_their_median_peak_and_skips_unfinished_ones() {
+        let cell = ("default", "256");
+        let m = Measure::new(
+            "measure_top",
+            &[&run_line("llvm", 1, cell, "1", 0, [0; 4], ("a", "-")), &run_line("llvm", 2, cell, "1", 0, [0; 4], ("a", "-"))],
+        );
+        let head = "event\tpid\trole\tcrate\tkind\tdep\topt\tcgu\tdebug\tstart\twall_s\tmaxrss_kib\tstatus\n";
+        let end =
+            |role: &str, krate: &str, kind: &str, kib: u32| format!("end\t1\t{role}\t{krate}\t{kind}\t0\t0\t256\t0\t0\t1\t{kib}\t0\n");
+        fs::write(
+            m.dir.join("llvm-1.procs.tsv"),
+            format!(
+                "{head}start\t9\trustc\tbig\tlib\t\t\t\t\t0\t\t\t\n{}{}",
+                end("rustc", "a", "lib", 102_400),
+                end("link", "t", "t-1", 409_600)
+            ),
+        )
+        .unwrap();
+        fs::write(
+            m.dir.join("llvm-2.procs.tsv"),
+            format!("{head}{}{}", end("rustc", "a", "lib", 307_200), end("rustc", "b", "test", 256_000)),
+        )
+        .unwrap();
+        let out = m.run(&["top", "default", "256"], &[]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let rows: Vec<String> =
+            text(&out.stdout).lines().filter(|l| l.starts_with("| rustc") || l.starts_with("| link")).map(String::from).collect();
+        assert_eq!(rows, ["| link | t | link | 400 | 1 |", "| rustc | b | test | 250 | 1 |", "| rustc | a | lib | 200 | 2 |"]);
+        assert_eq!(m.run(&["top", "1", "256"], &[]).status.code(), Some(66), "no runs in that cell is an error");
+    }
+
+    #[test]
+    fn the_memory_script_refuses_no_records_and_bad_arguments() {
+        let m = Measure::new("measure_args", &[]);
+        let out = m.run(&["table"], &[]);
+        assert_eq!(out.status.code(), Some(66), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("runs.tsv"), "{}", text(&out.stderr));
+        let out = m.run(&[], &[]);
+        assert_eq!(out.status.code(), Some(64));
+        assert!(text(&out.stderr).contains("measure-memory.py matrix"), "the usage names the one command: {}", text(&out.stderr));
+        let out = m.run(&["run", "gcc", "1", "default", "256", "cargo build"], &[]);
+        assert_eq!(out.status.code(), Some(64), "{}", text(&out.stderr));
+        let out = m.run(&["run", "llvm", "1", "default", "256", "make"], &[]);
+        assert_eq!(out.status.code(), Some(64), "{}", text(&out.stderr));
+    }
+
+    /// The script as `RUSTC_WRAPPER`, around a fake rustc that holds 60 MiB and runs a linker that holds 150 MiB.
+    #[test]
+    fn the_memory_wrapper_records_rustc_and_its_link_apart_and_exits_as_rustc_did() {
+        let m = Measure::new("measure_wrapper", &[]);
+        let hold = |mib: u32, then: &str| {
+            format!(
+                "#!/usr/bin/env python3\nimport os, subprocess, sys\nb = bytearray({mib} << 20)\nfor i in range(0, len(b), 4096):\n    b[i] = 1\n{then}\n"
+            )
+        };
+        script(&m.dir.join("cc"), &hold(150, "sys.exit(0)"));
+        script(
+            &m.dir.join("rustc"),
+            &hold(
+                60,
+                "a = sys.argv[1:]\nlinker = [x[7:] for x in a if x.startswith('linker=')][-1]\nsubprocess.check_call([linker, '-o', 'out/foo-1'])\nsys.exit(int(os.environ['FAKE_EXIT']))",
+            ),
+        );
+        let records = m.dir.join("procs.tsv");
+        let rustc = m.dir.join("rustc").display().to_string();
+        let linker = format!("linker={}", m.dir.join("cc").display());
+        let args =
+            [rustc.as_str(), "--crate-name", "foo", "--crate-type", "bin", "-C", &linker, "-C", "opt-level=0", "-C", "codegen-units=16"];
+        let env = |exit| {
+            [
+                ("MEASURE_MEMORY_RECORDS", records.display().to_string()),
+                ("MEASURE_MEMORY_LINKERS", m.dir.join("linkers").display().to_string()),
+                ("FAKE_EXIT", exit),
+            ]
+        };
+        let out = Command::new(MEASURE_SCRIPT).args(args).envs(env("0".into())).output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let lines = fs::read_to_string(&records).unwrap();
+        let end = |role: &str| -> Vec<String> {
+            lines
+                .lines()
+                .find(|l| l.starts_with("end\t") && l.split('\t').nth(2) == Some(role))
+                .unwrap()
+                .split('\t')
+                .map(String::from)
+                .collect()
+        };
+        let (rustc_end, link_end) = (end("rustc"), end("link"));
+        assert_eq!(&rustc_end[3..9], ["foo", "bin", "0", "0", "16", "0"], "{lines}");
+        assert_eq!(&link_end[3..5], ["foo", "foo-1"], "{lines}");
+        let kib = |r: &[String]| r[11].parse::<u32>().unwrap();
+        assert!((60 << 10..150 << 10).contains(&kib(&rustc_end)), "rustc's own peak, not its linker's: {lines}");
+        assert!(kib(&link_end) >= 150 << 10, "{lines}");
+        assert_eq!(lines.lines().filter(|l| l.starts_with("start\t")).count(), 2, "{lines}");
+        assert_eq!(fs::read_link(m.dir.join("linkers/cc")).unwrap(), Path::new(MEASURE_SCRIPT), "named as the real linker");
+
+        let out = Command::new(MEASURE_SCRIPT).args(args).envs(env("3".into())).output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+        assert!(
+            fs::read_to_string(&records).unwrap().lines().any(|l| l.starts_with("end\t") && l.ends_with("\t3")),
+            "the exit is recorded"
+        );
+    }
 }
