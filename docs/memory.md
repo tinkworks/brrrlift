@@ -3,11 +3,14 @@
 The question ([#32](https://github.com/tinkworks/brrrlift/issues/32)): a large build was killed for lack of memory on
 every Cranelift run and passed on every LLVM run. Is that Cranelift itself, or how many rustcs run at once?
 
-**Answer: the job count, on everything measured here.** At the same settings, a Cranelift build peaked at 0.91 to 1.00
-times the anon memory of an LLVM one, and its largest rustc at 0.90 to 0.98 times. On the largest crate measured,
+**Answer: neither back end needs clearly more on the two workspaces measured, and the job count moves the peak far more
+than the back end does. Why the issue's build was killed only on Cranelift is still open: both of its legs ran at the
+same job count.** At the same settings, a Cranelift build peaked at 0.89 to 1.00 times the anon memory of an LLVM one,
+and its largest rustc at 0.90 to 0.98 times. On the largest crate measured,
 rust-analyzer's `hir_ty`, Cranelift's rustc peaked at 1056 MiB against LLVM's 1101 MiB (**0.96**, one job,
-codegen-units 256); the whole build at 900 against 934 MiB (0.96). Only the link takes more on Cranelift: 1.11 to
-1.14 times. Going from one job to cargo's default (4 here) raised the build's peak 1.7 to 2.4 times on both back ends,
+codegen-units 256); the whole build at 900 against 934 MiB (0.96). The largest link takes more on
+Cranelift, 1.11 to 1.14 times, and so do some crates: `intern` 453 against 385 MiB (1.17 to 1.19 times over the four
+cells). Going from one job to cargo's default (4 here) raised the build's peak 1.7 to 2.4 times on both back ends,
 while the largest single rustc grew by 0 to 10%: the rise is rustcs running side by side, not any one of them growing.
 
 | Workspace, codegen-units 256 | Build peak (anon), 1 job | 4 jobs | Largest rustc, 1 job | 4 jobs | Largest link |
@@ -19,7 +22,8 @@ while the largest single rustc grew by 0 to 10%: the rise is rustcs running side
 
 Medians of 3 runs, LLVM and Cranelift alternating, every one of the 48 builds passed and none was OOM-killed. This
 does not reproduce the failure in the issue, and does not explain it: what differs from it is listed under "Not
-measured". It says that a Cranelift rustc does not need more memory than an LLVM one for the same crate, and that the
+measured". It says that on these two workspaces most rustcs, the largest among them, took no more memory on Cranelift
+than on LLVM (the middle crate of rust-analyzer 0.98 times; 34 to 43 of 206 took more, most by under 5%), and that the
 number of rustcs cargo runs at once moves the peak by far more than the back end does.
 
 The issue's other observation, Cranelift slower in the same phase, is not seen here either: Cranelift built
@@ -160,15 +164,17 @@ Both back ends run under the same scheduler, rustc_codegen_ssa's coordinator; no
   objects do not stay in memory until the link.
 
 The larger link fits the larger objects Cranelift writes ([a Cranelift target directory is 1.2 to 2.4 times an LLVM
-one](ci-jobs.md)). No patch: nothing here takes more memory than LLVM.
+one](ci-jobs.md)). No patch: the largest rustcs and the whole build take no more than on LLVM. Why `intern` does was not looked into.
 
 ## Uncertainty
 
-- One machine, three runs a cell. The ranges are in the tables; within a cell they are a few percent, smaller than
+- One machine, three runs a cell. The ranges are in the tables; within a cell they are mostly under 5%, up to 13%, smaller than
   the one-job against four-job difference and about the size of the Cranelift against LLVM one. So: Cranelift is not
   higher, and may be a few percent lower; the job count is the large effect.
-- The per-process peaks are `ru_maxrss`, which counts shared library pages; the build peak is sampled every 0.1 s, so
+- The per-process peaks are `ru_maxrss`, which counts shared library pages and other file pages, such as what a linker
+  maps. So the link's 11 to 14% is not shown to be memory that a build can't give back. The build peak is sampled every 0.1 s, so
   a shorter spike can be missed.
+- A Python process stays beside each rustc and each link, on both back ends, and counts in the build's peak.
 - Two workspaces. A workspace whose largest rustcs are larger, or that links many large test binaries at once, scales
   the same way only if its crates behave like these.
 
@@ -179,7 +185,7 @@ Nothing that was tried failed to fit. Not tried, so not estimated:
 - Dependencies at `opt-level = 2` (the issue's setting) and codegen-units 1: left out to finish in an afternoon.
 - `cargo test --no-run`, which links a test binary per test target: the links, where Cranelift takes 11 to 14% more,
   would run side by side there.
-- The issue's workspace, simee, and the backend build the issue used (`rustc-1.99.1-2`). The script measures any
+- The issue's workspace, and the backend build the issue used (`rustc-1.99.1-2`). The script measures any
   checkout with one command (its usage text), on a larger machine.
 - The records of the earlier, longer run of this measurement were lost with the VM that held them; every number here
   is from the run above, with the script in this pull request. Each of its 48 rows has `build_peak_from` `cgroup anon`

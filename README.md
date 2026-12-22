@@ -44,10 +44,10 @@ saves build time only where the profile makes LLVM optimize (simee's desktop dep
 
 ## Memory
 
-Is it Cranelift, or the job count, that makes a build run out of memory? On the builds measured, the job count. At the
-same settings, Cranelift's build peaked at 0.91 to 1.00 times LLVM's anon memory; on the largest crate measured,
-rust-analyzer's `hir_ty`, its rustc at 1056 MiB against 1101 MiB (**0.96**). Only its links took more, 1.11 to 1.14
-times. Going from one job to four raised the build's peak 1.7 to 2.4 times on both back ends, while the largest single
+Does a build need more memory on Cranelift? Not on the two workspaces measured: the job count moved the peak far more
+than the back end did. At the same settings, Cranelift's build peaked at 0.89 to 1.00 times LLVM's anon memory; on the
+crate with the largest rustc, rust-analyzer's `hir_ty`, that rustc took 1056 MiB against 1101 MiB (**0.96**). The
+largest link took more, 1.11 to 1.14 times, and so did some crates: `intern` 1.17 to 1.19 times. Going from one job to four raised the build's peak 1.7 to 2.4 times on both back ends, while the largest single
 rustc grew 0 to 10%. Median of 3 alternating cold builds, on a 4 vCPU Xeon VM, x86_64 Linux, 3.85 GiB, 2026-12-22,
 rustc 1.100.1 and backend build `rustc-1.100.1-5`; every run, the commands and the uncertainty are in
 [`docs/memory.md`](docs/memory.md). In rust-analyzer's checkout at `f7b00e7`, with the backend installed:

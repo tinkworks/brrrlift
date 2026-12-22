@@ -702,7 +702,8 @@ esac
         assert!(lines.contains(&"| 1 | 16 | profile | clif rustc-1.100.1-4 | RSS sum | 0, 1 | - | - | - | - | - |"), "{table}");
         assert!(lines.iter().any(|l| l.starts_with("- ") && l.contains("run 1: exit 101")), "{table}");
         let machine = fs::read_to_string(m.dir.join("machine.txt")).unwrap();
-        for want in ["cpus: ", "MemTotal", "model: ", "rustc fake"] {
+        let memory = if cfg!(target_os = "linux") { ["model: ", "MemTotal"] } else { ["model, ", "memory bytes: "] };
+        for want in ["cpus: ", "rustc fake"].into_iter().chain(memory) {
             assert!(machine.contains(want), "{want} in {machine}");
         }
         // Done already: nothing is built again, and the table still has the failed run.
@@ -780,6 +781,8 @@ esac
         assert_eq!(text(&out.stdout).trim(), "/sys/fs/cgroup /sys/fs/cgroup/a /sys/fs/cgroup", "{}", text(&out.stderr));
     }
 
+    /// Only Linux has the /proc that RSS is sampled from.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_memory_build_peak_without_a_cgroup_counts_the_detached_link() {
         let m = Measure::new("measure_rss_link", &[]);
@@ -807,6 +810,9 @@ esac
         assert!(target.starts_with(&format!("{}/", m.dir.display())), "{target}");
         assert!(!Path::new(&target).exists(), "removed after the build: {target}");
 
+        if !cfg!(target_os = "linux") {
+            return; // no tmpfs to refuse
+        }
         let out = m.run(&["run", "llvm", "1", "1", "16", "cargo build"], &[("MEASURE_TARGET_PARENT", "/dev/shm")]);
         assert_eq!(out.status.code(), Some(78), "{}", text(&out.stderr));
         assert!(text(&out.stderr).contains("tmpfs"), "{}", text(&out.stderr));
