@@ -10,9 +10,9 @@
 # TOOLCHAIN is `pin` for the repository's own rust-toolchain.toml, or a version such as 1.100.1. Lines starting with
 # `#` are comments.
 #
-# For each: a shallow fetch of COMMIT, `cargo nextest run --workspace --no-fail-fast --retries 0` once on LLVM and once
-# under `brrrlift cargo`, each in its own target directory, then every test whose result differs (or that one side
-# lacks) is run 5 more times on each side. The backend is build CORPUS_BACKEND_BUILD (default 5) of the toolchain's
+# For each: a shallow fetch of COMMIT and its submodules, `cargo nextest run --workspace --no-fail-fast --retries 0`
+# once on LLVM and once under `brrrlift cargo`, each in its own target directory, then every test whose result differs
+# (or that one side lacks) is run 5 more times on each side. The backend is build CORPUS_BACKEND_BUILD (default 5) of the toolchain's
 # release, `brrrlift install --tag rustc-<version>-<build>`; where there is none, `brrrlift build`.
 # Results go to CORPUS_OUT (default ./corpus-out), one directory per repository, which appears only when the
 # repository is finished: a stop half way leaves only CORPUS_OUT/.work, which the next run deletes and starts over.
@@ -214,6 +214,11 @@ one() {
   rm -rf "$work" && mkdir -p "$src"
   if ! (cd "$src" && git init -q && git fetch -q --depth 1 "$url" "$commit" && git -c advice.detachedHead=false checkout -q FETCH_HEAD); then
     fail "could not fetch $commit from $url"
+    return 1
+  fi
+  # A workspace member may be a submodule (glam's tools/codegen).
+  if [ -f "$src/.gitmodules" ] && ! (cd "$src" && git submodule -q update --init --recursive --depth 1); then
+    fail "could not fetch the submodules of $commit"
     return 1
   fi
 
