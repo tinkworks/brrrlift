@@ -295,14 +295,15 @@ field() { awk -F'\t' -v k="$2" '$1 == k { print $2 }' "$1"; }
 
 report() {
   local found=0 s d
-  echo '| Repository | Commit | Toolchain, backend | LLVM | Cranelift | Differing, after 5 reruns each | Unsupported names in test binaries |'
-  echo '| --- | --- | --- | --- | --- | --- | --- |'
+  echo '| Repository | Commit | Toolchain, backend | Date, host | LLVM | Cranelift | Differing, after 5 reruns each | Unsupported names in test binaries |'
+  echo '| --- | --- | --- | --- | --- | --- | --- | --- |'
   for s in "$out"/*/summary.txt; do
     [ -f "$s" ] || continue
     found=1
     d=$(dirname "$s")
-    printf '| %s | `%s` | %s, `%s` | %s | %s | %s | %s |\n' "$(field "$s" name)" "$(field "$s" commit | cut -c1-12)" \
-      "$(field "$s" toolchain | cut -d' ' -f1)" "$(field "$s" backend)" "$(tally "$d/llvm/results.tsv")" \
+    printf '| %s | `%s` | %s, `%s` | %s, %s | %s | %s | %s | %s |\n' "$(field "$s" name)" "$(field "$s" commit | cut -c1-12)" \
+      "$(field "$s" toolchain | cut -d' ' -f1)" "$(field "$s" backend)" "$(field "$s" date)" "$(field "$s" host | cut -d, -f1-2)" \
+      "$(tally "$d/llvm/results.tsv")" \
       "$(tally "$d/clif/results.tsv")" "$(verdict_tally "$d/verdicts.tsv")" \
       "$(cut -f2 "$d/clif/unsupported-binaries.tsv" | sort -u | wc -l | tr -d ' ')"
   done

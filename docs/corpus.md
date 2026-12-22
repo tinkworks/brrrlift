@@ -11,59 +11,59 @@ in [`docs/corpus-results/`](corpus-results/).
 
 ### tinkworks repositories: 32 of 32 finished
 
-| Repository | Commit | Toolchain, backend | LLVM | Cranelift | Differing, after 5 reruns each | Unsupported names in test binaries |
-| --- | --- | --- | --- | --- | --- | --- |
-| brrrlift | `493833527967` | 1.100.1, `rustc-1.100.1-5` | 47 tests: 47 passed | 47 tests: 47 passed | 0 | 0 |
-| ci-setup | `56ec38ffd04b` | 1.100.1, `rustc-1.100.1-5` | 237 tests: 235 passed, 2 failed | 237 tests: 235 passed, 2 failed | 0 | 0 |
-| ci-verdict | `61561f374973` | 1.100.1, `rustc-1.100.1-5` | 250 tests: 250 passed | 250 tests: 250 passed | 0 | 0 |
-| erk | `3c229206c37c` | 1.100.1, `rustc-1.100.1-5` | 611 tests: 611 passed | 611 tests: 611 passed | 0 | 0 |
-| kae-spectra-host | `b1e26cc5d322` | 1.99.1, `rustc-1.99.1-5` | 40 tests: 40 passed | 40 tests: 40 passed | 0 | 0 |
-| kae-spectra-proc | `10c75995abcb` | 1.99.1, `rustc-1.99.1-5` | 38 tests: 38 passed | 38 tests: 37 passed, 1 failed | 1: 1 the same in the reruns | 0 |
-| kae-spectra-sys | `add07df424c9` | 1.99.1, `rustc-1.99.1-5` | 21 tests: 20 passed, 1 skipped | 21 tests: 20 passed, 1 skipped | 0 | 0 |
-| lock-rules | `3ed609325626` | 1.100.1, `rustc-1.100.1-5` | 167 tests: 165 passed, 2 skipped | 167 tests: 165 passed, 2 skipped | 0 | 0 |
-| lorz | `1b54428d37ae` | 1.99.1, `rustc-1.99.1-5` | 1 tests: 1 passed | 1 tests: 1 passed | 0 | 0 |
-| mek | `dbf4f542ac6d` | 1.100.1, `rustc-1.100.1-5` | 1673 tests: 1669 passed, 2 failed, 2 skipped | 1673 tests: 1669 passed, 2 failed, 2 skipped | 0 | 0 |
-| nagz | `a67b69cff719` | 1.100.1, `rustc-1.100.1-5` | 726 tests: 726 passed | 726 tests: 724 passed, 1 timed out, 1 killed by a signal | 2: 1 differs every time, 1 flaky on LLVM too | 0 |
-| one-unit | `6852bc8f4ae9` | 1.100.1, `rustc-1.100.1-5` | 262 tests: 262 passed | 262 tests: 262 passed | 0 | 0 |
-| perf-report | `d521ff5c7c2c` | 1.100.1, `rustc-1.100.1-5` | 102 tests: 100 passed, 2 failed | 102 tests: 100 passed, 2 failed | 0 | 0 |
-| pgmem | `862b4a035af4` | 1.100.1, `rustc-1.100.1-5` | 1566 tests: 1558 passed, 3 skipped, 5 timed out | 1566 tests: 1558 passed, 3 skipped, 5 timed out | 0 | 0 |
-| pgmig | `35bf900e1eae` | 1.100.1, `rustc-1.100.1-5` | 1043 tests: 1042 passed, 1 skipped | 1043 tests: 1042 passed, 1 skipped | 0 | 0 |
-| release-plan | `f4ea0c3e0ff7` | 1.100.1, `rustc-1.100.1-5` | 220 tests: 220 passed | 220 tests: 220 passed | 0 | 0 |
-| repo-rules | `074bcd7a12ab` | 1.100.1, `rustc-1.100.1-5` | 103 tests: 98 passed, 5 failed | 103 tests: 98 passed, 5 failed | 0 | 0 |
-| repo-upkeep | `5789ae7ec6d7` | 1.100.1, `rustc-1.100.1-5` | 68 tests: 68 passed | 68 tests: 68 passed | 0 | 0 |
-| reseetz | `f1cb39965680` | 1.100.1, `rustc-1.100.1-5` | 466 tests: 465 passed, 1 skipped | 466 tests: 465 passed, 1 skipped | 0 | 0 |
-| rok | `ceb1c3242414` | 1.100.1, `rustc-1.100.1-5` | 941 tests: 893 passed, 45 skipped, 3 timed out | 941 tests: 882 passed, 45 skipped, 13 timed out, 1 killed by a signal | 15: 12 differs every time, 3 the same in the reruns | 0 |
-| rune-a11y-lint | `4d7101d82f27` | 1.100.1, `rustc-1.100.1-5` | 40 tests: 40 passed | 40 tests: 40 passed | 0 | 0 |
-| rune-goldens | `ea5c7f076b25` | 1.100.1, `rustc-1.100.1-5` | 43 tests: 43 passed | 43 tests: 43 passed | 0 | 0 |
-| rune-i18n-lint | `a42cf1f24ebe` | 1.100.1, `rustc-1.100.1-5` | 2 tests: 2 passed | 2 tests: 2 passed | 0 | 0 |
-| rune-render-lint | `a5b5cbcf3bf4` | 1.100.1, `rustc-1.100.1-5` | 2 tests: 2 passed | 2 tests: 2 passed | 0 | 0 |
-| rune-web-build | `1241e5861305` | 1.100.1, `rustc-1.100.1-5` | 58 tests: 55 passed, 3 failed | 58 tests: 55 passed, 3 failed | 0 | 0 |
-| runz | `3c7e94f9ac61` | 1.99.1, `rustc-1.99.1-5` | 1 tests: 1 passed | 1 tests: 1 passed | 0 | 0 |
-| rust-build | `6a72b5cc6664` | 1.100.1, `rustc-1.100.1-5` | 240 tests: 240 passed | 240 tests: 240 passed | 0 | 0 |
-| spectra | `26da687c955c` | 1.99.1, `rustc-1.99.1-5` | 4956 tests: 4950 passed, 1 failed, 4 skipped, 1 other | 4956 tests: 4949 passed, 2 failed, 4 skipped, 1 other | 1: 1 the same in the reruns | 0 |
-| tenz | `d714159c953c` | 1.99.1, `rustc-1.99.1-5` | 1 tests: 1 passed | 1 tests: 1 passed | 0 | 0 |
-| tlala | `a7be076fedb2` | 1.100.1, `rustc-1.100.1-5` | 30 tests: 30 passed | 30 tests: 30 passed | 0 | 0 |
-| tot | `24f65a0bbbae` | 1.99.1, `rustc-1.99.1-5` | 393 tests: 389 passed, 4 skipped | 393 tests: 389 passed, 4 skipped | 0 | 0 |
-| waaagh | `57227a18edb1` | 1.100.1, `rustc-1.100.1-5` | 284 tests: 284 passed | 284 tests: 284 passed | 0 | 0 |
+| Repository | Commit | Toolchain, backend | Date, host | LLVM | Cranelift | Differing, after 5 reruns each | Unsupported names in test binaries |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| brrrlift | `493833527967` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 47 tests: 47 passed | 47 tests: 47 passed | 0 | 0 |
+| ci-setup | `56ec38ffd04b` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 237 tests: 235 passed, 2 failed | 237 tests: 235 passed, 2 failed | 0 | 0 |
+| ci-verdict | `61561f374973` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 250 tests: 250 passed | 250 tests: 250 passed | 0 | 0 |
+| erk | `3c229206c37c` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 611 tests: 611 passed | 611 tests: 611 passed | 0 | 0 |
+| kae-spectra-host | `b1e26cc5d322` | 1.99.1, `rustc-1.99.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 40 tests: 40 passed | 40 tests: 40 passed | 0 | 0 |
+| kae-spectra-proc | `10c75995abcb` | 1.99.1, `rustc-1.99.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 38 tests: 38 passed | 38 tests: 37 passed, 1 failed | 1: 1 the same in the reruns | 0 |
+| kae-spectra-sys | `add07df424c9` | 1.99.1, `rustc-1.99.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 21 tests: 20 passed, 1 skipped | 21 tests: 20 passed, 1 skipped | 0 | 0 |
+| lock-rules | `3ed609325626` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 167 tests: 165 passed, 2 skipped | 167 tests: 165 passed, 2 skipped | 0 | 0 |
+| lorz | `1b54428d37ae` | 1.99.1, `rustc-1.99.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 1 tests: 1 passed | 1 tests: 1 passed | 0 | 0 |
+| mek | `dbf4f542ac6d` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 1673 tests: 1669 passed, 2 failed, 2 skipped | 1673 tests: 1669 passed, 2 failed, 2 skipped | 0 | 0 |
+| nagz | `a67b69cff719` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 726 tests: 726 passed | 726 tests: 724 passed, 1 timed out, 1 killed by a signal | 2: 1 differs every time, 1 flaky on LLVM too | 0 |
+| one-unit | `6852bc8f4ae9` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 262 tests: 262 passed | 262 tests: 262 passed | 0 | 0 |
+| perf-report | `d521ff5c7c2c` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 102 tests: 100 passed, 2 failed | 102 tests: 100 passed, 2 failed | 0 | 0 |
+| pgmem | `862b4a035af4` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 1566 tests: 1558 passed, 3 skipped, 5 timed out | 1566 tests: 1558 passed, 3 skipped, 5 timed out | 0 | 0 |
+| pgmig | `35bf900e1eae` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 1043 tests: 1042 passed, 1 skipped | 1043 tests: 1042 passed, 1 skipped | 0 | 0 |
+| release-plan | `f4ea0c3e0ff7` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 220 tests: 220 passed | 220 tests: 220 passed | 0 | 0 |
+| repo-rules | `074bcd7a12ab` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 103 tests: 98 passed, 5 failed | 103 tests: 98 passed, 5 failed | 0 | 0 |
+| repo-upkeep | `5789ae7ec6d7` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 68 tests: 68 passed | 68 tests: 68 passed | 0 | 0 |
+| reseetz | `f1cb39965680` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 466 tests: 465 passed, 1 skipped | 466 tests: 465 passed, 1 skipped | 0 | 0 |
+| rok | `ceb1c3242414` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 941 tests: 893 passed, 45 skipped, 3 timed out | 941 tests: 882 passed, 45 skipped, 13 timed out, 1 killed by a signal | 15: 12 differs every time, 3 the same in the reruns | 0 |
+| rune-a11y-lint | `4d7101d82f27` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 40 tests: 40 passed | 40 tests: 40 passed | 0 | 0 |
+| rune-goldens | `ea5c7f076b25` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 43 tests: 43 passed | 43 tests: 43 passed | 0 | 0 |
+| rune-i18n-lint | `a42cf1f24ebe` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 2 tests: 2 passed | 2 tests: 2 passed | 0 | 0 |
+| rune-render-lint | `a5b5cbcf3bf4` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 2 tests: 2 passed | 2 tests: 2 passed | 0 | 0 |
+| rune-web-build | `1241e5861305` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 58 tests: 55 passed, 3 failed | 58 tests: 55 passed, 3 failed | 0 | 0 |
+| runz | `3c7e94f9ac61` | 1.99.1, `rustc-1.99.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 1 tests: 1 passed | 1 tests: 1 passed | 0 | 0 |
+| rust-build | `6a72b5cc6664` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 240 tests: 240 passed | 240 tests: 240 passed | 0 | 0 |
+| spectra | `26da687c955c` | 1.99.1, `rustc-1.99.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 4956 tests: 4950 passed, 1 failed, 4 skipped, 1 other | 4956 tests: 4949 passed, 2 failed, 4 skipped, 1 other | 1: 1 the same in the reruns | 0 |
+| tenz | `d714159c953c` | 1.99.1, `rustc-1.99.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 1 tests: 1 passed | 1 tests: 1 passed | 0 | 0 |
+| tlala | `a7be076fedb2` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 30 tests: 30 passed | 30 tests: 30 passed | 0 | 0 |
+| tot | `24f65a0bbbae` | 1.99.1, `rustc-1.99.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 393 tests: 389 passed, 4 skipped | 393 tests: 389 passed, 4 skipped | 0 | 0 |
+| waaagh | `57227a18edb1` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 284 tests: 284 passed | 284 tests: 284 passed | 0 | 0 |
 
 ### Widely used crates: 14 of 14 finished
 
-| Repository | Commit | Toolchain, backend | LLVM | Cranelift | Differing, after 5 reruns each | Unsupported names in test binaries |
-| --- | --- | --- | --- | --- | --- | --- |
-| blake3 | `3d2992d47ca4` | 1.100.1, `rustc-1.100.1-5` | 49 tests: 49 passed | 49 tests: 49 passed | 0 | 0 |
-| chacha20 | `6b236b758a02` | 1.100.1, `rustc-1.100.1-5` | 4 tests: 4 passed | 4 tests: 4 passed | 0 | 0 |
-| crc32fast | `1cc840080a9f` | 1.100.1, `rustc-1.100.1-5` | 16 tests: 16 passed | 16 tests: 16 passed | 0 | 0 |
-| crossbeam | `2920c9842902` | 1.100.1, `rustc-1.100.1-5` | 102 tests: 102 passed | 102 tests: 102 passed | 0 | 0 |
-| glam | `d902673a966c` | 1.100.1, `rustc-1.100.1-5` | 3589 tests: 3588 passed, 1 skipped | 3589 tests: 3588 passed, 1 skipped | 0 | 0 |
-| half | `8cc891f3e4aa` | 1.100.1, `rustc-1.100.1-5` | 45 tests: 45 passed | 45 tests: 45 passed | 0 | 0 |
-| hashbrown | `838464314d0f` | 1.100.1, `rustc-1.100.1-5` | 115 tests: 115 passed | 115 tests: 115 passed | 0 | 0 |
-| memchr | `9a179612d1a5` | 1.100.1, `rustc-1.100.1-5` | 142 tests: 142 passed | 142 tests: 142 passed | 0 | 0 |
-| num-bigint | `65330056d6c0` | 1.100.1, `rustc-1.100.1-5` | 168 tests: 168 passed | 168 tests: 168 passed | 0 | 0 |
-| regex-automata | `e6ad938198e6` | 1.100.1, `rustc-1.100.1-5` | 264 tests: 264 passed | 264 tests: 264 passed | 0 | 0 |
-| ryu | `f0b52bb194be` | 1.100.1, `rustc-1.100.1-5` | 47 tests: 46 passed, 1 skipped | 47 tests: 46 passed, 1 skipped | 0 | 0 |
-| safe_arch | `d45ee8c53c38` | 1.100.1, `rustc-1.100.1-5` | 262 tests: 262 passed | 7 tests: 7 passed | 255: 255 not rerun on both sides (5 and 0 of 5) | 0 |
-| sha2 | `9efc7ca3478f` | 1.100.1, `rustc-1.100.1-5` | 14 tests: 14 passed | 14 tests: 14 passed | 0 | 0 |
-| wide | `af1f0e869cbd` | 1.100.1, `rustc-1.100.1-5` | 211 tests: 211 passed | 211 tests: 192 passed, 19 killed by a signal | 19: 19 differs every time | 2 |
+| Repository | Commit | Toolchain, backend | Date, host | LLVM | Cranelift | Differing, after 5 reruns each | Unsupported names in test binaries |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| blake3 | `3d2992d47ca4` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 49 tests: 49 passed | 49 tests: 49 passed | 0 | 0 |
+| chacha20 | `6b236b758a02` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 4 tests: 4 passed | 4 tests: 4 passed | 0 | 0 |
+| crc32fast | `1cc840080a9f` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 16 tests: 16 passed | 16 tests: 16 passed | 0 | 0 |
+| crossbeam | `2920c9842902` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 102 tests: 102 passed | 102 tests: 102 passed | 0 | 0 |
+| glam | `d902673a966c` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 3589 tests: 3588 passed, 1 skipped | 3589 tests: 3588 passed, 1 skipped | 0 | 0 |
+| half | `8cc891f3e4aa` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 45 tests: 45 passed | 45 tests: 45 passed | 0 | 0 |
+| hashbrown | `838464314d0f` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 115 tests: 115 passed | 115 tests: 115 passed | 0 | 0 |
+| memchr | `9a179612d1a5` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 142 tests: 142 passed | 142 tests: 142 passed | 0 | 0 |
+| num-bigint | `65330056d6c0` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 168 tests: 168 passed | 168 tests: 168 passed | 0 | 0 |
+| regex-automata | `e6ad938198e6` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 264 tests: 264 passed | 264 tests: 264 passed | 0 | 0 |
+| ryu | `f0b52bb194be` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 47 tests: 46 passed, 1 skipped | 47 tests: 46 passed, 1 skipped | 0 | 0 |
+| safe_arch | `d45ee8c53c38` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 262 tests: 262 passed | 7 tests: 7 passed | 255: 255 not rerun on both sides (5 and 0 of 5) | 0 |
+| sha2 | `9efc7ca3478f` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 14 tests: 14 passed | 14 tests: 14 passed | 0 | 0 |
+| wide | `af1f0e869cbd` | 1.100.1, `rustc-1.100.1-5` | 2026-12-22, Linux x86_64, 4 CPUs | 211 tests: 211 passed | 211 tests: 192 passed, 19 killed by a signal | 19: 19 differs every time | 2 |
 
 <!-- /results -->
 
