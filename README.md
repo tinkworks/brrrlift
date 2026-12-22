@@ -227,13 +227,16 @@ releases need. Releases that exist now were published before the setting, so the
     receiver's column ([#35](https://github.com/tinkworks/brrrlift/issues/35)). Builds up to `-5` of 1.99.1 and
     1.100.1 lack it.
   - On macOS the same holds with patch 0005, in one and in 16 codegen units, with cargo's debuginfo setting there
-    (`split-debuginfo = "unpacked"`) and with a dSYM (`"packed"`). With `"off"` a backtrace has function names and no
-    lines, as on LLVM. Builds up to `-7` of 1.99.1 and 1.100.1 lack the patch: their backtraces name wrong functions and
+    (`split-debuginfo = "unpacked"`) and with a dSYM (`"packed"`). With `"off"`, as on LLVM, functions
+    compiled with the program's own crate have names and no lines; those in a dependency's `.rlib` keep their lines.
+    Builds up to `-7` of 1.99.1 and 1.100.1 lack the patch: their backtraces name wrong functions and
     lines, or none ([#39](https://github.com/tinkworks/brrrlift/issues/39)). Where rustc itself has inlined a call
     (some of std's in dev builds, more in optimized ones), the backend's debug info doesn't say so: LLVM shows a frame
     for each function, the backend one, with the outer function's name and the inlined function's line.
   - lldb breaks on a line, steps over and into calls, `finish`es with the returned value and walks the stack as on LLVM,
-    and prints statics (`patches/checks/lldb.sh`), with `"unpacked"` and `"packed"`. Stepping past a function's closing
+    with `"unpacked"` and `"packed"` (`patches/checks/lldb.sh`). It prints statics that are numbers, `bool`s, `char`s, or
+arrays or tuples of those; a struct or an enum (so an atomic or an `Option` too) shows as raw bytes, and a `&str` or
+a slice as a bare pointer, where LLVM's show their fields. Stepping past a function's closing
     brace can take one `next` more than on LLVM.
   - gdb breaks on a line, steps over and into calls, `finish`es with the returned value and walks the stack as on LLVM
     (`patches/checks/debugger.sh`). Neither debugger shows arguments or local variables: the backend writes no
