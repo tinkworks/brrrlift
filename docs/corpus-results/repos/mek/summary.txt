@@ -1,0 +1,12 @@
+name	mek
+url	https://github.com/tinkworks/mek
+commit	dbf4f542ac6dd13b7ebce49f26eea9140c3319d9
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	1673 tests: 1669 passed, 2 failed, 2 skipped; build 154 s, tests 92 s, target 2092 MB, nextest exit 100
+clif	1673 tests: 1669 passed, 2 failed, 2 skipped; build 135 s, tests 102 s, target 2745 MB, nextest exit 100
+differences	0
+unsupported in test binaries	0
