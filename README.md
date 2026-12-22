@@ -186,7 +186,8 @@ releases need. Releases that exist now were published before the setting, so the
 - **Unwinding** is upstream's experimental `unwinding` feature, which brrrlift turns on (upstream leaves it off for
   its compile time; simee's clean build took 85.7 s with it and 85.9 s without, one run each on a 4 vCPU Linux VM,
   2026-12-20). With it, tests that catch a panic pass, on Linux and on Apple silicon. Apple silicon needs a
-  backend with patch 0004: with one from before it (`-6` and earlier) a panic goes past its `catch_unwind` and drops
+  backend with patch 0004 (`-7` or later) and a clean target folder: delete `target/brrrlift` after installing it,
+  because cargo doesn't rebuild when only the backend changes. With an earlier build (`-6` and before) a panic goes past its `catch_unwind` and drops
   nothing on the way, and where no code built by LLVM catches it, the program aborts ("failed to initiate panic, error
   5"). On an Intel Mac, which no release is for, unwinding stays off (upstream writes no unwind tables there), and
   Windows can't unwind under cg_clif at all.
