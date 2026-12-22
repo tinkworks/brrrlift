@@ -185,7 +185,7 @@ releases need. Releases that exist now were published before the setting, so the
 
 - **Unwinding** is upstream's experimental `unwinding` feature, which brrrlift turns on (upstream leaves it off for
   its compile time; simee's clean build took 85.7 s with it and 85.9 s without, one run each on a 4 vCPU Linux VM,
-  2026-12-20). With it, simee-core's four panic-catching tests pass, on Linux and on Apple silicon. Apple silicon needs a
+  2026-12-20). With it, tests that catch a panic pass, on Linux and on Apple silicon. Apple silicon needs a
   backend with patch 0004: with one from before it (`-5` and earlier) a panic goes past its `catch_unwind` and drops
   nothing on the way, and where no code built by LLVM catches it, the program aborts ("failed to initiate panic, error
   5"). On an Intel Mac, which no release is for, unwinding stays off (upstream writes no unwind tables there), and
@@ -201,7 +201,7 @@ releases need. Releases that exist now were published before the setting, so the
   form Apple's linker takes (0004). Two are for x86: the 256- and 512-bit `pclmulqdq` intrinsics,
   without which crc32fast (png, zip) aborted on a host with VPCLMULQDQ, and 24 more x86 intrinsics (the shifts by a
   count in a register, `rcp`, `rsqrt` and the 256-bit `min`, `max`, `cvt.ps2dq` and `vcvtps2ph`), without which
-  simee's desktop tests aborted in `_mm_srl_epi32`. The latter (0002) makes upstream's 128-bit `min` and `max` return
+  a desktop app's tests aborted in `_mm_srl_epi32`. The latter (0002) makes upstream's 128-bit `min` and `max` return
   x86's answer for NaN and ±0 (the second operand), not Cranelift's `fmin`/`fmax`. `patches/checks/x86-intrinsics.rs`
   compares every lane of each with LLVM's, bit for bit, `min` and `max` with NaN and ±0 in both orders; `rcp` and
   `rsqrt` return the exact quotient, not the hardware's approximation, and are only held to its error bound on
