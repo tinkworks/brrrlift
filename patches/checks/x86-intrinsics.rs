@@ -1,8 +1,9 @@
-// Calls each x86 intrinsic patches/0002 adds or changes, on edge and pseudo-random inputs, and prints every lane of
-// every result as bits: built with LLVM and with the Cranelift backend, the two outputs must be identical. `min` and
+// Calls each x86 intrinsic patches/0002 and 0007 add or change, on edge and pseudo-random inputs, and prints every lane
+// of every result as bits: built with LLVM and with the Cranelift backend, the two outputs must be identical. `min` and
 // `max` also get NaN in either operand and in both, and +0 and -0 in both orders, where x86 returns the second
-// operand. `rcp` and `rsqrt` assert their error bound on normal inputs instead: the hardware's approximation is not
-// the exact value. Without the patch the Cranelift build aborts, naming the first intrinsic it lacks. Exits 2 on a
+// operand; every form of them is also asserted equal to the instruction itself, run through `asm!`, and so is
+// `__rdtscp`. `rcp` and `rsqrt` assert their error bound on normal inputs instead: the hardware's approximation is not
+// the exact value. Without the patches the Cranelift build aborts, naming the first intrinsic it lacks. Exits 2 on a
 // host without AVX2 and F16C, where nothing is checked.
 // Backends runs it: `rustc --edition 2021 -O x86-intrinsics.rs`, then the same with `-Zcodegen-backend=<backend>`.
 #![allow(clippy::all)]
@@ -63,9 +64,153 @@ unsafe fn min_max_edges() {
     }
 }
 
+// The bytes of an `__m128`, `__m128d`, `__m256` or `__m256d`.
+unsafe fn bytes<T: Copy>(v: T) -> [u8; 32] {
+    let mut o = [0u8; 32];
+    std::ptr::copy_nonoverlapping(&v as *const T as *const u8, o.as_mut_ptr(), std::mem::size_of::<T>());
+    o
+}
+
+// The intrinsic `$f` and the instruction `$insn` on the same operands: every bit of every lane must agree, the lanes
+// the scalar forms pass through from `a` included. Prints the result when `$print`, for the LLVM comparison. The
+// operands go to `$insn` through memory, in `$w`0 and `$w`1: Cranelift takes no 256-bit value in an `asm!` register.
+macro_rules! against_insn {
+    ($print:expr, $ty:ty, $f:ident, $insn:literal, $w:literal, $a:expr, $b:expr) => {{
+        let (a, b): ($ty, $ty) = ($a, $b);
+        let got = $f(a, b);
+        let mut want = a;
+        std::arch::asm!(
+            concat!("vmovups ", $w, "0, [{a}]\nvmovups ", $w, "1, [{b}]\n", $insn, "\nvmovups [{o}], ", $w, "0"),
+            a = in(reg) &a,
+            b = in(reg) &b,
+            o = in(reg) &mut want,
+            out("ymm0") _,
+            out("ymm1") _,
+            options(nostack),
+        );
+        let size = std::mem::size_of::<$ty>();
+        let (got, want) = (&bytes(got)[..size], &bytes(want)[..size]);
+        let hex = |v: &[u8]| v.iter().rev().map(|b| format!("{b:02x}")).collect::<String>();
+        assert!(
+            got == want,
+            "{}({}, {}) = {}, the instruction gives {}",
+            stringify!($f),
+            hex(&bytes(a)[..size]),
+            hex(&bytes(b)[..size]),
+            hex(got),
+            hex(want)
+        );
+        if $print {
+            println!("{} {}", stringify!($f), hex(got));
+        }
+    }};
+}
+
+// Every `min` and `max` form against the instruction itself (through `asm!`), on every pair of special values and on
+// pseudo-random bits. x86 returns the second operand when either is NaN (quiet or signaling, any payload) and when
+// both are zero, of either sign; Rust's `f64::min` doesn't, so a lowering through it or Cranelift's `fmin` fails here.
+#[target_feature(enable = "avx2,f16c,avx")]
+unsafe fn min_max_against_insn(next: &mut dyn FnMut() -> u64) {
+    let special64: [u64; 16] = [
+        0x7ff8_0000_0000_0001, // NaN with a payload
+        0xfff8_0000_0000_0002, // -NaN
+        0x7ff0_0000_0000_0003, // signaling NaN
+        0xfff4_0000_0000_0004, // -signaling NaN
+        0x0000_0000_0000_0000, // +0
+        0x8000_0000_0000_0000, // -0
+        0x3ff0_0000_0000_0000, // 1
+        0xbff0_0000_0000_0000, // -1
+        0x7ff0_0000_0000_0000, // inf
+        0xfff0_0000_0000_0000, // -inf
+        0x0000_0000_0000_0001, // smallest subnormal
+        0x800f_ffff_ffff_ffff, // -largest subnormal
+        0x0010_0000_0000_0000, // smallest normal
+        0x8000_0000_0000_0001, // -smallest subnormal
+        0x7fef_ffff_ffff_ffff, // MAX
+        0xffef_ffff_ffff_ffff, // MIN
+    ];
+    let special32: [u32; 16] = [
+        0x7fc0_0001, 0xffc0_0002, 0x7f80_0003, 0xffa0_0004, 0x0000_0000, 0x8000_0000, 0x3f80_0000, 0xbf80_0000,
+        0x7f80_0000, 0xff80_0000, 0x0000_0001, 0x807f_ffff, 0x0080_0000, 0x8000_0001, 0x7f7f_ffff, 0xff7f_ffff,
+    ];
+    // Each pair of specials, then random bits, then random bits against specials, four f64 or eight f32 lanes a step.
+    let mut pairs64: Vec<(u64, u64)> = special64.iter().flat_map(|&x| special64.iter().map(move |&y| (x, y))).collect();
+    let mut pairs32: Vec<(u32, u32)> = special32.iter().flat_map(|&x| special32.iter().map(move |&y| (x, y))).collect();
+    let specials = (pairs64.len(), pairs32.len());
+    for i in 0..4096 {
+        let (r, s) = (next(), next());
+        let (x, y) = (special64[(s % 16) as usize], special32[(s % 16) as usize]);
+        pairs64.push([(r, s), (x, r), (r, x)][i % 3]);
+        pairs32.push([(r as u32, s as u32), (y, r as u32), (r as u32, y)][i % 3]);
+    }
+    let mut steps = 0;
+    for (i, c) in pairs64.chunks_exact(4).enumerate() {
+        let print = i * 4 < specials.0;
+        let a = _mm256_loadu_pd(<[_; 4]>::try_from(c).unwrap().map(|p| f64::from_bits(p.0)).as_ptr());
+        let b = _mm256_loadu_pd(<[_; 4]>::try_from(c).unwrap().map(|p| f64::from_bits(p.1)).as_ptr());
+        let (a128, b128) = (_mm256_castpd256_pd128(a), _mm256_castpd256_pd128(b));
+        against_insn!(print, __m128d, _mm_min_pd, "minpd xmm0, xmm1", "xmm", a128, b128);
+        against_insn!(print, __m128d, _mm_max_pd, "maxpd xmm0, xmm1", "xmm", a128, b128);
+        against_insn!(print, __m256d, _mm256_min_pd, "vminpd ymm0, ymm0, ymm1", "ymm", a, b);
+        against_insn!(print, __m256d, _mm256_max_pd, "vmaxpd ymm0, ymm0, ymm1", "ymm", a, b);
+        for lane in 0..4 {
+            let (x, y) = (_mm_set1_pd(f64::from_bits(c[lane].0)), _mm_set1_pd(f64::from_bits(c[lane].1)));
+            // Lane 0 from the pair, the upper lane from `a128` and `b128`: the result's is `a128`'s.
+            let (x, y) = (_mm_move_sd(a128, x), _mm_move_sd(b128, y));
+            against_insn!(print && lane == 0, __m128d, _mm_min_sd, "minsd xmm0, xmm1", "xmm", x, y);
+            against_insn!(print && lane == 0, __m128d, _mm_max_sd, "maxsd xmm0, xmm1", "xmm", x, y);
+        }
+        steps += 1;
+    }
+    for (i, c) in pairs32.chunks_exact(8).enumerate() {
+        let print = i * 8 < specials.1;
+        let a = _mm256_loadu_ps(<[_; 8]>::try_from(c).unwrap().map(|p| f32::from_bits(p.0)).as_ptr());
+        let b = _mm256_loadu_ps(<[_; 8]>::try_from(c).unwrap().map(|p| f32::from_bits(p.1)).as_ptr());
+        let (a128, b128) = (_mm256_castps256_ps128(a), _mm256_castps256_ps128(b));
+        against_insn!(print, __m128, _mm_min_ps, "minps xmm0, xmm1", "xmm", a128, b128);
+        against_insn!(print, __m128, _mm_max_ps, "maxps xmm0, xmm1", "xmm", a128, b128);
+        against_insn!(print, __m256, _mm256_min_ps, "vminps ymm0, ymm0, ymm1", "ymm", a, b);
+        against_insn!(print, __m256, _mm256_max_ps, "vmaxps ymm0, ymm0, ymm1", "ymm", a, b);
+        for lane in 0..8 {
+            let (x, y) = (_mm_set1_ps(f32::from_bits(c[lane].0)), _mm_set1_ps(f32::from_bits(c[lane].1)));
+            // Lane 0 from the pair, the upper lanes from `a128` and `b128`: the result's are `a128`'s.
+            let (x, y) = (_mm_move_ss(a128, x), _mm_move_ss(b128, y));
+            against_insn!(print && lane == 0, __m128, _mm_min_ss, "minss xmm0, xmm1", "xmm", x, y);
+            against_insn!(print && lane == 0, __m128, _mm_max_ss, "maxss xmm0, xmm1", "xmm", x, y);
+        }
+        steps += 1;
+    }
+    println!("min and max match the instruction: {} f64 and {} f32 pairs in {steps} steps", pairs64.len(), pairs32.len());
+}
+
+// `__rdtscp` against the instruction: the counter between two `rdtscp`s run through `asm!` (each waits for every
+// instruction before it), and the same IA32_TSC_AUX (the CPU's number on Linux) as theirs when both agree.
+#[target_feature(enable = "avx2,f16c,avx")]
+unsafe fn rdtscp_against_insn() {
+    let insn = || {
+        let (lo, hi, aux): (u32, u32, u32);
+        std::arch::asm!("rdtscp", out("eax") lo, out("edx") hi, out("ecx") aux, options(nomem, nostack));
+        ((u64::from(hi) << 32) | u64::from(lo), aux)
+    };
+    for _ in 0..1000 {
+        let (before, aux_before) = insn();
+        let mut aux = 0;
+        let tsc = __rdtscp(&mut aux);
+        let (after, aux_after) = insn();
+        assert!(before <= tsc && tsc <= after, "__rdtscp = {tsc:#x}, not between {before:#x} and {after:#x}");
+        if aux_before == aux_after {
+            assert_eq!(aux, aux_before, "__rdtscp's aux differs from the instruction's");
+            println!("rdtscp ok");
+            return;
+        }
+    }
+    panic!("rdtscp: the CPU changed under every one of 1000 tries");
+}
+
 #[target_feature(enable = "avx2,f16c,avx")]
 unsafe fn run() {
     min_max_edges();
+    rdtscp_against_insn();
     let mut x: u64 = 0x9E3779B97F4A7C15;
     let mut next = || {
         x ^= x << 13;
@@ -73,6 +218,7 @@ unsafe fn run() {
         x ^= x << 17;
         x
     };
+    min_max_against_insn(&mut next);
     let counts: [i64; 9] = [0, 1, 3, 7, 15, 16, 31, 32, 63];
     let big: [i64; 4] = [64, 65, 1 << 40, -1];
     for round in 0..40 {

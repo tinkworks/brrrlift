@@ -145,11 +145,13 @@ every lane width at 128 and 256 bits, `rcp`/`rsqrt` at both widths). It also fix
 `max.ps`, which the 256-bit ones share: they used Cranelift's `fmin`/`fmax`, which return NaN for a NaN operand and order
 -0 below +0, where x86's `minps`/`maxps` return the second operand if either is NaN or both are zero (`max(NaN, 0.0)`
 is `0.0`, `max(0.0, -0.0)` is `-0.0`). The patch compares and selects instead, lane by lane. Upstream has no arm for the
-`pd` or scalar (`ss`, `sd`) forms, so those abort as unsupported rather than give a wrong answer. The patch applies to
+`pd` or scalar (`ss`, `sd`) forms, so those abort as unsupported rather than give a wrong answer (patch 0007 adds
+them, [#56](https://github.com/tinkworks/brrrlift/issues/56)). The patch applies to
 the 1.99.1 and 1.100.1 sources.
 
 `patches/checks/x86-intrinsics.rs` calls each intrinsic the patch adds or changes and prints every lane of every result
-as bits: the Cranelift build's 947 lines must be byte-identical to LLVM's. The inputs are pseudo-random and edges:
+as bits: the Cranelift build's 947 lines (as of patch 0002; patch 0007's checks added more) must be byte-identical to
+LLVM's. The inputs are pseudo-random and edges:
 shift counts of 0, the lane width and more, and for `min` and `max` at 128 and 256 bits every pair of NaN (two
 payloads, and a signaling one), +0, -0, 1, -1 and the infinities, so NaN in either operand and in both, and both
 orders of +0 and -0. `rcp` and `rsqrt` are not compared bit for bit: the patch returns the exact quotient, not the
