@@ -1,0 +1,12 @@
+name	rust-build
+url	https://github.com/tinkworks/rust-build
+commit	6a72b5cc6664a47b6e00a541dba5e4f0c2605f7e
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	240 tests: 240 passed; build 70 s, tests 4 s, target 898 MB, nextest exit 0
+clif	240 tests: 240 passed; build 67 s, tests 4 s, target 1107 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

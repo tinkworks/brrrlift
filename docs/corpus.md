@@ -10,13 +10,14 @@ as such, and none of them counts as a result. The explanation of each difference
 follow when it ends. Per-repository results (summary, each test by name on both sides, the reruns) are in
 [`docs/corpus-results/`](corpus-results/).
 
-### tinkworks repositories: 24 of 32 finished
+### tinkworks repositories: 26 of 32 finished
 
 | Repository | Commit | Toolchain, backend | LLVM | Cranelift | Differing, after 5 reruns each | Unsupported names in test binaries |
 | --- | --- | --- | --- | --- | --- | --- |
 | brrrlift | `493833527967` | 1.100.1, `rustc-1.100.1-5` | 47 tests: 47 passed | 47 tests: 47 passed | 0 | 0 |
 | ci-setup | `56ec38ffd04b` | 1.100.1, `rustc-1.100.1-5` | 237 tests: 235 passed, 2 failed | 237 tests: 235 passed, 2 failed | 0 | 0 |
 | ci-verdict | `61561f374973` | 1.100.1, `rustc-1.100.1-5` | 250 tests: 250 passed | 250 tests: 250 passed | 0 | 0 |
+| erk | `3c229206c37c` | 1.100.1, `rustc-1.100.1-5` | 611 tests: 611 passed | 611 tests: 611 passed | 0 | 0 |
 | kae-spectra-host | `b1e26cc5d322` | 1.99.1, `rustc-1.99.1-5` | 40 tests: 40 passed | 40 tests: 40 passed | 0 | 0 |
 | kae-spectra-proc | `10c75995abcb` | 1.99.1, `rustc-1.99.1-5` | 38 tests: 38 passed | 38 tests: 37 passed, 1 failed | 1: 1 the same in the reruns | 0 |
 | kae-spectra-sys | `add07df424c9` | 1.99.1, `rustc-1.99.1-5` | 21 tests: 20 passed, 1 skipped | 21 tests: 20 passed, 1 skipped | 0 | 0 |
@@ -35,11 +36,12 @@ follow when it ends. Per-repository results (summary, each test by name on both 
 | rune-render-lint | `a5b5cbcf3bf4` | 1.100.1, `rustc-1.100.1-5` | 2 tests: 2 passed | 2 tests: 2 passed | 0 | 0 |
 | rune-web-build | `1241e5861305` | 1.100.1, `rustc-1.100.1-5` | 58 tests: 55 passed, 3 failed | 58 tests: 55 passed, 3 failed | 0 | 0 |
 | runz | `3c7e94f9ac61` | 1.99.1, `rustc-1.99.1-5` | 1 tests: 1 passed | 1 tests: 1 passed | 0 | 0 |
+| rust-build | `6a72b5cc6664` | 1.100.1, `rustc-1.100.1-5` | 240 tests: 240 passed | 240 tests: 240 passed | 0 | 0 |
 | tenz | `d714159c953c` | 1.99.1, `rustc-1.99.1-5` | 1 tests: 1 passed | 1 tests: 1 passed | 0 | 0 |
 | tlala | `a7be076fedb2` | 1.100.1, `rustc-1.100.1-5` | 30 tests: 30 passed | 30 tests: 30 passed | 0 | 0 |
 | tot | `24f65a0bbbae` | 1.99.1, `rustc-1.99.1-5` | 393 tests: 389 passed, 4 skipped | 393 tests: 389 passed, 4 skipped | 0 | 0 |
 
-Not finished, not run yet: erk, rust-build, nagz, rok, pgmem, mek, waaagh, spectra.
+Not finished, not run yet: nagz, rok, pgmem, mek, waaagh, spectra.
 
 ### Widely used crates: 0 of 14 finished
 
