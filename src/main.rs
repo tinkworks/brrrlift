@@ -555,7 +555,7 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
 
     // cg_clif's own rust-toolchain.toml names a nightly; the toolchain asked for wins. `unwinding` is upstream's
     // experimental panic=unwind support (off upstream only for its compile time, which simee's build didn't show);
-    // without it, code that catches a panic aborts. Linux only (`plan::unwinds`).
+    // without it, code that catches a panic aborts. Linux and Apple silicon (`plan::unwinds`).
     let target = home.join("target").join(&rustc.commit);
     let unwinding = plan::unwinds(&rustc.host);
     let mut cargo = Command::new("cargo");

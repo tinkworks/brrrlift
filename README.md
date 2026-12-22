@@ -127,7 +127,7 @@ $ readelf -p .comment target/brrrlift/debug/simee | grep cranelift
 
 | Command | |
 | --- | --- |
-| `brrrlift build [--toolchain T] [--out DIR]` | fetches only `compiler/rustc_codegen_cranelift` at the compiler's commit (about 10 MB, a second), applies `patches/`, adds `rustc-dev` and `llvm-tools`, builds it (with `unwinding` on Linux), compiles and runs a smoke program (which catches a panic where it unwinds), installs it. `--out` also writes the release asset and its `SHA256SUMS` line |
+| `brrrlift build [--toolchain T] [--out DIR]` | fetches only `compiler/rustc_codegen_cranelift` at the compiler's commit (about 10 MB, a second), applies `patches/`, adds `rustc-dev` and `llvm-tools`, builds it (with `unwinding` on Linux and Apple silicon), compiles and runs a smoke program (which catches a panic where it unwinds), installs it. `--out` also writes the release asset and its `SHA256SUMS` line |
 | `brrrlift install [--toolchain T] [--tag TAG]` | downloads the newest build for the toolchain from this repository's releases (or `TAG`, such as `rustc-1.100.1-5`), checks the SHA-256, installs it |
 | `brrrlift path [--tag TAG]` | the installed backend for this directory's compiler: the newest build installed, or `TAG` |
 | `brrrlift env [--tag TAG]` | the `NAME=value` environment that makes cargo use it, for CI and other tools |
@@ -198,7 +198,7 @@ curl -fsSL -o backend.so "$url" && echo "<sha256>  backend.so" | sha256sum -c -
 brrrlift install --tag "$tag"    # or let brrrlift fetch and check it, then `brrrlift cargo --tag "$tag" ...`
 ```
 
-Pin a tag `-2` or later, for 1.99.1 and 1.100.1 `-5` or later, never "the newest". Their builds `-2` to `-4` can't be replaced either, but lack the x86 patch (0002), so a program that uses
+Pin a tag `-2` or later, for 1.99.1 and 1.100.1 `-5` or later (on Apple silicon `-7`, the first that catches panics), never "the newest". Their builds `-2` to `-4` can't be replaced either, but lack the x86 patch (0002), so a program that uses
 one of its instructions stops, or gets a wrong `min` or `max` for NaN and zeros; a pin that follows `rustc-<version>` alone gets build 1, which can still be replaced as above.
 
 ### Immutable releases (the owner's step)
@@ -215,13 +215,23 @@ releases need. Releases that exist now were published before the setting, so the
 
 - **Unwinding** is upstream's experimental `unwinding` feature, which brrrlift turns on (upstream leaves it off for
   its compile time; simee's clean build took 85.7 s with it and 85.9 s without, one run each on a 4 vCPU Linux VM,
-  2026-12-20). With it, simee-core's four panic-catching tests pass. Linux only: on macOS this cg_clif writes a
-  `.gcc_except_table` section, a name too long for Mach-O, so the Mac backend still aborts on a caught panic; Windows
-  can't unwind under cg_clif at all.
-- brrrlift carries two patches until upstream has them (`patches/`): the 256- and 512-bit `pclmulqdq` intrinsics,
+  2026-12-20). With it, tests that catch a panic pass, on Linux and on Apple silicon. Apple silicon needs a
+  backend with patch 0004 (`-7` or later) and a clean target folder: delete `target/brrrlift` after installing it,
+  because cargo doesn't rebuild when only the backend changes. With an earlier build (`-6` and before) a panic goes past its `catch_unwind` and drops
+  nothing on the way, and where no code built by LLVM catches it, the program aborts ("failed to initiate panic, error
+  5"). On an Intel Mac, which no release is for, unwinding stays off (upstream writes no unwind tables there), and
+  Windows can't unwind under cg_clif at all.
+- Deep recursion can overflow a stack that is enough for LLVM's code: one round of a recursion in nagz took 1616 bytes on
+  the backend and 1248 on LLVM (debug build, Apple silicon, 2026-12-22, from `otool -tV` on both test binaries), so its
+  test in a 1.5 MiB thread overflows. A larger stack (`RUST_MIN_STACK`, or `Builder::stack_size`) is the fix.
+- On Apple silicon `scripts/check-panics.sh` compares a program that catches panics in some 30 ways with LLVM's, and
+  runs for each Mac backend before it is published. A panic can't start in or cross inline assembly (upstream's limit).
+- brrrlift carries four patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
+  form Apple's linker takes (0004). One, a call's line in a backtrace (0003), is under "Inline asm, backtraces and
+  debuggers" below. Two are for x86: the 256- and 512-bit `pclmulqdq` intrinsics,
   without which crc32fast (png, zip) aborted on a host with VPCLMULQDQ, and 24 more x86 intrinsics (the shifts by a
   count in a register, `rcp`, `rsqrt` and the 256-bit `min`, `max`, `cvt.ps2dq` and `vcvtps2ph`), without which
-  simee's desktop tests aborted in `_mm_srl_epi32`. The same patch makes upstream's 128-bit `min` and `max` return
+  a desktop app's tests aborted in `_mm_srl_epi32`. The latter (0002) makes upstream's 128-bit `min` and `max` return
   x86's answer for NaN and ±0 (the second operand), not Cranelift's `fmin`/`fmax`. `patches/checks/x86-intrinsics.rs`
   compares every lane of each with LLVM's, bit for bit, `min` and `max` with NaN and ±0 in both orders; `rcp` and
   `rsqrt` return the exact quotient, not the hardware's approximation, and are only held to its error bound on
@@ -230,6 +240,28 @@ releases need. Releases that exist now were published before the setting, so the
   whole test binary, with every test after it.
 - Tests that time a panic closely can fail: Cranelift's binaries are bigger (2.6 times, for spectra's daemon tests), and the
   first backtrace of a process reads all of it (spectra's 30 ms deadline, `docs/ci-jobs.md`). `RUST_BACKTRACE=0` is the fix.
-- Inline asm and debuginfo are not tested here. `opt-level` overrides do less: Cranelift's optimizer is not LLVM's.
+- **Inline asm, backtraces and debuggers**: `Backends` tests them against LLVM for 1.99.1 and 1.100.1 on each host it
+  builds: x86_64 Linux, aarch64 Linux and Apple silicon macOS (first run 2026-12-22). gdb is tested on x86_64 Linux
+  only; lldb is not tested.
+  - `asm!` gives LLVM's results with inputs, outputs, `inout` and `lateout`, fixed and scratch registers,
+    `clobber_abi("C")`, `options(pure, nomem, nostack, preserves_flags, readonly, att_syntax)` (`att_syntax` on x86_64
+    only) and `const` operands, at opt-level 0 and 3, and so do `global_asm!` and naked functions, on all three hosts
+    (`patches/checks/asm.sh`). Two forms don't compile: `sym` operands, which upstream has behind a feature brrrlift
+    doesn't turn on yet ([#37](https://github.com/tinkworks/brrrlift/issues/37)), and `label` blocks (asm goto,
+    [#38](https://github.com/tinkworks/brrrlift/issues/38)).
+  - On Linux, a panic's backtrace, and a captured one, name LLVM's functions, files, lines and columns, through
+    generic functions, closures, a trait object, a `Drop`, a dependency and a chain of calls over several lines, with
+    full debuginfo (all four compared) and with line tables only (files, lines and columns)
+    (`patches/checks/backtrace.sh`). A call's line is patch 0003's: without it the backend named the line a call
+    expression starts on, so `.collect()` at the end of a chain got the chain's first line, and a method call its
+    receiver's column ([#35](https://github.com/tinkworks/brrrlift/issues/35)). Builds up to `-5` of 1.99.1 and
+    1.100.1 lack it.
+  - **On macOS, backtraces of your code are wrong**: with cargo's debuginfo setting there (`split-debuginfo =
+    "unpacked"`) frames name the wrong functions, files and lines, and with a dSYM no file or line
+    ([#39](https://github.com/tinkworks/brrrlift/issues/39)); seen in `Backends` only, not on a Mac by hand.
+  - gdb breaks on a line, steps over and into calls, `finish`es with the returned value and walks the stack as on LLVM
+    (`patches/checks/debugger.sh`). It shows no arguments and no local variables: the backend writes no debuginfo for
+    them ([#36](https://github.com/tinkworks/brrrlift/issues/36)).
+- `opt-level` overrides do less: Cranelift's optimizer is not LLVM's.
 - Windows hosts: the names are there, the build has not been run.
 - Keep shipped artifacts on LLVM.
