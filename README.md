@@ -188,7 +188,8 @@ releases need. Releases that exist now were published before the setting, so the
   2026-12-20). With it, simee-core's four panic-catching tests pass. Linux only: on macOS this cg_clif writes a
   `.gcc_except_table` section, a name too long for Mach-O, so the Mac backend still aborts on a caught panic; Windows
   can't unwind under cg_clif at all.
-- brrrlift carries two patches until upstream has them (`patches/`): the 256- and 512-bit `pclmulqdq` intrinsics,
+- brrrlift carries three patches until upstream has them (`patches/`); the third, a call's line in a backtrace, is
+  under "Inline asm, backtraces and debuggers" below. The first two: the 256- and 512-bit `pclmulqdq` intrinsics,
   without which crc32fast (png, zip) aborted on a host with VPCLMULQDQ, and 24 more x86 intrinsics (the shifts by a
   count in a register, `rcp`, `rsqrt` and the 256-bit `min`, `max`, `cvt.ps2dq` and `vcvtps2ph`), without which
   simee's desktop tests aborted in `_mm_srl_epi32`. The same patch makes upstream's 128-bit `min` and `max` return
@@ -209,12 +210,13 @@ releases need. Releases that exist now were published before the setting, so the
     (`patches/checks/asm.sh`). Two forms don't compile: `sym` operands, which upstream has behind a feature brrrlift
     doesn't turn on yet ([#37](https://github.com/tinkworks/brrrlift/issues/37)), and `label` blocks (asm goto,
     [#38](https://github.com/tinkworks/brrrlift/issues/38)).
-  - On Linux, a panic's backtrace, and a captured one, name LLVM's functions, files and lines, through generic
-    functions, closures, a trait object, a `Drop` and a dependency, with full debuginfo (names, files and lines
-    compared) and with line tables only (files and lines) (`patches/checks/backtrace.sh`). Not a call written over
-    several lines, such as `.collect()` at the end of a chain: the backend names the line the expression starts on
-    ([#35](https://github.com/tinkworks/brrrlift/issues/35)), and a method call's column is its receiver's, not the
-    method's.
+  - On Linux, a panic's backtrace, and a captured one, name LLVM's functions, files, lines and columns, through
+    generic functions, closures, a trait object, a `Drop`, a dependency and a chain of calls over several lines, with
+    full debuginfo (all four compared) and with line tables only (files, lines and columns)
+    (`patches/checks/backtrace.sh`). A call's line is patch 0003's: without it the backend named the line a call
+    expression starts on, so `.collect()` at the end of a chain got the chain's first line, and a method call its
+    receiver's column ([#35](https://github.com/tinkworks/brrrlift/issues/35)). Builds up to `-5` of 1.99.1 and
+    1.100.1 lack it.
   - **On macOS, backtraces of your code are wrong**: with cargo's debuginfo setting there (`split-debuginfo =
     "unpacked"`) frames name the wrong functions, files and lines, and with a dSYM no file or line
     ([#39](https://github.com/tinkworks/brrrlift/issues/39)); seen in `Backends` only, not on a Mac by hand.

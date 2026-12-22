@@ -1,8 +1,8 @@
-// Prints backtraces taken in a generic function, a closure, a trait object's method, a `Drop` and an iterator
-// adapter, some through a dependency (backtrace-dep.rs, its own crate), then panics through the dependency. A line
+// Prints backtraces taken in a generic function, a closure, a trait object's method, a `Drop`, an iterator adapter and
+// a chain of calls over several lines, some through a dependency (backtrace-dep.rs, its own crate), then panics through the dependency. A line
 // ending in `// frame` is one a backtrace passes through: built with LLVM and with the Cranelift backend at
-// `-C debuginfo=2` and `line-tables-only`, every frame in these two files must name the same function, file and line
-// on both, and each line must be a `// frame` line. Backends runs it with backtrace.sh.
+// `-C debuginfo=2` and `line-tables-only`, every frame in these two files must name the same function, file, line and
+// column on both, and each line must be a `// frame` line. Backends runs it with backtrace.sh.
 #![allow(clippy::all)]
 use std::backtrace::Backtrace;
 use std::hint::black_box;
@@ -62,6 +62,13 @@ fn main() {
     };
     let v: Vec<u32> = (0..black_box(1)).map(f).collect(); // frame
     println!("{v:?}");
+    let w: Vec<u32> = (0..black_box(1))
+        .map(|i| {
+            capture("chain"); // frame
+            i + 2
+        })
+        .collect(); // frame
+    println!("{w:?}");
     let h = dep::Holder(black_box(5u8));
     println!("{}", h.with(|x| generic_area(x, "holder"))); // frame
     println!("{}", outer(black_box(1)));

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Builds backtrace.rs and its dependency backtrace-dep.rs with LLVM and with the Cranelift backend, at
 # `-C debuginfo=2` and at `line-tables-only`, runs each with RUST_BACKTRACE=1, and keeps the frames in those two files
-# as `function file:line`. Fails unless, at each level, the backend's frames are LLVM's, every frame's line ends in
-# `// frame`, and every `// frame` line is in a frame. Columns are not compared: the backend puts a method call's
-# column at its receiver, LLVM at the method's name. Names are compared at full debuginfo only: with line tables only,
-# LLVM's DWARF has short names, and what a backtrace shows for them depends on the platform (`main` without its crate
-# on Linux, `generic_area<u32>` on macOS), so that level compares each frame's file and line, in order.
+# as `function file:line:column`. Fails unless, at each level, the backend's frames are LLVM's, every frame's line
+# ends in `// frame`, and every `// frame` line is in a frame. A call's line and column are patches/0003's: without it
+# the backend names the line and column a call expression starts on, LLVM the call's own (the method's name). Names
+# are compared at full debuginfo only: with line tables only, LLVM's DWARF has short names, and what a backtrace shows
+# for them depends on the platform (`main` without its crate on Linux, `generic_area<u32>` on macOS), so that level
+# compares each frame's file, line and column, in order.
 #
 # On macOS it builds with `-C split-debuginfo=unpacked`, what cargo's dev profile uses there, and the backend's
 # backtraces are wrong (tinkworks/brrrlift#39): frames name the wrong functions and lines, or none of these files. There
@@ -42,7 +43,7 @@ frames() { # <level>
     /^ *at / {
       sub(/^ *at /, "")
       if ($0 ~ /^(\.\/)?backtrace(-dep)?\.rs:[0-9]+:[0-9]+$/) {
-        sub(/^\.\//, ""); sub(/:[0-9]+$/, "")
+        sub(/^\.\//, "")
         if (level == "line-tables-only") fn = "-"
         print fn " " $0
       }
@@ -74,7 +75,7 @@ for level in 2 line-tables-only; do
   build "llvm-$level" "$level"
   RUSTC_BOOTSTRAP=1 build "clif-$level" "$level" -Zcodegen-backend="$backend"
   for name in "llvm-$level" "clif-$level"; do
-    awk '!/^==/ && !/^panicked at/ { print $NF }' "$name.txt" | sort -u >"$name.got"
+    awk '!/^==/ && !/^panicked at/ { n = split($NF, p, ":"); print p[1] ":" p[2] }' "$name.txt" | sort -u >"$name.got"
     if [[ $name == clif-* ]] && $macos; then
       cat "$name.txt"
       if cmp -s "llvm-$level.txt" "$name.txt"; then
