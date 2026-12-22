@@ -17,7 +17,8 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     ("0003-call-debug-loc", include_str!("../patches/0003-call-debug-loc.patch")),
     // Panics on Apple silicon: the unwind tables in the form Apple's linker takes. ELF's are unchanged. Its hunks have two
     // lines of context (`git diff -U2`), not three: the third differs between 1.99.1's source and 1.100.1's.
-    // `scripts/check-panics.sh` compares a program that catches panics with LLVM's.
+    // With `panic = "abort"` only what can still unwind names the personality function, which a `no_std` program needn't
+    // have (#44). `scripts/check-panics.sh` compares programs of both kinds with LLVM's.
     ("0004-macos-arm64-unwinding", include_str!("../patches/0004-macos-arm64-unwinding.patch")),
     // Debug info in Mach-O objects as LLVM writes it: offsets between debug sections as plain numbers, addresses with
     // their section's own address, and each function also with line tables only. Without it backtraces and lldb found

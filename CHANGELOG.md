@@ -13,6 +13,10 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
 - macOS: backtraces of code the backend built name the right functions, files and lines, and lldb stops at a line and
   prints statics of simple types ([#39](https://github.com/tinkworks/brrrlift/issues/39)). It needs build `-8` or later, or one built
   with this version, and a clean target folder as above.
+- Apple silicon: `no_std` programs with `panic = "abort"` build again, without a `rust_eh_personality` or with an empty one
+  ([#44](https://github.com/tinkworks/brrrlift/issues/44)). Builds `-7` and `-8` broke them; it needs `-9` or later, or one
+  built with this version. If `brrrlift build` then says that patch 0004 neither applies nor is in the source, an
+  unreleased version patched it: delete `src` in `~/.cache/brrrlift` (or in `$BRRRLIFT_HOME`).
 
 ## [0.1.0] - 2026-12-21
 
