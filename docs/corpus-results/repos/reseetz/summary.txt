@@ -1,0 +1,12 @@
+name	reseetz
+url	https://github.com/tinkworks/reseetz
+commit	f1cb39965680e7fe850e2a67b958bad8c7c57da3
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	466 tests: 465 passed, 1 skipped; build 78 s, tests 12 s, target 1076 MB, nextest exit 0
+clif	466 tests: 465 passed, 1 skipped; build 67 s, tests 16 s, target 1421 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0
