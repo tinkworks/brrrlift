@@ -369,27 +369,58 @@ pub(crate) fn memory_hierarchy(own: &str, mountinfo: &str) -> (Option<Hierarchy>
     let Some(path) = v1_path.or(v2_path) else { return (None, None) };
     let v1 = v1_path.is_some();
     // Of several mounts (a container's own, the host's bound in beside it), one that holds this cgroup, and of those the
-    // one with the shortest root, which shows the most parents. A mount hides an earlier one at the same place.
-    let mut mounts: Vec<(String, String)> = Vec::new();
-    for line in mountinfo.lines() {
-        let Some((left, right)) = line.split_once(" - ") else { continue };
-        let (mut left, right) = (left.split(' ').skip(3), right.split(' ').collect::<Vec<_>>());
-        let (Some(root), Some(point), Some(fs), Some(opts)) = (left.next(), left.next(), right.first(), right.get(2)) else { continue };
-        let point = unescape(point);
-        mounts.retain(|(_, p)| *p != point);
-        if if v1 { *fs == "cgroup" && opts.split(',').any(|o| o == "memory") } else { *fs == "cgroup2" } {
-            mounts.push((unescape(root), point));
-        }
-    }
-    let placed = mounts.iter().filter_map(|(root, point)| Some((root, point, place_in_mount(root, point, path).ok()?)));
-    let (point, dir, problem) = match placed.min_by_key(|(root, ..)| Path::new(root).components().count()) {
-        Some((_, point, dir)) => (point, dir, None),
+    // one with the shortest root, which shows the most parents. One that another mount covers can't be read.
+    let all: Vec<Mount> = mountinfo.lines().filter_map(Mount::parse).collect();
+    let memory = |m: &&Mount| if v1 { m.fs == "cgroup" && m.options.split(',').any(|o| o == "memory") } else { m.fs == "cgroup2" };
+    let mounts: Vec<&Mount> = all.iter().filter(memory).filter(|m| !m.covered(&all)).collect();
+    let placed = mounts.iter().filter_map(|m| Some((m, place_in_mount(&m.root, &m.point, path).ok()?)));
+    let (point, dir, problem) = match placed.min_by_key(|(m, _)| Path::new(&m.root).components().count()) {
+        Some((m, dir)) => (&m.point, dir, None),
         None => match mounts.first() {
-            Some((root, point)) => (point, PathBuf::from(point), place_in_mount(root, point, path).err()),
+            Some(m) => (&m.point, PathBuf::from(&m.point), place_in_mount(&m.root, &m.point, path).err()),
             None => return (None, Some("this process is in a memory cgroup that no mount shows".into())),
         },
     };
     (Some(Hierarchy { v1, mount: point.into(), dir }), problem)
+}
+
+/// A line of `/proc/self/mountinfo`.
+struct Mount<'a> {
+    id: &'a str,
+    parent: &'a str,
+    root: String,
+    point: String,
+    fs: &'a str,
+    options: &'a str,
+}
+
+impl<'a> Mount<'a> {
+    fn parse(line: &'a str) -> Option<Self> {
+        let (left, right) = line.split_once(" - ")?;
+        let (mut left, mut right) = (left.split(' '), right.split(' '));
+        let (id, parent, _device) = (left.next()?, left.next()?, left.next()?);
+        let (root, point) = (unescape(left.next()?), unescape(left.next()?));
+        Some(Self { id, parent, root, point, fs: right.next()?, options: right.nth(1)? })
+    }
+
+    /// Whether another mount hides all of this one: over it or over a mount it is in, or beside one of those and above it.
+    /// By the mounts' ids, since the order of the lines doesn't tell which came later.
+    fn covered(&self, all: &[Self]) -> bool {
+        let (mut at, mut below) = (self, self.id);
+        // At most as many steps as there are mounts, so that ids that go round in a circle end too.
+        for _ in all {
+            let over = |m: &Self| m.parent == at.id && m.id != at.id && m.id != below && m.point == at.point;
+            let above = |m: &Self| m.parent == at.parent && m.point != at.point && Path::new(&at.point).starts_with(&m.point);
+            if all.iter().any(|m| over(m) || (above(m) && m.id != at.parent)) {
+                return true;
+            }
+            match all.iter().find(|m| m.id == at.parent && m.id != at.id) {
+                Some(parent) => (at, below) = (parent, at.id),
+                None => return false,
+            }
+        }
+        false
+    }
 }
 
 /// The directory of the cgroup `path` (from `/proc/self/cgroup`) under a mount of `root` at `point`.
@@ -610,21 +641,34 @@ pub(crate) mod tests {
 
     #[test]
     fn of_several_mounts_one_that_holds_the_cgroup_and_shows_the_most_parents_is_used() {
-        let mount = |root: &str, point: &str| format!("30 23 0:26 {root} {point} ro - cgroup2 cgroup2 rw\n");
+        let mount = |id: u32, root: &str, point: &str| format!("{id} 25 0:26 {root} {point} ro - cgroup2 cgroup2 rw\n");
         let dir = |own: &str, mounts: &[String]| {
             let (found, problem) = memory_hierarchy(own, &mounts.concat());
             assert_eq!(problem, None);
             found.unwrap().dir
         };
-        let (own, host) = (mount("/", "/sys/fs/cgroup"), mount("/../..", "/host/sys/fs/cgroup"));
+        let (own, host) = (mount(30, "/", "/sys/fs/cgroup"), mount(40, "/../..", "/host/sys/fs/cgroup"));
         assert_eq!(dir("0::/\n", &[host.clone(), own.clone()]), Path::new("/sys/fs/cgroup"));
         assert_eq!(dir("0::/\n", &[own, host]), Path::new("/sys/fs/cgroup"));
         // Without a namespace of its own: the host's mount shows the parents' limits too.
-        let (own, host) = (mount("/pod/ctr", "/sys/fs/cgroup"), mount("/", "/host/sys/fs/cgroup"));
+        let (own, host) = (mount(30, "/pod/ctr", "/sys/fs/cgroup"), mount(40, "/", "/host/sys/fs/cgroup"));
         assert_eq!(dir("0::/pod/ctr\n", &[own.clone(), host.clone()]), Path::new("/host/sys/fs/cgroup/pod/ctr"));
-        // Not when something is mounted over it.
-        let over = "31 23 0:27 / /host/sys/fs/cgroup rw - tmpfs tmpfs rw\n".to_owned();
-        assert_eq!(dir("0::/pod/ctr\n", &[own, host, over]), Path::new("/sys/fs/cgroup"));
+        // Not when something is mounted over it, over the mount it is in, or beside it on a folder above; in any order.
+        let base =
+            "1 0 0:2 / / rw - rootfs rootfs rw\n25 1 8:1 / / rw - ext4 /dev/sda1 rw\n45 25 8:2 / /home rw - ext4 /dev/sda2 rw\n".to_owned();
+        for over in ["41 40 0:27 / /host/sys/fs/cgroup", "41 25 0:27 / /host/sys", "41 25 0:27 / /host"] {
+            let over = format!("{over} rw - tmpfs tmpfs rw\n");
+            for order in [[&base, &own, &host, &over], [&over, &host, &own, &base]] {
+                assert_eq!(dir("0::/pod/ctr\n", &order.map(Clone::clone)), Path::new("/sys/fs/cgroup"), "{over}");
+            }
+        }
+        let host = "40 39 0:26 / /host/sys/fs/cgroup ro - cgroup2 cgroup2 rw\n".to_owned();
+        let sys = "39 25 0:28 / /host/sys ro - sysfs sysfs rw\n".to_owned();
+        assert_eq!(dir("0::/pod/ctr\n", &[base.clone(), sys.clone(), host.clone(), own.clone()]), Path::new("/host/sys/fs/cgroup/pod/ctr"));
+        let over = "41 39 0:27 / /host/sys rw - tmpfs tmpfs rw\n".to_owned();
+        assert_eq!(dir("0::/pod/ctr\n", &[base, sys, host, over, own]), Path::new("/sys/fs/cgroup"));
+        // Ids that name each other end, whatever they say.
+        let _ = memory_hierarchy("0::/\n", "30 31 0:26 / /a ro - cgroup2 cgroup2 rw\n31 30 0:26 / /b ro - cgroup2 cgroup2 rw\n");
     }
 
     #[test]

@@ -184,7 +184,9 @@ was an earlier version: it took 1 GiB, not 0.5, for a crate without a record, an
 | with waits | 4 (`CARGO_BUILD_JOBS=4`), as cargo would by itself | 3 | 3 passed | 289.3, 417.8, 290.5 |
 
 The waits alone did better than the job count from the memory (median 291 against 384 s), so brrrlift no longer sets one.
-The records don't count the waits or the kills in the runs that passed.
+The records don't count the waits or the kills in the runs that passed. CI's `scripts/check-memory-limit.py` does, on
+small generated builds in an 800 MiB scope: the waits alone keep three rustcs of 500 MiB each inside it, and a rustc the
+kernel kills after its metadata is written runs again (README, "Memory").
 
 And with memory to spare (the 7.45 GiB limit above, no limit of its own), 5 cold builds each, alternating, 17:25 to
 17:50 UTC, load 0.8 to 3.8: brrrlift 0.1.1 144.2 s median (122.4 to 155.2), with waits 143.6 s (135.4 to 157.3), and
@@ -226,7 +228,7 @@ So at 1 GiB each, a machine with 4 CPUs and less than 4.2 GiB available waits fo
 with 16 CPUs needs 16.4 GiB for builds that use at most 3.8. **512 MiB is the choice**: on Cranelift the largest build of
 the three never waits from 2.6 GiB on, which is what it uses plus the tenth kept back. With less it finishes sooner than
 at 1 GiB, but can go over the limit, and then depends on the retry after an out-of-memory kill; no real run has tried
-512 MiB under a limit yet. For that build with 1.6 GiB available, seconds against no limit, and the most memory in use
+512 MiB on these workspaces under a limit yet. For that build with 1.6 GiB available, seconds against no limit, and the most memory in use
 against what is available:
 
 | Build, 4 CPUs as recorded | Available | 256 MiB | 384 MiB | 512 MiB | 640 MiB | 768 MiB | 1024 MiB | 2048 MiB |

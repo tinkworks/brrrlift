@@ -393,6 +393,37 @@ mod unix {
     }
 
     #[test]
+    fn a_process_that_keeps_a_second_runs_stderr_open_holds_no_other_rustc_back() {
+        use std::io::{BufRead as _, Write as _};
+        let w = World::new("oom_lingering", "1.99.1");
+        // Held open to write here: `cat` ends when this test does, whatever it ends with.
+        assert!(Command::new("mkfifo").arg(w.dir.join("late")).status().unwrap().success());
+        let mut late = fs::OpenOptions::new().read(true).write(true).open(w.dir.join("late")).unwrap();
+        script(
+            &w.dir.join("leaving"),
+            &COUNTING_RUSTC.replace("echo built", "head -n 1 \"$DIR/late\" >&2 &\nprintf half >&2; echo built; exit 3"),
+        );
+        let mut first = wrapper(&w, "leaving")
+            .env("KILLS", "1")
+            .env("OOM", "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(first.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        assert_eq!(line, "built\n");
+        // Its second run was alone, so the next rustc starts only once its place is given up: else this never ends.
+        assert!(wrapper(&w, "rustc").output().unwrap().status.success());
+        assert!(first.try_wait().unwrap().is_none());
+        late.write_all(b" and late\n").unwrap();
+        let out = first.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        // What that process says still reaches cargo, as without brrrlift.
+        assert!(text(&out.stderr).ends_with("half and late\n"), "{}", text(&out.stderr));
+    }
+
+    #[test]
     fn a_kill_behind_an_inner_wrapper_leaves_no_estimate_that_nothing_would_replace() {
         let w = World::new("oom_inner", "1.99.1");
         script(&w.dir.join("counting"), COUNTING_RUSTC);

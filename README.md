@@ -63,7 +63,9 @@ rustcs as it would by itself (one per CPU, a container's CPU quota included); a 
   serde_core: it needs 0.5 GiB, 0.4 GiB free, 2 rustcs running`.
 - **A rustc the kernel kills for lack of memory runs once more, alone**, when it died of SIGKILL and its cgroup's
   `oom_kill` count went up. No other failure is run again: not when the kernel kills the linker, a build script or cargo
-  instead, and a second kill fails the build (exit 137 from that rustc).
+  instead, and a second kill fails the build (exit 137 from that rustc). In a systemd service or a
+  `systemd-run` scope with a limit, set `OOMPolicy=continue`: by default systemd stops all of it at the first kill
+  (a scope since systemd 253).
 - The wait and retry lines go straight to cargo's own stderr when that is a terminal or a pipe: cargo stores a rustc's
   stderr and replays it whenever the crate is fresh, so they would come back on later builds. Where cargo's stderr is a
   file, and on macOS, they go through cargo, which replays them.
@@ -91,9 +93,15 @@ Commands, every run and the load are in [`docs/memory.md`](docs/memory.md):
 | In a cgroup with `MemoryMax=1600M`, no swap (`systemd-run --scope`), 4 jobs | killed, 1 run: rustc OOM-killed, exit 101 after 83 s | passes, 3 of 3: 289, 418 and 291 s |
 | Memory to spare (7.45 GiB cgroup limit), 5 runs each, alternating | 144.2 s (122.4–155.2) | 143.6 s (135.4–157.3), no line from brrrlift |
 
-These runs took 1 GiB for a crate without a record, not today's 0.5 GiB, which no run has tried under a limit: in the
-simulation it finishes sooner there, and can go over the limit, where the retry has to save the build. It can only do
-that when a rustc is what the kernel kills.
+These runs took 1 GiB for a crate without a record, not today's 0.5 GiB, which no run of this workspace has tried under a
+limit: in the simulation it finishes sooner there, and can go over the limit, where the retry has to save the build. It
+can only do that when a rustc is what the kernel kills.
+
+CI tests today's version in a real limit (`scripts/check-memory-limit.py`: 800 MiB, no swap, on GitHub's x86_64 Linux
+runner, cgroup v2, with LLVM): three crates whose rustcs take 500 MiB each build one after the other and nothing is
+killed, and a library's rustc that the kernel kills after its metadata is written runs again and the build passes. With
+`BRRRLIFT_MEMORY_BUDGET=off` both builds fail there. These are small generated builds; cgroup v1 and a container's
+own view of its cgroup are tested with pretend files only.
 
 Does a build need more memory on Cranelift? Not on the three workspaces measured: the job count moved the peak far
 more than the back end did. On the generated one above, at 4 jobs, Cranelift's build peaked at 2318 MiB of anon memory

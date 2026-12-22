@@ -9,9 +9,10 @@ mod plan;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStderr, Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::thread::{self, JoinHandle};
 use std::{env, fs};
 
 use clap::{Parser, Subcommand};
@@ -193,7 +194,7 @@ fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
         _ => None,
     };
     let (Some(unit), Some(ledger)) = (unit, ledger) else {
-        return exit_code(run_rustc(&mut command, rustc, None));
+        return exit_code(run_rustc(&mut command, rustc, None).0);
     };
     let mut tell = |line: String| say(&sys, &line);
     let (need, _) = ledger.estimate(&unit, &mut tell);
@@ -201,13 +202,13 @@ fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
         Ok(t) => t,
         Err(e) => {
             tell(format!("{e}: {} runs without waiting for memory", unit.name));
-            return exit_code(run_rustc(&mut command, rustc, None));
+            return exit_code(run_rustc(&mut command, rustc, None).0);
         }
     };
     let oom_file = limits::oom_file(&sys);
     let oom_kills = || oom_file.as_deref().and_then(|f| limits::oom_kills(&sys, f));
     let before = oom_kills();
-    let mut status = run_rustc(&mut command, rustc, Some((&mut ticket, &ledger)));
+    let (mut status, mut passing) = run_rustc(&mut command, rustc, Some((&mut ticket, &ledger)));
     if killed_for_memory(status, before, oom_kills()) {
         let budget = Limits::read(&sys).budget().unwrap_or(need).max(need);
         // Unmeasured, it would never be replaced by a real peak, and the crate would run alone from then on.
@@ -223,7 +224,7 @@ fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
         let before = oom_kills();
         // cargo may have read the first run's metadata notice already, and panics at a second: `pass_on` leaves it out.
         command.stderr(Stdio::piped());
-        status = run_rustc(&mut command, rustc, Some((&mut ticket, &ledger)));
+        (status, passing) = run_rustc(&mut command, rustc, Some((&mut ticket, &ledger)));
         if killed_for_memory(status, before, oom_kills()) {
             tell(format!("{} was killed for lack of memory again, running alone", unit.name));
         }
@@ -236,36 +237,63 @@ fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
         tell(format!("can't record {}'s peak memory: {e}", unit.name));
     }
     ticket.finish();
+    // Only now, with its place given up: a process that rustc left behind can hold its stderr open for as long as it runs.
+    // cargo waits for that too, with or without brrrlift.
+    if let Some(passing) = passing {
+        let _ = passing.join();
+    }
     exit_code(status)
 }
 
-/// Starts `command` and waits for it; the ticket, if any, notes its PID while it runs.
-fn run_rustc(command: &mut Command, rustc: &OsString, ticket: Option<(&mut ledger::Ticket, &Ledger)>) -> Result<ExitStatus, ()> {
-    let mut child = command.spawn().map_err(|e| eprintln!("brrrlift: can't run {}: {e}", rustc.to_string_lossy()))?;
+/// Starts `command` and waits for it; the ticket, if any, notes its PID while it runs. When its stderr is piped, also the
+/// thread that passes it on, which ends when nobody holds that stderr open any more.
+fn run_rustc(
+    command: &mut Command,
+    rustc: &OsString,
+    ticket: Option<(&mut ledger::Ticket, &Ledger)>,
+) -> (Result<ExitStatus, ()>, Option<JoinHandle<()>>) {
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("brrrlift: can't run {}: {e}", rustc.to_string_lossy());
+            return (Err(()), None);
+        }
+    };
     if let Some((ticket, ledger)) = ticket {
         ticket.started(ledger, child.id());
     }
-    if let Some(stderr) = child.stderr.take() {
-        pass_on(stderr);
-    }
-    child.wait().map_err(|e| eprintln!("brrrlift: can't wait for {}: {e}", rustc.to_string_lossy()))
+    let passing = child.stderr.take().map(|stderr| thread::spawn(move || pass_on(stderr, std::io::stderr())));
+    let status = child.wait().map_err(|e| eprintln!("brrrlift: can't wait for {}: {e}", rustc.to_string_lossy()));
+    (status, passing)
 }
 
-/// Passes on a second run's stderr, line by line, without rustc's notice that the crate's metadata is written. cargo starts
-/// the crates that wait for it at the first notice and panics at another; a crate without one counts as written when its
-/// rustc ends, so nothing is lost when the first run was killed before it.
-fn pass_on(stderr: ChildStderr) {
-    let (mut from, mut line) = (BufReader::new(stderr), Vec::new());
-    while from.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-        if !is_metadata_notice(&line) {
-            let _ = std::io::stderr().write_all(&line);
+/// More than a metadata notice takes: the longest path Linux allows, 4096 bytes, each written as up to 6 in JSON.
+const LONGEST_NOTICE: u64 = 64 << 10;
+
+/// Passes on a second run's stderr without rustc's notice that the crate's metadata is written. cargo starts the crates
+/// that wait for it at the first notice and panics at another; a crate without one counts as written when its rustc ends,
+/// so nothing is lost when the first run was killed before it. Line by line, a longer one than `LONGEST_NOTICE` in parts.
+fn pass_on(from: impl Read, mut to: impl Write) {
+    let (mut from, mut part, mut starts_line) = (BufReader::new(from), Vec::new(), true);
+    loop {
+        part.clear();
+        let more = from.by_ref().take(LONGEST_NOTICE).read_until(b'\n', &mut part).is_ok_and(|n| n > 0);
+        // When nobody reads it any more, it is still read here: rustc would stop at a full pipe.
+        if !(starts_line && is_metadata_notice(&part)) {
+            let _ = to.write_all(&part);
         }
-        line.clear();
+        if !more {
+            return;
+        }
+        starts_line = part.ends_with(b"\n");
     }
 }
 
+/// Whether cargo takes this line for the notice: a JSON object whose `artifact` ends in `.rmeta`, whatever `emit` says.
+/// Before Rust 1.73 it had no `$message_type`. A quote inside a path is written `\"`, so `.rmeta"` is the path's end.
 fn is_metadata_notice(line: &[u8]) -> bool {
-    line.starts_with(b"{\"$message_type\":\"artifact\"") && line.trim_ascii_end().ends_with(b",\"emit\":\"metadata\"}")
+    let artifact = [&b"{\"$message_type\":\"artifact\""[..], b"{\"artifact\":\""].iter().any(|start| line.starts_with(start));
+    artifact && line.trim_ascii_end().ends_with(b"}") && line.windows(7).any(|w| w == b".rmeta\"")
 }
 
 /// rustc's exit code; 128 plus the signal that killed it, as a shell says it.
@@ -678,4 +706,45 @@ fn active_toolchain() -> Result<String, Fail> {
 fn step(what: &str, command: &mut Command) -> Result<(), Fail> {
     let status = command.status().map_err(|e| format!("can't run {what}: {e}"))?;
     if status.success() { Ok(()) } else { Err(format!("{what} failed: {status}").into()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pass_on;
+
+    fn passed(text: &[u8]) -> String {
+        let mut to = Vec::new();
+        pass_on(text, &mut to);
+        String::from_utf8(to).unwrap()
+    }
+
+    #[test]
+    fn a_second_runs_stderr_is_passed_on_as_it_is_but_for_the_metadata_notice() {
+        let long = "x".repeat(200_000);
+        let same = [
+            // Colors, no JSON, an empty line, a last line without an end.
+            "{\"$message_type\":\"diagnostic\",\"rendered\":\"\\u001b[33mwarning\\u001b[0m \\\"artifact\\\":\\\"a.rmeta\\\"\"}\nplain\n\nhalf",
+            "{\"$message_type\":\"artifact\",\"artifact\":\"/t/libx.rlib\",\"emit\":\"link\"}\n",
+            "{\"$message_type\":\"artifact\",\"artifact\":\"/t/x.d\",\"emit\":\"dep-info\"}\n",
+            // In the middle of a line it is no notice to cargo either.
+            "note {\"$message_type\":\"artifact\",\"artifact\":\"/t/libx.rmeta\",\"emit\":\"metadata\"}\n",
+            &format!("{long}\n{long}"),
+            // A line's later parts aren't lines.
+            &format!("{}{{\"artifact\":\"/t/libx.rmeta\"}}\nnext\n", "x".repeat(64 << 10)),
+            "",
+        ];
+        for text in same {
+            assert_eq!(passed(text.as_bytes()), text);
+        }
+        for notice in [
+            "{\"$message_type\":\"artifact\",\"artifact\":\"/t/libx.rmeta\",\"emit\":\"metadata\"}",
+            // cargo goes by the file's name.
+            "{\"$message_type\":\"artifact\",\"artifact\":\"/a \\\"b\\\"/libx.rmeta\",\"emit\":\"link\"}",
+            // Rust 1.72 and older.
+            "{\"artifact\":\"/t/libx.rmeta\",\"emit\":\"metadata\"}",
+        ] {
+            assert_eq!(passed(format!("a\n{notice}\nb\n").as_bytes()), "a\nb\n");
+            assert_eq!(passed(notice.as_bytes()), "");
+        }
+    }
 }

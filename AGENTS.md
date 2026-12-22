@@ -29,6 +29,8 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
 - `src/ledger.rs`: admission in the wrapper: a rustc waits until what it needed last time fits. Must not break: a
   rustc always starts when none runs, a wrapper that is gone (killed) never holds a place, and a build with memory to
   spare doesn't wait.
+- `scripts/check-memory-limit.py`: both on real Linux, in CI's `rust` job: a cgroup limit, real cargo and rustc, real
+  out-of-memory kills, each also with brrrlift's memory handling off, where the build must fail.
 - `src/patches.rs`, `patches/`: what brrrlift changes in upstream's source, each until upstream has it. A patch
   that is in the source already is skipped; one that neither applies nor is there fails the build.
 - `patches/checks/x86-intrinsics.rs`: runs each intrinsic a patch adds or changes, built with LLVM and with the backend; `Backends` compares
