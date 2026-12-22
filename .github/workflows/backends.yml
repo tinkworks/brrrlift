@@ -102,6 +102,14 @@ jobs:
           ./clif >clif.txt
           test "$(wc -l <llvm.txt)" -gt 100
           cmp llvm.txt clif.txt
+      # Panics are caught and values dropped once each, as with LLVM (patches/0004), in programs built by the backend and
+      # by both.
+      - name: Panics on macOS match LLVM
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          backend=$(target/release/brrrlift path --toolchain "$TOOLCHAIN")
+          scripts/check-panics.sh "$TOOLCHAIN" "$backend" "$RUNNER_TEMP/panics"
       # Each kind of `asm!` stable Rust has (x86_64 and aarch64), `global_asm!` and a naked function give LLVM's
       # output at opt-level 0 and 3, and the two the backend refuses (`sym` operands, `label` blocks) still fail with
       # their own error (patches/checks/asm.sh).

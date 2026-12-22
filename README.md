@@ -100,7 +100,7 @@ $ readelf -p .comment target/brrrlift/debug/simee | grep cranelift
 
 | Command | |
 | --- | --- |
-| `brrrlift build [--toolchain T] [--out DIR]` | fetches only `compiler/rustc_codegen_cranelift` at the compiler's commit (about 10 MB, a second), applies `patches/`, adds `rustc-dev` and `llvm-tools`, builds it (with `unwinding` on Linux), compiles and runs a smoke program (which catches a panic where it unwinds), installs it. `--out` also writes the release asset and its `SHA256SUMS` line |
+| `brrrlift build [--toolchain T] [--out DIR]` | fetches only `compiler/rustc_codegen_cranelift` at the compiler's commit (about 10 MB, a second), applies `patches/`, adds `rustc-dev` and `llvm-tools`, builds it (with `unwinding` on Linux and Apple silicon), compiles and runs a smoke program (which catches a panic where it unwinds), installs it. `--out` also writes the release asset and its `SHA256SUMS` line |
 | `brrrlift install [--toolchain T] [--tag TAG]` | downloads the newest build for the toolchain from this repository's releases (or `TAG`, such as `rustc-1.100.1-5`), checks the SHA-256, installs it |
 | `brrrlift path [--tag TAG]` | the installed backend for this directory's compiler: the newest build installed, or `TAG` |
 | `brrrlift env [--tag TAG]` | the `NAME=value` environment that makes cargo use it, for CI and other tools |
@@ -168,7 +168,7 @@ curl -fsSL -o backend.so "$url" && echo "<sha256>  backend.so" | sha256sum -c -
 brrrlift install --tag "$tag"    # or let brrrlift fetch and check it, then `brrrlift cargo --tag "$tag" ...`
 ```
 
-Pin a tag `-2` or later, for 1.99.1 and 1.100.1 `-5` or later, never "the newest". Their builds `-2` to `-4` can't be replaced either, but lack the x86 patch (0002), so a program that uses
+Pin a tag `-2` or later, for 1.99.1 and 1.100.1 `-5` or later (on Apple silicon `-7`, the first that catches panics), never "the newest". Their builds `-2` to `-4` can't be replaced either, but lack the x86 patch (0002), so a program that uses
 one of its instructions stops, or gets a wrong `min` or `max` for NaN and zeros; a pin that follows `rustc-<version>` alone gets build 1, which can still be replaced as above.
 
 ### Immutable releases (the owner's step)
@@ -185,14 +185,23 @@ releases need. Releases that exist now were published before the setting, so the
 
 - **Unwinding** is upstream's experimental `unwinding` feature, which brrrlift turns on (upstream leaves it off for
   its compile time; simee's clean build took 85.7 s with it and 85.9 s without, one run each on a 4 vCPU Linux VM,
-  2026-12-20). With it, simee-core's four panic-catching tests pass. Linux only: on macOS this cg_clif writes a
-  `.gcc_except_table` section, a name too long for Mach-O, so the Mac backend still aborts on a caught panic; Windows
-  can't unwind under cg_clif at all.
-- brrrlift carries three patches until upstream has them (`patches/`); the third, a call's line in a backtrace, is
-  under "Inline asm, backtraces and debuggers" below. The first two: the 256- and 512-bit `pclmulqdq` intrinsics,
+  2026-12-20). With it, tests that catch a panic pass, on Linux and on Apple silicon. Apple silicon needs a
+  backend with patch 0004 (`-7` or later) and a clean target folder: delete `target/brrrlift` after installing it,
+  because cargo doesn't rebuild when only the backend changes. With an earlier build (`-6` and before) a panic goes past its `catch_unwind` and drops
+  nothing on the way, and where no code built by LLVM catches it, the program aborts ("failed to initiate panic, error
+  5"). On an Intel Mac, which no release is for, unwinding stays off (upstream writes no unwind tables there), and
+  Windows can't unwind under cg_clif at all.
+- Deep recursion can overflow a stack that is enough for LLVM's code: one round of a recursion in nagz took 1616 bytes on
+  the backend and 1248 on LLVM (debug build, Apple silicon, 2026-12-22, from `otool -tV` on both test binaries), so its
+  test in a 1.5 MiB thread overflows. A larger stack (`RUST_MIN_STACK`, or `Builder::stack_size`) is the fix.
+- On Apple silicon `scripts/check-panics.sh` compares a program that catches panics in some 30 ways with LLVM's, and
+  runs for each Mac backend before it is published. A panic can't start in or cross inline assembly (upstream's limit).
+- brrrlift carries four patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
+  form Apple's linker takes (0004). One, a call's line in a backtrace (0003), is under "Inline asm, backtraces and
+  debuggers" below. Two are for x86: the 256- and 512-bit `pclmulqdq` intrinsics,
   without which crc32fast (png, zip) aborted on a host with VPCLMULQDQ, and 24 more x86 intrinsics (the shifts by a
   count in a register, `rcp`, `rsqrt` and the 256-bit `min`, `max`, `cvt.ps2dq` and `vcvtps2ph`), without which
-  simee's desktop tests aborted in `_mm_srl_epi32`. The same patch makes upstream's 128-bit `min` and `max` return
+  a desktop app's tests aborted in `_mm_srl_epi32`. The latter (0002) makes upstream's 128-bit `min` and `max` return
   x86's answer for NaN and ±0 (the second operand), not Cranelift's `fmin`/`fmax`. `patches/checks/x86-intrinsics.rs`
   compares every lane of each with LLVM's, bit for bit, `min` and `max` with NaN and ±0 in both orders; `rcp` and
   `rsqrt` return the exact quotient, not the hardware's approximation, and are only held to its error bound on

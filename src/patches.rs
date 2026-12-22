@@ -15,6 +15,10 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     // expression starts on, so `.collect()` at the end of a chain over several lines got the chain's first line, and a
     // method call the receiver's column (#35). `patches/checks/backtrace.sh` compares every frame's with LLVM's.
     ("0003-call-debug-loc", include_str!("../patches/0003-call-debug-loc.patch")),
+    // Panics on Apple silicon: the unwind tables in the form Apple's linker takes. ELF's are unchanged. Its hunks have two
+    // lines of context (`git diff -U2`), not three: the third differs between 1.99.1's source and 1.100.1's.
+    // `scripts/check-panics.sh` compares a program that catches panics with LLVM's.
+    ("0004-macos-arm64-unwinding", include_str!("../patches/0004-macos-arm64-unwinding.patch")),
 ];
 
 #[cfg(test)]
@@ -39,6 +43,14 @@ mod tests {
             assert!(!files.is_empty(), "{name} has no diff");
             assert!(files.iter().all(|f| f.starts_with("compiler/rustc_codegen_cranelift/")), "{name} touches {files:?}");
         }
+    }
+
+    /// 1.99.1's source and 1.100.1's name the LSDA's section with different calls. A patch with that line in its context
+    /// applies to one of them only, and the other's build fails.
+    #[test]
+    fn the_unwinding_patch_has_no_context_that_differs_between_the_toolchains() {
+        let patch = PATCHES.iter().find(|(name, _)| name.starts_with("0004")).unwrap().1;
+        assert!(!patch.contains(".gcc_except_table\""), "regenerate the patch with `git diff -U2`");
     }
 
     /// Every LLVM intrinsic name on a line the second patch adds, and the `std::arch` function that lowers to it.
