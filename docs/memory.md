@@ -169,23 +169,73 @@ python3 scripts/gen-link-workspace.py /tmp/linkws && cd /tmp/linkws && cargo gen
 MEASURE_JOBS=default MEASURE_CGUS=256 MEASURE_DEPS_OPT=2 python3 <brrrlift>/scripts/measure-memory.py matrix 'cargo test --no-run'
 ```
 
-### Under a memory limit, with and without brrrlift's limits
+### Under a memory limit, with and without brrrlift's waits
 
 The same workspace, cold, on Cranelift, each build in its own cgroup with `memory.max` 1600M and no swap:
 `systemd-run --scope -q -p MemoryMax=1600M -p MemorySwapMax=0 env CARGO_TARGET_DIR=<fresh> CARGO_INCREMENTAL=0
 <brrrlift> cargo test --no-run`, 17:56 to 18:37 UTC, load 0.0 to 2.4 at each start (one short test run of this
-repository overlapped the last build). Records: `memory-runs/link-workspace/limited-1600M.tsv`.
+repository overlapped the last build). Records: `memory-runs/link-workspace/limited-1600M.tsv`. The brrrlift with waits
+was an earlier version: it took 1 GiB, not 0.5, for a crate without a record, and set the job count from the memory too.
 
 | brrrlift | Jobs | Runs | Result | Wall s |
 | --- | --- | --- | --- | --- |
 | 0.1.1 (no limits) | cargo's default, 4 | 1 | killed: the kernel's memory-cgroup OOM killer took 3 rustcs, cargo exit 101 | 83.1 |
-| with limits | `CARGO_BUILD_JOBS=1`, its own pick (1.4 GiB budget, 1 GiB a job) | 3 | 3 passed, no wait | 368.1, 400.6, 384.4 |
-| with limits | `CARGO_BUILD_JOBS=4` set, so only the waits hold it back | 3 | 3 passed, 43 to 45 waits each, no OOM kill, no retry | 289.3, 417.8, 290.5 |
+| with waits | 1, that version's own pick from the memory | 3 | 3 passed | 368.1, 400.6, 384.4 |
+| with waits | 4 (`CARGO_BUILD_JOBS=4`), as cargo would by itself | 3 | 3 passed | 289.3, 417.8, 290.5 |
+
+The waits alone did better than the job count from the memory (median 291 against 384 s), so brrrlift no longer sets one.
+The records don't count the waits or the kills in the runs that passed.
 
 And with memory to spare (the 7.45 GiB limit above, no limit of its own), 5 cold builds each, alternating, 17:25 to
-17:50 UTC, load 0.8 to 3.8: brrrlift 0.1.1 144.2 s median (122.4 to 155.2), with limits 143.6 s (135.4 to 157.3); the
-build never waited (records: `memory-runs/link-workspace/limits-timing.tsv`). The target directory was 1444 MiB on
+17:50 UTC, load 0.8 to 3.8: brrrlift 0.1.1 144.2 s median (122.4 to 155.2), with waits 143.6 s (135.4 to 157.3), and
+no line from brrrlift in any (records: `memory-runs/link-workspace/limits-timing.tsv`). The target directory was 1444 MiB on
 both; an LLVM build of it, once, 1132 MiB.
+
+### What a crate without a record needs
+
+A rustc waits until what its crate needed last time fits (README, "Memory"). On a first build nothing has a record, so
+one number stands in for each crate: `FIRST_NEED` in `src/limits.rs`. `scripts/simulate-waits.py` replays the first
+Cranelift and the first LLVM build of each workspace above (4 jobs, codegen-units 256) through that rule, for several
+numbers. It is a model, not a measurement: its docstring says what it assumes. As recorded, its "uses at most" is 1.00 to
+1.09 times those builds' measured peaks; its waits cost more than real ones (at 1 GiB with 1.6 GiB available, 3.3 times
+the seconds, where the runs above took 2.0 times). As printed, 2026-12-22:
+
+The least available memory, GiB, at which a first build never waits; 4 CPUs, as recorded:
+
+| Build | It uses at most | 256 MiB | 384 MiB | 512 MiB | 640 MiB | 768 MiB | 1024 MiB | 2048 MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| link-workspace, llvm | 2.7 | 3.2 | 3.2 | 3.2 | 3.2 | 3.2 | 4.2 | 8.6 |
+| link-workspace, clif | 2.3 | 2.3 | 2.5 | 2.6 | 2.8 | 3.1 | 4.2 | 8.6 |
+| ripgrep, llvm | 0.5 | 0.9 | 1.4 | 1.9 | 2.5 | 3.1 | 4.2 | 8.6 |
+| ripgrep, clif | 0.4 | 0.9 | 1.4 | 1.9 | 2.5 | 3.1 | 4.2 | 8.6 |
+| rust-analyzer, llvm | 1.7 | 1.6 | 2.0 | 2.4 | 2.8 | 3.2 | 4.2 | 8.6 |
+| rust-analyzer, clif | 1.6 | 1.6 | 1.8 | 2.2 | 2.6 | 3.1 | 4.2 | 8.6 |
+
+The least available memory, GiB, at which a first build never waits; 16 CPUs, all at once:
+
+| Build | It uses at most | 256 MiB | 384 MiB | 512 MiB | 640 MiB | 768 MiB | 1024 MiB | 2048 MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| link-workspace, llvm | 3.1 | 3.6 | 5.2 | 7.4 | 9.7 | 11.9 | 16.4 | 34.1 |
+| link-workspace, clif | 3.0 | 3.3 | 5.2 | 7.4 | 9.7 | 11.9 | 16.4 | 34.1 |
+| ripgrep, llvm | 0.9 | 3.0 | 5.2 | 7.4 | 9.7 | 11.9 | 16.4 | 34.1 |
+| ripgrep, clif | 0.8 | 3.0 | 5.2 | 7.4 | 9.7 | 11.9 | 16.4 | 34.1 |
+| rust-analyzer, llvm | 3.5 | 3.2 | 5.2 | 7.4 | 9.7 | 11.9 | 16.4 | 34.1 |
+| rust-analyzer, clif | 3.8 | 3.3 | 5.2 | 7.4 | 9.7 | 11.9 | 16.4 | 34.1 |
+
+So at 1 GiB each, a machine with 4 CPUs and less than 4.2 GiB available waits for builds that use 0.4 to 2.7, and one
+with 16 CPUs needs 16.4 GiB for builds that use at most 3.8. **512 MiB is the choice**: on Cranelift the largest build of
+the three never waits from 2.6 GiB on, which is what it uses plus the tenth kept back. With less it finishes sooner than
+at 1 GiB, but can go over the limit, and then depends on the retry after an out-of-memory kill; no real run has tried
+512 MiB under a limit yet. For that build with 1.6 GiB available, seconds against no limit, and the most memory in use
+against what is available:
+
+| Build, 4 CPUs as recorded | Available | 256 MiB | 384 MiB | 512 MiB | 640 MiB | 768 MiB | 1024 MiB | 2048 MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| link-workspace, llvm | 1.6 GiB | 1.31, 172% | 1.31, 172% | 1.36, 131% | 1.79, 86% | 3.14, 45% | 3.14, 45% | 3.23, 45% |
+| link-workspace, clif | 1.6 GiB | 1.22, 150% | 1.22, 150% | 1.48, 115% | 1.75, 75% | 2.85, 57% | 3.32, 40% | 3.35, 40% |
+
+640 MiB would stay inside those 1.6 GiB, but holds back builds that fit: rust-analyzer on Cranelift with 2.0 GiB
+available takes 1.20 times as long, where at 512 MiB it takes 1.01.
 
 ## Jobs, or one rustc's threads?
 

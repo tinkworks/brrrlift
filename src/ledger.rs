@@ -1,12 +1,13 @@
 //! Admission: before a rustc starts, its wrapper waits until what that crate needed last time fits in the memory that
-//! is free, so cargo's jobs never take more together than there is.
+//! is free, to keep what cargo's jobs take together within what there is.
 //!
 //! The ledger is a directory under the target directory (`BRRRLIFT_LEDGER`), shared by every build that uses it:
-//! - `lock`: held while a wrapper reads or changes `run/`, for microseconds.
+//! - `lock`: held while a wrapper reads or changes `run/`, and the memory in use: a few small files.
+//! - `stuck`: there after a wrapper gave up on `lock`, until one takes it: the others give up sooner.
 //! - `run/<ticket>`: one file per wrapper that waits or runs, locked by that wrapper for as long as it lives. The
 //!   kernel drops the lock when the process ends, however it ends, so a file whose lock can be taken is left by a
-//!   wrapper that is gone, and is removed. Whether an entry is
-//!   live never depends on its PID, which only says whose resident memory to read. Ticket names sort in arrival order.
+//!   wrapper that is gone, and is removed. Whether an entry is live never depends on its PID, which only says whose
+//!   resident memory to read. Ticket names sort in arrival order. What isn't a regular file isn't a wrapper's.
 //! - `peak/<crate>-<hash>`, and `peak/<crate>` for any build of it: the largest resident memory of that rustc and
 //!   the link it ran, last time it built.
 
@@ -19,15 +20,30 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::limits::{self, Limits, Sys, gib};
 
-/// How often a waiting wrapper looks again without being woken: memory can free up outside the ledger.
-const RECHECK: Duration = Duration::from_millis(200);
 /// A wait longer than this gets its line on stderr.
 const LASTING: Duration = Duration::from_secs(1);
-/// The longest a rustc waits. Waits end as running rustcs finish, so this is reached only when something is wrong
-/// (a stopped process holding a place); then it starts anyway, and says so.
-const MAX_WAIT: Duration = Duration::from_secs(3600);
-/// The longest a wrapper waits for the ledger's lock, which is held for microseconds.
-const LOCK_WAIT: Duration = Duration::from_secs(60);
+
+/// How long a wrapper waits, and for what. Tests set their own.
+#[derive(Debug, Clone, Copy)]
+struct Waits {
+    /// How often a waiting wrapper looks again without being woken: memory can free up outside the ledger.
+    recheck: Duration,
+    /// The longest a rustc waits. Waits end as running rustcs finish, so reaching this most likely means that
+    /// something is wrong (a stopped process holding a place); then it starts anyway, and says so.
+    turn: Duration,
+    /// The longest a wrapper waits for the ledger's lock, which is held only while a few small files are read,
+    /// unless its holder is stopped.
+    lock: Duration,
+    /// The same, after another wrapper has already waited that long in vain.
+    stuck_lock: Duration,
+}
+
+const WAITS: Waits = Waits {
+    recheck: Duration::from_millis(200),
+    turn: Duration::from_secs(3600),
+    lock: Duration::from_secs(60),
+    stuck_lock: Duration::from_secs(1),
+};
 
 /// One rustc compile, as the ledger names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,10 +111,11 @@ pub(crate) enum Wait {
     Alone,
 }
 
-/// Whether a rustc that needs `need` starts now. Always when nothing runs, so a build never stalls, whoever else
-/// waits. Else not beside a rustc that runs alone, nor when it must run alone itself; not before rustcs that came
-/// first and wait; and only when `need`, plus what the running rustcs still grow to (`need - rss` each), fits in
-/// `free`. With `budget` (`BRRRLIFT_MEMORY_BUDGET`), also when the running rustcs and this one fit in it.
+/// Whether a rustc that needs `need` starts now. Always when nothing runs, whoever else waits, so some rustc of a
+/// build can always start. Else not beside a rustc that runs alone, nor when it must run alone itself; not before
+/// rustcs that came first and wait; and only when `need`, plus what the running rustcs still grow to (`need - rss`
+/// each), fits in `free`. With `budget` (`BRRRLIFT_MEMORY_BUDGET`), also when the running rustcs and this one fit in
+/// it.
 pub(crate) fn decide(need: u64, alone: bool, others: &[Other], free: Option<u64>, budget: Option<u64>) -> Result<(), Wait> {
     let running: Vec<&Other> = others.iter().filter(|o| o.running).collect();
     if running.is_empty() {
@@ -124,6 +141,7 @@ pub(crate) fn decide(need: u64, alone: bool, others: &[Other], free: Option<u64>
 /// A ledger directory.
 pub(crate) struct Ledger {
     dir: PathBuf,
+    waits: Waits,
 }
 
 /// This wrapper's place in the ledger: its `run/` file, locked while it lives.
@@ -157,25 +175,40 @@ impl Ledger {
                 Err(e) => return Err(format!("{}: {e}", d.display())),
             }
         }
-        Ok(Self { dir: dir.to_owned() })
+        Ok(Self { dir: dir.to_owned(), waits: WAITS })
     }
 
-    /// Takes the ledger's lock, waiting at most `LOCK_WAIT`.
+    /// Takes the ledger's lock, waiting at most `waits.lock`, or `waits.stuck_lock` once a wrapper has given up on it.
     fn lock(&self) -> Result<File, String> {
         let path = self.dir.join("lock");
+        if fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
         let file =
             OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(fs::TryLockError::WouldBlock) => {}
+        let mark = self.dir.join("stuck");
+        let stuck = fs::symlink_metadata(&mark).is_ok();
+        let file = match file.try_lock() {
+            Ok(()) => file,
             Err(fs::TryLockError::Error(e)) => return Err(format!("can't lock {}: {e}", path.display())),
+            Err(fs::TryLockError::WouldBlock) => {
+                let limit = if stuck { self.waits.stuck_lock } else { self.waits.lock };
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    // If the wait below gave up, the send fails and the file, with its lock, is dropped at once.
+                    let _ = file.lock().map(|()| tx.send(file));
+                });
+                rx.recv_timeout(limit).map_err(|_| {
+                    // `create_new`: never through a link someone put there.
+                    let _ = OpenOptions::new().write(true).create_new(true).open(&mark);
+                    format!("{} stayed locked for {} s", path.display(), limit.as_secs())
+                })?
+            }
+        };
+        if stuck {
+            let _ = fs::remove_file(&mark);
         }
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            // If the wait below gave up, the send fails and the file, with its lock, is dropped at once.
-            let _ = file.lock().map(|()| tx.send(file));
-        });
-        rx.recv_timeout(LOCK_WAIT).map_err(|_| format!("{} stayed locked for {} s", path.display(), LOCK_WAIT.as_secs()))
+        Ok(file)
     }
 
     /// What `unit` needed last time, and whether that is a record; the default when there is none. A record that
@@ -183,16 +216,16 @@ impl Ledger {
     pub(crate) fn estimate(&self, unit: &Unit, say: &mut dyn FnMut(String)) -> (u64, bool) {
         for key in [&unit.key, &unit.name] {
             let path = self.dir.join("peak").join(key);
-            match fs::read_to_string(&path) {
+            match read_regular(&path) {
                 Ok(text) => match text.trim().parse::<u64>() {
                     Ok(peak) if peak > 0 => return (peak, true),
-                    _ => say(format!("{} is damaged: {} for now, and rewritten after this build", path.display(), gib(limits::PER_JOB))),
+                    _ => say(format!("{} is damaged: {} for now, and rewritten after this build", path.display(), gib(limits::FIRST_NEED))),
                 },
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => say(format!("can't read {}: {e}", path.display())),
             }
         }
-        (limits::PER_JOB, false)
+        (limits::FIRST_NEED, false)
     }
 
     /// Records `peak` as what `unit` needs, for its own build and for any build of the crate. A record within 5% of
@@ -201,7 +234,7 @@ impl Ledger {
         let tmp = self.dir.join("peak").join(format!(".tmp-{}", std::process::id()));
         for key in [&unit.key, &unit.name] {
             let path = self.dir.join("peak").join(key);
-            let old = fs::read_to_string(&path).ok().and_then(|t| t.trim().parse::<u64>().ok());
+            let old = read_regular(&path).ok().and_then(|t| t.trim().parse::<u64>().ok());
             if old.is_some_and(|o| o.abs_diff(peak) <= o / 20) {
                 continue;
             }
@@ -229,15 +262,21 @@ impl Ledger {
         Ok(t)
     }
 
+    /// The files in `run/`, in arrival order. Only regular files: opening a FIFO would wait for its other end.
+    fn entries(&self) -> Result<Vec<PathBuf>, String> {
+        let run = self.dir.join("run");
+        let dir = fs::read_dir(&run).map_err(|e| format!("{}: {e}", run.display()))?;
+        let mut paths: Vec<PathBuf> =
+            dir.filter_map(Result::ok).filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| e.path()).collect();
+        paths.sort();
+        Ok(paths)
+    }
+
     /// Every other live entry; entries left by wrappers that are gone are removed. Call with the lock held.
     fn scan(&self, me: &Path, sys: &Sys) -> Result<Seen, String> {
-        let run = self.dir.join("run");
         let mut seen = Seen { others: Vec::new(), damaged: 0 };
-        let mut names: Vec<PathBuf> =
-            fs::read_dir(&run).map_err(|e| format!("{}: {e}", run.display()))?.filter_map(|e| Some(e.ok()?.path())).collect();
-        names.sort();
         let my_name = me.file_name().unwrap_or_default().to_owned();
-        for path in names {
+        for path in self.entries()? {
             if path == me {
                 continue;
             }
@@ -258,7 +297,7 @@ impl Ledger {
                 seen.others.push(Other { running, alone, need, rss: if running { rss(sys, pid) } else { 0 }, ahead });
             } else {
                 seen.damaged += 1;
-                seen.others.push(Other { running: true, alone: false, need: limits::PER_JOB, rss: 0, ahead });
+                seen.others.push(Other { running: true, alone: false, need: limits::FIRST_NEED, rss: 0, ahead });
             }
         }
         Ok(seen)
@@ -296,7 +335,7 @@ impl Ledger {
             let budget = limits.as_ref().and_then(|l| l.budget_override);
             let verdict = decide(ticket.need, ticket.alone, &seen.others, free, budget);
             let waited = start.elapsed();
-            if verdict.is_ok() || waited >= MAX_WAIT {
+            if verdict.is_ok() || waited >= self.waits.turn {
                 ticket.write(true).map_err(|e| format!("{}: {e}", ticket.path.display()))?;
                 drop(lock);
                 if let Err(why) = verdict {
@@ -305,8 +344,7 @@ impl Ledger {
                 return Ok(());
             }
             // Wake when a running rustc's wrapper ends: its lock is dropped then.
-            for o in fs::read_dir(self.dir.join("run")).into_iter().flatten().filter_map(Result::ok) {
-                let path = o.path();
+            for path in self.entries()? {
                 if path == ticket.path || watched.contains(&path) {
                     continue;
                 }
@@ -324,16 +362,24 @@ impl Ledger {
                 said = true;
                 let running = seen.others.iter().filter(|o| o.running).count();
                 let damaged = if seen.damaged > 0 {
-                    format!(", {} damaged ledger entries counted at {}", seen.damaged, gib(limits::PER_JOB))
+                    format!(", {} damaged ledger entries counted at {}", seen.damaged, gib(limits::FIRST_NEED))
                 } else {
                     String::new()
                 };
                 let why = verdict.map_or_else(|w| describe(&w), |()| String::new());
                 say(format!("holding {}: {why}, {running} rustcs running{damaged}", ticket.name));
             }
-            let _ = woken.recv_timeout(RECHECK);
+            let _ = woken.recv_timeout(self.waits.recheck);
         }
     }
+}
+
+/// `path`'s text when it is a regular file: reading a FIFO would wait for its other end.
+fn read_regular(path: &Path) -> io::Result<String> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    fs::read_to_string(path)
 }
 
 fn describe(why: &Wait) -> String {
@@ -362,7 +408,7 @@ fn parse_entry(text: &str) -> Option<(bool, bool, u64, u32)> {
     Some((running, alone, it.next()?.parse().ok()?, it.next()?.parse().ok()?))
 }
 
-/// A process's resident memory from `/proc/<pid>/status`; 0 when it can't be read (macOS), which counts its whole
+/// A process's resident memory from `/proc/<pid>/status`; 0 when it can't be read (not Linux), which counts its whole
 /// estimate as still to come.
 fn rss(sys: &Sys, pid: u32) -> u64 {
     if pid == 0 || !sys.linux() {
@@ -500,7 +546,7 @@ mod tests {
         let l = ledger("peaks");
         let u = unit("big");
         let mut said = Vec::new();
-        assert_eq!(l.estimate(&u, &mut |s| said.push(s)), (limits::PER_JOB, false));
+        assert_eq!(l.estimate(&u, &mut |s| said.push(s)), (limits::FIRST_NEED, false));
         l.record(&u, 3 * GI).unwrap();
         assert_eq!(l.estimate(&u, &mut |s| said.push(s)), (3 * GI, true));
         // Another build of the same crate starts from it.
@@ -508,11 +554,17 @@ mod tests {
         assert_eq!(said, Vec::<String>::new());
         fs::write(l.dir.join("peak").join("big-0123"), "garbage").unwrap();
         fs::write(l.dir.join("peak").join("big"), "").unwrap();
-        assert_eq!(l.estimate(&u, &mut |s| said.push(s)), (limits::PER_JOB, false));
+        assert_eq!(l.estimate(&u, &mut |s| said.push(s)), (limits::FIRST_NEED, false));
         assert_eq!(said.len(), 2, "{said:?}");
         assert!(said[0].contains("damaged"), "{said:?}");
         l.record(&u, GI).unwrap();
         assert_eq!(l.estimate(&u, &mut |s| said.push(s)), (GI, true));
+        // A good record follows the crate as it grows, but not by less than 5%.
+        l.record(&u, GI + GI / 25).unwrap();
+        assert_eq!(l.estimate(&u, &mut |s| said.push(s)), (GI, true));
+        l.record(&u, 2 * GI).unwrap();
+        assert_eq!(l.estimate(&u, &mut |s| said.push(s)), (2 * GI, true));
+        assert_eq!(said.len(), 2, "{said:?}");
     }
 
     #[test]
@@ -541,6 +593,102 @@ mod tests {
         held.lock().unwrap();
         let seen = l.scan(&l.dir.join("run").join("zzz"), &sys).unwrap();
         assert_eq!(seen.damaged, 1);
-        assert_eq!(seen.others, [other(true, limits::PER_JOB, 0, true)]);
+        assert_eq!(seen.others, [other(true, limits::FIRST_NEED, 0, true)]);
+    }
+
+    /// An entry in `run/` that holds `text`, locked as a live wrapper's is while the file lives.
+    fn live(l: &Ledger, name: &str, text: &str) -> (PathBuf, File) {
+        let path = l.dir.join("run").join(name);
+        fs::write(&path, text).unwrap();
+        let held = File::open(&path).unwrap();
+        held.lock().unwrap();
+        (path, held)
+    }
+
+    #[test]
+    fn a_running_rustcs_resident_memory_is_read_by_the_pid_it_noted() {
+        let l = ledger("rss");
+        let dir = crate::limits::tests::tmpdir().join("ledger-sys").join("rss");
+        fs::create_dir_all(dir.join("proc/4242")).unwrap();
+        fs::write(dir.join("proc/4242/status"), "Name:\trustc\nVmHWM:\t  900000 kB\nVmRSS:\t  524288 kB\n").unwrap();
+        let sys = Sys::fake(dir);
+        let _running = live(&l, "000-1", &format!("running shared {GI} 4242 big\n"));
+        // Waiting ones have no rustc yet, and one whose rustc just ended has no status.
+        let _waiting = live(&l, "000-2", &format!("waiting shared {GI} 4242 next\n"));
+        let _ended = live(&l, "000-3", &format!("running shared {GI} 4243 gone\n"));
+        let seen = l.scan(&l.dir.join("run").join("zzz"), &sys).unwrap();
+        assert_eq!(seen.others, [other(true, GI, GI / 2, true), other(false, GI, 0, true), other(true, GI, 0, true)]);
+    }
+
+    #[test]
+    fn a_rustc_that_waited_the_longest_it_may_starts_and_says_so() {
+        let l = Ledger { waits: Waits { recheck: Duration::from_millis(1), turn: Duration::from_millis(5), ..WAITS }, ..ledger("longest") };
+        // Nothing can be read of the memory here, so it waits for the one that runs, which never ends.
+        let _held = live(&l, "000-1", &format!("running shared {GI} 0 stopped\n"));
+        let mut said = Vec::new();
+        let t = l.admit(&unit("me"), GI, false, &no_sys("longest"), &mut |s| said.push(s)).unwrap();
+        assert_eq!(fs::read_to_string(&t.path).unwrap(), "running shared 1073741824 0 me\n");
+        assert_eq!(said, ["me waited 0 min (it needs 1.0 GiB, unknown free): starting it anyway"]);
+    }
+
+    #[test]
+    fn a_waiting_rustc_is_woken_when_a_running_one_ends() {
+        // It would look again by itself only after an hour.
+        let hour = Duration::from_secs(3600);
+        let l = Ledger { waits: Waits { recheck: hour, turn: hour, ..WAITS }, ..ledger("woken") };
+        let (path, held) = live(&l, "000-1", &format!("running shared {GI} 0 first\n"));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let t = l.admit(&unit("me"), GI, false, &no_sys("woken"), &mut |_| {}).unwrap();
+            let _ = tx.send(l.dir.join("run").join("000-1").exists());
+            t.finish();
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout), "started beside it");
+        fs::remove_file(&path).unwrap();
+        drop(held);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(30)), Ok(false));
+    }
+
+    #[test]
+    fn a_lock_that_stays_held_is_given_up_on_sooner_the_next_time() {
+        let l = Ledger { waits: Waits { lock: Duration::from_millis(5), stuck_lock: Duration::ZERO, ..WAITS }, ..ledger("stuck") };
+        let mark = l.dir.join("stuck");
+        let held = l.lock().unwrap();
+        assert!(l.lock().unwrap_err().contains("stayed locked"));
+        assert!(mark.exists());
+        // The mark is there, so the full wait (now an hour) is not taken again.
+        let l = Ledger { waits: Waits { lock: Duration::from_secs(3600), ..l.waits }, ..l };
+        assert!(l.lock().unwrap_err().contains("stayed locked for 0 s"));
+        // Once it is free, whoever takes it removes the mark.
+        drop(held);
+        let l = Ledger { waits: WAITS, ..l };
+        drop(l.lock().unwrap());
+        assert!(!mark.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_the_ledger_is_never_opened() {
+        let l = ledger("fifo");
+        let fifo = |path: &Path| assert!(std::process::Command::new("mkfifo").arg(path).status().unwrap().success());
+        fifo(&l.dir.join("run").join("000-1"));
+        fifo(&l.dir.join("peak").join("me-0123"));
+        let (tx, rx) = mpsc::channel();
+        // On a thread: opening one waits for its other end, which nobody opens.
+        std::thread::spawn(move || {
+            let mut said = Vec::new();
+            let need = l.estimate(&unit("me"), &mut |s| said.push(s));
+            let t = l.admit(&unit("me"), GI, false, &no_sys("fifo"), &mut |_| {}).unwrap();
+            t.finish();
+            l.record(&unit("me"), GI).unwrap();
+            fs::remove_file(l.dir.join("lock")).unwrap();
+            fifo(&l.dir.join("lock"));
+            let _ = tx.send((need, said, l.estimate(&unit("me"), &mut |_| {}), l.lock().unwrap_err()));
+        });
+        let (need, said, after, lock) = rx.recv_timeout(Duration::from_secs(30)).expect("it hangs");
+        assert_eq!(need, (limits::FIRST_NEED, false));
+        assert!(said.len() == 1 && said[0].ends_with("me-0123: not a regular file"), "{said:?}");
+        assert_eq!(after, (GI, true));
+        assert!(lock.ends_with("lock is not a regular file"), "{lock}");
     }
 }

@@ -44,37 +44,40 @@ saves build time only where the profile makes LLVM optimize (simee's desktop dep
 
 ## Memory
 
-`brrrlift cargo` and `brrrlift env` fit the build to the memory and CPUs it runs inside:
+On Linux, `brrrlift cargo` and `brrrlift env` fit the build to the memory it runs inside. cargo still starts as many
+rustcs as it would by itself (one per CPU, a container's CPU quota included); a rustc that doesn't fit waits:
 
-- **They read the limits.** On Linux, the `memory.max` and `memory.high` of the process's own cgroup and of every
-  parent (cgroup v2; `memory.limit_in_bytes` on v1), how much of each is in use (less the file cache, which can be
-  reclaimed), and `MemAvailable`; the CPU quota (`cpu.max`, or v1's `cpu.cfs_quota_us`). On macOS, `hw.memsize` and the
-  free pages `vm_stat` reports, used only when you set a budget (below). The budget is what is free under the tightest
-  of them, with a tenth of each limit, or of what the machine has available, kept back for cargo, the linker and the
-  shell. `brrrlift limits` prints what it read, from where, and the budget; it
+- **What is free.** The `memory.max` and `memory.high` of the process's own cgroup and of every parent (cgroup v2;
+  `memory.limit_in_bytes` on v1), less what is in use (the file cache doesn't count, since it can be reclaimed), and
+  the machine's `MemAvailable`: the tightest of them, with a tenth of each limit, or of what the machine has
+  available, kept back for cargo, the linker and the shell. `brrrlift limits` prints what it read, from where, and
   exits 3 if something couldn't be read. A read that fails is never taken for "no limit": a limit whose use can't be
-  read leaves no room, and with no memory read at all the build runs one job at a time.
-- **They set `CARGO_BUILD_JOBS`** to the CPUs allowed, no more than the budget holds at 1 GiB a job, at least 1: never
-  more than cargo would run by itself. Not when you set it: `CARGO_BUILD_JOBS`, `-j`/`--jobs`, a `--config` naming
-  jobs, or `jobs` in a `.cargo/config.toml` cargo reads.
-- **Each rustc waits for room.** Before rustc starts, the wrapper waits until what that crate needed last time (1 GiB
-  when there is no record) fits beside what the running rustcs still grow to. It records each rustc's peak, with the
-  link it ran, in a ledger under the target directory (`BRRRLIFT_LEDGER`, which `env` prints) for the next build. A
-  rustc always starts when none runs. While one runs, no rustc starts ahead of one that came first and waits; when
-  the last one ends, whichever looks first starts. No wait outlasts an hour. A wait over a second prints one line: `brrrlift: holding serde_core: it needs 1.0 GiB,
-  0.4 GiB free, 2 rustcs running`.
+  read leaves no room, and with no memory read at all one rustc runs at a time.
+- **What a rustc needs.** What that crate's rustc, or the link it ran, took at its peak last time, recorded in a ledger
+  under the target directory (`BRRRLIFT_LEDGER`, which `env` prints). Without a record 0.5 GiB: in a simulation of the
+  recorded cold builds, none of them then waits with 0.8 GiB available per CPU
+  ([`docs/memory.md`](docs/memory.md), "What a crate without a record needs").
+- **When it starts.** When what it needs fits beside what the running rustcs still grow to, or when no rustc runs.
+  While one runs, no rustc starts ahead of one that came first and waits; when the last one ends, whichever looks
+  first starts. After an hour's wait it starts anyway. A wait over a second prints one line: `brrrlift: holding
+  serde_core: it needs 0.5 GiB, 0.4 GiB free, 2 rustcs running`.
 - **A rustc the kernel kills for lack of memory runs once more, alone**, when it died of SIGKILL and its cgroup's
-  `oom_kill` count went up. Any other failure is never run again; a second kill fails the build (exit 137 from that
-  rustc).
-- On Linux the wait and retry lines go straight to cargo's own stderr when that is a terminal or a pipe: cargo stores a
-  rustc's stderr and replays it whenever the crate is fresh, so they would come back on later builds. Where cargo's
-  stderr is a file, and on macOS, they go through cargo, which replays them.
+  `oom_kill` count went up. No other failure is run again; a second kill fails the build (exit 137 from that rustc).
+- The wait and retry lines go straight to cargo's own stderr when that is a terminal or a pipe: cargo stores a rustc's
+  stderr and replays it whenever the crate is fresh, so they would come back on later builds. Where cargo's stderr is a
+  file, and on macOS, they go through cargo, which replays them.
 
-`BRRRLIFT_MEMORY_BUDGET` (such as `6G`) sets the budget instead of the free memory read, for the job count and for
-what the running rustcs may hold together; a rustc still waits when less than it needs is free.
-`BRRRLIFT_MEMORY_BUDGET=off` turns all of this off: no job count, no waits, no retry. A CI job should still run in a container with a memory limit and no swap
-(`docker run --memory 6g --memory-swap 6g`): brrrlift sees that limit, the out-of-memory retry needs a cgroup to count
-kills in, and a build that still doesn't fit fails alone, not the machine and the jobs beside it.
+`BRRRLIFT_MEMORY_BUDGET` (such as `6G`) also limits what the running rustcs may take together; on Linux a rustc still
+waits when less than it needs is free. **`BRRRLIFT_MEMORY_BUDGET=off` turns all of this off**: no waits, no retry.
+
+On macOS and Windows all of this is off unless `BRRRLIFT_MEMORY_BUDGET` is a size. brrrlift reads no memory there (a
+Mac's free pages are low whenever its file cache is full, which held back builds that fit), so the budget alone decides,
+each running rustc counts at its whole estimate, and with no `oom_kill` count a kill is never retried. On Windows the
+peaks aren't recorded either.
+
+A CI job should still run in a container with a memory limit and no swap (`docker run --memory 6g --memory-swap 6g`):
+brrrlift sees that limit, the retry needs a cgroup to count kills in, and a build that still doesn't fit fails alone,
+not the machine and the jobs beside it.
 
 Measured on the shape of the build in [#31](https://github.com/tinkworks/brrrlift/issues/31): a cold
 `brrrlift cargo test --no-run` of a generated workspace (`scripts/gen-link-workspace.py`: dependencies at
@@ -82,11 +85,13 @@ Measured on the shape of the build in [#31](https://github.com/tinkworks/brrrlif
 vCPU Xeon @ 2.40GHz VM, x86_64 Linux 6.1, 7.85 GiB, no swap, 2026-12-22, rustc 1.100.1 and backend `rustc-1.100.1-5`.
 Commands, every run and the load are in [`docs/memory.md`](docs/memory.md):
 
-| Cranelift, cold | brrrlift without limits (0.1.1) | with them |
+| Cranelift, cold | brrrlift without limits (0.1.1) | with the waits |
 | --- | --- | --- |
-| In a cgroup with `MemoryMax=1600M`, no swap (`systemd-run --scope`) | killed: rustc OOM-killed, exit 101 after 83 s | passes, 3 of 3: `CARGO_BUILD_JOBS=1`, 368, 401 and 384 s |
-| Same limit, `CARGO_BUILD_JOBS=4` set, so only the waits hold it | killed (as above, at cargo's default of 4) | passes, 3 of 3: 43 to 45 waits, no kill, 289, 418 and 291 s |
-| Memory to spare (7.45 GiB cgroup limit), 5 runs each, alternating | 144.2 s (122.4–155.2) | 143.6 s (135.4–157.3), no wait |
+| In a cgroup with `MemoryMax=1600M`, no swap (`systemd-run --scope`), 4 jobs | killed, 1 run: rustc OOM-killed, exit 101 after 83 s | passes, 3 of 3: 289, 418 and 291 s |
+| Memory to spare (7.45 GiB cgroup limit), 5 runs each, alternating | 144.2 s (122.4–155.2) | 143.6 s (135.4–157.3), no line from brrrlift |
+
+These runs took 1 GiB for a crate without a record, not today's 0.5 GiB, which no run has tried under a limit: in the
+simulation it finishes sooner there, and can go over the limit, where the retry has to save the build.
 
 Does a build need more memory on Cranelift? Not on the three workspaces measured: the job count moved the peak far
 more than the back end did. On the generated one above, at 4 jobs, Cranelift's build peaked at 2318 MiB of anon memory
@@ -102,10 +107,6 @@ Cranelift, and why the issue's build was killed only on Cranelift is still unexp
 | generated, `cargo test --no-run`, Cranelift | 2318 MiB | 728 MiB | 366 MiB |
 | rust-analyzer, `cargo build`, LLVM | 1687 MiB | 1137 MiB | 1334 MiB |
 | rust-analyzer, `cargo build`, Cranelift | 1600 MiB | 1071 MiB | 1503 MiB |
-
-On macOS all of this is off unless `BRRRLIFT_MEMORY_BUDGET` is set. macOS keeps its free pages low (its file cache
-fills them), so they would hold back builds that fit. With a budget set, a running rustc's resident memory isn't read, so
-each counts at its whole estimate; and with no cgroup there is no `oom_kill` count, so a kill is never retried.
 
 ## Use
 
@@ -134,12 +135,12 @@ $ readelf -p .comment target/brrrlift/debug/simee | grep cranelift
 | `brrrlift path [--tag TAG]` | the installed backend for this directory's compiler: the newest build installed, or `TAG` |
 | `brrrlift env [--tag TAG]` | the `NAME=value` environment that makes cargo use it, for CI and other tools |
 | `brrrlift cargo [--tag TAG] ARGS...` | runs cargo with that environment |
-| `brrrlift limits` | the memory and CPU limits read here, where from, the budget and the job count ("Memory" above) |
+| `brrrlift limits` | the memory limits read here, where from, the budget, and whether rustcs wait ("Memory" above) |
 
 How `cargo` uses it: brrrlift sets itself as `RUSTC_WRAPPER` and adds `-Zcodegen-backend=<backend>` to each rustc
 call, with `RUSTC_BOOTSTRAP=1` for rustc only (cargo and build scripts still see a stable compiler). A
 `RUSTC_WRAPPER` you already had (sccache) still runs, inside it; rustc may then run outside brrrlift's process tree, so
-its peak isn't recorded and each crate keeps the 1 GiB estimate. Your `RUSTFLAGS` and `.cargo/config.toml`
+its peak isn't recorded and each crate keeps the 0.5 GiB estimate. Your `RUSTFLAGS` and `.cargo/config.toml`
 rustflags are untouched. Output goes to `target/brrrlift` unless `CARGO_TARGET_DIR` is set, so switching between
 LLVM and Cranelift never rebuilds the other.
 
