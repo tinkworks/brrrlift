@@ -1,0 +1,12 @@
+name	glam
+url	https://github.com/bitshifter/glam-rs
+commit	d902673a966c181f5422b6e9b8ee3acf4f722fef
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	3589 tests: 3588 passed, 1 skipped; build 60 s, tests 9 s, target 1111 MB, nextest exit 0
+clif	3589 tests: 3588 passed, 1 skipped; build 51 s, tests 10 s, target 1172 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

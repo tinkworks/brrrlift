@@ -5,10 +5,9 @@ as they do on LLVM? Each public tinkworks repository with Rust code, and a secon
 own tests on both backends, and the results were compared test by test, by name.
 
 <!-- results -->
-**Status: the run is under way.** Each repository is added here as it finishes; those not run yet are listed
-as such, and none of them counts as a result. The explanation of each difference and the unsupported names
-follow when it ends. Per-repository results (summary, each test by name on both sides, the reruns) are in
-[`docs/corpus-results/`](corpus-results/).
+**Status: finished, 2026-12-22,** all 32 tinkworks repositories and all 14 crates, on the host in each row's
+results (Linux x86_64, 4 CPUs). Per-repository results (summary, each test by name on both sides, the reruns) are
+in [`docs/corpus-results/`](corpus-results/).
 
 ### tinkworks repositories: 32 of 32 finished
 
@@ -47,7 +46,7 @@ follow when it ends. Per-repository results (summary, each test by name on both 
 | tot | `24f65a0bbbae` | 1.99.1, `rustc-1.99.1-5` | 393 tests: 389 passed, 4 skipped | 393 tests: 389 passed, 4 skipped | 0 | 0 |
 | waaagh | `57227a18edb1` | 1.100.1, `rustc-1.100.1-5` | 284 tests: 284 passed | 284 tests: 284 passed | 0 | 0 |
 
-### Widely used crates: 10 of 14 finished
+### Widely used crates: 14 of 14 finished
 
 | Repository | Commit | Toolchain, backend | LLVM | Cranelift | Differing, after 5 reruns each | Unsupported names in test binaries |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -55,22 +54,33 @@ follow when it ends. Per-repository results (summary, each test by name on both 
 | chacha20 | `6b236b758a02` | 1.100.1, `rustc-1.100.1-5` | 4 tests: 4 passed | 4 tests: 4 passed | 0 | 0 |
 | crc32fast | `1cc840080a9f` | 1.100.1, `rustc-1.100.1-5` | 16 tests: 16 passed | 16 tests: 16 passed | 0 | 0 |
 | crossbeam | `2920c9842902` | 1.100.1, `rustc-1.100.1-5` | 102 tests: 102 passed | 102 tests: 102 passed | 0 | 0 |
+| glam | `d902673a966c` | 1.100.1, `rustc-1.100.1-5` | 3589 tests: 3588 passed, 1 skipped | 3589 tests: 3588 passed, 1 skipped | 0 | 0 |
 | half | `8cc891f3e4aa` | 1.100.1, `rustc-1.100.1-5` | 45 tests: 45 passed | 45 tests: 45 passed | 0 | 0 |
 | hashbrown | `838464314d0f` | 1.100.1, `rustc-1.100.1-5` | 115 tests: 115 passed | 115 tests: 115 passed | 0 | 0 |
 | memchr | `9a179612d1a5` | 1.100.1, `rustc-1.100.1-5` | 142 tests: 142 passed | 142 tests: 142 passed | 0 | 0 |
 | num-bigint | `65330056d6c0` | 1.100.1, `rustc-1.100.1-5` | 168 tests: 168 passed | 168 tests: 168 passed | 0 | 0 |
+| regex-automata | `e6ad938198e6` | 1.100.1, `rustc-1.100.1-5` | 264 tests: 264 passed | 264 tests: 264 passed | 0 | 0 |
 | ryu | `f0b52bb194be` | 1.100.1, `rustc-1.100.1-5` | 47 tests: 46 passed, 1 skipped | 47 tests: 46 passed, 1 skipped | 0 | 0 |
+| safe_arch | `d45ee8c53c38` | 1.100.1, `rustc-1.100.1-5` | 262 tests: 262 passed | 7 tests: 7 passed | 255: 255 not rerun on both sides (5 and 0 of 5) | 0 |
 | sha2 | `9efc7ca3478f` | 1.100.1, `rustc-1.100.1-5` | 14 tests: 14 passed | 14 tests: 14 passed | 0 | 0 |
-
-Not finished, not run yet: regex-automata, wide, safe_arch, glam.
+| wide | `af1f0e869cbd` | 1.100.1, `rustc-1.100.1-5` | 211 tests: 211 passed | 211 tests: 192 passed, 19 killed by a signal | 19: 19 differs every time | 2 |
 
 <!-- /results -->
 
 ## Each difference, explained
 
 Each is a test whose result differed in 5 reruns on each side, unless it says otherwise. **No wrong answer so far:**
-every differing test that was run without its limit, or with more stack, gives the same answer as on LLVM. There are
-three causes.
+every differing test that was run without its limit, or with more stack, gives the same answer as on LLVM, and the
+tests that abort stop before they answer. There are five causes.
+
+- **A missing instruction aborts the program** ([#56](https://github.com/tinkworks/brrrlift/issues/56)). The backend
+  lacks `_mm_min_pd` and `_mm_max_pd` (`llvm.x86.sse2.min.pd`, `max.pd`), which `wide`'s `f64x2` uses with SSE2 alone,
+  so on every x86_64 host: 19 of its 211 tests abort, every time. A program of three lines that calls either aborts.
+- **`cfg(target_feature)` is only the SSE2 baseline** ([#57](https://github.com/tinkworks/brrrlift/issues/57)). Given
+  rustc directly, the backend reports `fxsr`, `sse`, `sse2` and `x87`, whatever `-Ctarget-cpu` or `-Ctarget-feature`
+  says (LLVM: 32 with `-Ctarget-cpu=native`). safe_arch builds with `-Ctarget-cpu=native` and puts its tests behind
+  `#[cfg(target_feature = …)]`: LLVM built and passed 262, Cranelift built 7. The 255 count as differences ("missing"
+  on Cranelift, so not rerun there); none failed, which is what makes it easy to miss.
 
 - **Packages that a profile optimizes are much slower** ([#15](https://github.com/tinkworks/brrrlift/issues/15), item
   1). brrrlift compiles them with Cranelift too, whose `opt-level = 3` doesn't vectorize. rok asks for `opt-level = 3`
@@ -92,12 +102,29 @@ Not counted: tests that failed or timed out on LLVM too in the reruns ("flaky on
 nagz's `a_flat_file_is_checked_however_long_it_is` (29.6–30 s on LLVM), and three rok tests that timed out on one side
 in the first run (two on LLVM, one on Cranelift) and passed 5 of 5 on both in the reruns.
 
+## What the tests don't reach
+
+The backend compiles a trap, and the text `llvm.<name> is not yet supported.`, in place of each intrinsic it lacks, and
+the program aborts only if it gets there. In every test binary and every crate's `.rlib` of the Cranelift builds
+(`scripts/corpus.sh intrinsics`), there are three such names:
+
+| Name | Where | Reached by a test |
+| --- | --- | --- |
+| `llvm.x86.sse2.min.pd`, `llvm.x86.sse2.max.pd` | wide's test binary (`f64x2` `min`, `max` and what uses them) | yes, 19 tests abort ([#56](https://github.com/tinkworks/brrrlift/issues/56)) |
+| `llvm.x86.rdtscp` | safe_arch's library (`read_timestamp_counter_p`) | no |
+
+None in the 32 tinkworks repositories, their dependencies included. The scan was checked on a fixture: a dependency
+with `_mm_round_ps` that nothing calls is named (`llvm.x86.sse41.round.ps`). It sees only what Cranelift compiles, and
+code behind `cfg(target_feature = "avx2")` and the like is never compiled under it
+([#57](https://github.com/tinkworks/brrrlift/issues/57)).
+
 ## How
 
 `scripts/corpus.sh run [NAME...]`, with the repositories in `scripts/corpus.txt` (each at a pinned commit) and the
 crates in `scripts/corpus-crates.txt` (each at a release tag, `CORPUS_LIST=scripts/corpus-crates.txt`). For each:
 
-1. A shallow fetch of the commit, and the toolchain the repository pins (`rust-toolchain.toml`), or 1.100.1 for a crate.
+1. A shallow fetch of the commit and its submodules, and the toolchain the repository pins (`rust-toolchain.toml`), or
+   1.100.1 for a crate.
 2. `cargo nextest run --workspace --no-fail-fast --retries 0` on LLVM, then the same under `brrrlift cargo --tag
    rustc-<version>-5` (build 5, the first with patch 0002; `brrrlift build` where a toolchain has no release), each in
    its own target directory. Each test's result is read from nextest's status lines (`PASS`, `FAIL`, `SIGABRT`,
@@ -113,7 +140,7 @@ crates in `scripts/corpus-crates.txt` (each at a release tag, `CORPUS_LIST=scrip
    finished, unless its commit, toolchain or backend build changed. One that can't be fetched or built goes to
    `corpus-out/.failed/<name>` with its logs and is never read as a result.
 
-`scripts/corpus.sh report` prints the table below from the results, `scripts/corpus.sh intrinsics` the unsupported
+`scripts/corpus.sh report` prints the tables above from the results, `scripts/corpus.sh intrinsics` the unsupported
 names by repository and crate. A new toolchain in `toolchains.txt`: move the commits in the list and run it again;
 `CORPUS_BACKEND_BUILD` names another backend build.
 
