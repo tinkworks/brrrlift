@@ -6,3 +6,7 @@ locale = "en-us"
 mek = "mek"
 # Windows' structured exception handling.
 SEH = "SEH"
+
+[files]
+# Measurement records: crate names and hashes as the builds printed them, not prose.
+extend-exclude = ["docs/memory-runs/"]

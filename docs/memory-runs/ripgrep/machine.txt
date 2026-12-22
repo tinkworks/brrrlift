@@ -1,0 +1,7 @@
+since: 2026-12-22T12:43:34Z
+host: Linux 6.1.189 x86_64
+cpus: 4
+model: Intel(R) Xeon(R) Processor @ 2.20GHz
+MemTotal: 4033832 kB
+SwapTotal: 0 kB
+rustc 1.100.1 (20ddd0171 2026-11-25)
