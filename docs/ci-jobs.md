@@ -199,7 +199,7 @@ macOS, Windows and arm64 were not run. Doc tests are compiled by rustdoc and not
 | | Measured | Where |
 | --- | --- | --- |
 | Building the CLI | 14.3 s (`cargo build --release --locked`, warm registry) | this VM, measured before the CLI's first release (v0.1.0, 2026-12-21); a job can now install the release instead (`RELEASING.md`) |
-| `brrrlift install` | 0.9 to 2.1 s, 15.9 MB (6 runs, 2 toolchains: 1.94, 0.92, 0.97, 2.06, 1.09, 0.95 s) | this VM, from this repository's GitHub releases. Every backend published so far is without patch 0002; the first with it is the first build `Backends` publishes after this change merges |
+| `brrrlift install` | 0.9 to 2.1 s, 15.9 MB (6 runs, 2 toolchains: 1.94, 0.92, 0.97, 2.06, 1.09, 0.95 s) | this VM, from this repository's GitHub releases. Builds `-5` of 1.99.1 and 1.100.1 (2026-12-22) are the first with patch 0002 |
 | Building the backend instead | 159 s (1.99.1), 161 s (1.100.1), of which `cargo build` 2 min 18 s and 2 min 20 s | this VM, `brrrlift build`, which also adds `rustc-dev` |
 | The second target directory | simee desktop 2464 to 3548 MB (+44%), simee workspace 2907 to 6416 MB (+121%), pgmig 946 to 1433 MB (+51%), spectra 3910 to 9289 MB (+138%), tot 169 to 209 MB (+24%) | Cranelift's against LLVM's, after the same build. It is a separate directory (`target/brrrlift`), so a job that caches both keeps both: 2.2 to 3.4 times the LLVM entry alone |
 | Cache key | the backend file (`~/.cache/brrrlift`, 16 MB) and `target/brrrlift` need their own entries, keyed with the toolchain and the backend's release tag | |
@@ -211,7 +211,7 @@ are for x86_64 Linux):
 
 ```yaml
 - run: cargo install --locked brrrlift --version <version>   # or `cargo binstall`, `RELEASING.md`
-- run: brrrlift install --tag <tag>   # pin the first backend release built with patch 0002, for the toolchain in rust-toolchain.toml
+- run: brrrlift install --tag <tag>   # `rustc-<version>-5` or later (patch 0002), for the toolchain in rust-toolchain.toml
 - run: brrrlift cargo <the job's cargo command>
 ```
 
