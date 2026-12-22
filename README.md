@@ -65,7 +65,7 @@ $ readelf -p .comment target/brrrlift/debug/simee | grep cranelift
 | Command | |
 | --- | --- |
 | `brrrlift build [--toolchain T] [--out DIR]` | fetches only `compiler/rustc_codegen_cranelift` at the compiler's commit (about 10 MB, a second), applies `patches/`, adds `rustc-dev` and `llvm-tools`, builds it (with `unwinding` on Linux), compiles and runs a smoke program (which catches a panic where it unwinds), installs it. `--out` also writes the release asset and its `SHA256SUMS` line |
-| `brrrlift install [--toolchain T] [--tag TAG]` | downloads the newest build for the toolchain from this repository's releases (or `TAG`, such as `rustc-1.100.1-2`), checks the SHA-256, installs it |
+| `brrrlift install [--toolchain T] [--tag TAG]` | downloads the newest build for the toolchain from this repository's releases (or `TAG`, such as `rustc-1.100.1-5`), checks the SHA-256, installs it |
 | `brrrlift path [--tag TAG]` | the installed backend for this directory's compiler: the newest build installed, or `TAG` |
 | `brrrlift env [--tag TAG]` | the `NAME=value` environment that makes cargo use it, for CI and other tools |
 | `brrrlift cargo [--tag TAG] ARGS...` | runs cargo with that environment |
@@ -124,7 +124,7 @@ prints the tag and the files, and creates nothing.
 Name the tag, and the SHA-256 of the file for each host, from that release's `SHA256SUMS`:
 
 ```bash
-tag=rustc-1.100.1-2
+tag=rustc-1.100.1-5
 curl -fsSL "https://github.com/tinkworks/brrrlift/releases/download/$tag/SHA256SUMS"
 # <sha256>  librustc_codegen_cranelift-x86_64-unknown-linux-gnu.so
 url=https://github.com/tinkworks/brrrlift/releases/download/$tag/librustc_codegen_cranelift-x86_64-unknown-linux-gnu.so
@@ -132,7 +132,8 @@ curl -fsSL -o backend.so "$url" && echo "<sha256>  backend.so" | sha256sum -c -
 brrrlift install --tag "$tag"    # or let brrrlift fetch and check it, then `brrrlift cargo --tag "$tag" ...`
 ```
 
-Pin a tag `-2` or later, never "the newest": a pin that follows `rustc-<version>` alone gets build 1, which can still be replaced as above.
+Pin a tag `-2` or later, for 1.99.1 and 1.100.1 `-5` or later, never "the newest". Their builds `-2` to `-4` can't be replaced either, but lack the x86 patch (0002), so a program that uses
+one of its instructions stops, or gets a wrong `min` or `max` for NaN and zeros; a pin that follows `rustc-<version>` alone gets build 1, which can still be replaced as above.
 
 ### Immutable releases (the owner's step)
 
