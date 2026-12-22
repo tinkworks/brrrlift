@@ -168,7 +168,7 @@ curl -fsSL -o backend.so "$url" && echo "<sha256>  backend.so" | sha256sum -c -
 brrrlift install --tag "$tag"    # or let brrrlift fetch and check it, then `brrrlift cargo --tag "$tag" ...`
 ```
 
-Pin a tag `-2` or later, for 1.99.1 and 1.100.1 `-5` or later (on Apple silicon `-7`, the first that catches panics), never "the newest". Their builds `-2` to `-4` can't be replaced either, but lack the x86 patch (0002), so a program that uses
+Pin a tag `-2` or later, for 1.99.1 and 1.100.1 `-5` or later (on Apple silicon `-8`: `-7` is the first that catches panics, `-8` the first with right backtraces), never "the newest". Their builds `-2` to `-4` can't be replaced either, but lack the x86 patch (0002), so a program that uses
 one of its instructions stops, or gets a wrong `min` or `max` for NaN and zeros; a pin that follows `rustc-<version>` alone gets build 1, which can still be replaced as above.
 
 ### Immutable releases (the owner's step)
@@ -196,9 +196,9 @@ releases need. Releases that exist now were published before the setting, so the
   test in a 1.5 MiB thread overflows. A larger stack (`RUST_MIN_STACK`, or `Builder::stack_size`) is the fix.
 - On Apple silicon `scripts/check-panics.sh` compares a program that catches panics in some 30 ways with LLVM's, and
   runs for each Mac backend before it is published. A panic can't start in or cross inline assembly (upstream's limit).
-- brrrlift carries four patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
-  form Apple's linker takes (0004). One, a call's line in a backtrace (0003), is under "Inline asm, backtraces and
-  debuggers" below. Two are for x86: the 256- and 512-bit `pclmulqdq` intrinsics,
+- brrrlift carries five patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
+  form Apple's linker takes (0004). Two, a call's line in a backtrace (0003) and debug info on macOS (0005), are under
+  "Inline asm, backtraces and debuggers" below. Two are for x86: the 256- and 512-bit `pclmulqdq` intrinsics,
   without which crc32fast (png, zip) aborted on a host with VPCLMULQDQ, and 24 more x86 intrinsics (the shifts by a
   count in a register, `rcp`, `rsqrt` and the 256-bit `min`, `max`, `cvt.ps2dq` and `vcvtps2ph`), without which
   a desktop app's tests aborted in `_mm_srl_epi32`. The latter (0002) makes upstream's 128-bit `min` and `max` return
@@ -212,7 +212,7 @@ releases need. Releases that exist now were published before the setting, so the
   first backtrace of a process reads all of it (spectra's 30 ms deadline, `docs/ci-jobs.md`). `RUST_BACKTRACE=0` is the fix.
 - **Inline asm, backtraces and debuggers**: `Backends` tests them against LLVM for 1.99.1 and 1.100.1 on each host it
   builds: x86_64 Linux, aarch64 Linux and Apple silicon macOS (first run 2026-12-22). gdb is tested on x86_64 Linux
-  only; lldb is not tested.
+  only, lldb on macOS only.
   - `asm!` gives LLVM's results with inputs, outputs, `inout` and `lateout`, fixed and scratch registers,
     `clobber_abi("C")`, `options(pure, nomem, nostack, preserves_flags, readonly, att_syntax)` (`att_syntax` on x86_64
     only) and `const` operands, at opt-level 0 and 3, and so do `global_asm!` and naked functions, on all three hosts
@@ -226,12 +226,21 @@ releases need. Releases that exist now were published before the setting, so the
     expression starts on, so `.collect()` at the end of a chain got the chain's first line, and a method call its
     receiver's column ([#35](https://github.com/tinkworks/brrrlift/issues/35)). Builds up to `-5` of 1.99.1 and
     1.100.1 lack it.
-  - **On macOS, backtraces of your code are wrong**: with cargo's debuginfo setting there (`split-debuginfo =
-    "unpacked"`) frames name the wrong functions, files and lines, and with a dSYM no file or line
-    ([#39](https://github.com/tinkworks/brrrlift/issues/39)); seen in `Backends` only, not on a Mac by hand.
+  - On macOS the same holds with patch 0005, in one and in 16 codegen units, with cargo's debuginfo setting there
+    (`split-debuginfo = "unpacked"`) and with a dSYM (`"packed"`). With `"off"`, as on LLVM, functions
+    compiled with the program's own crate have names and no lines; those in a dependency's `.rlib` keep their lines.
+    Builds up to `-7` of 1.99.1 and 1.100.1 lack the patch: their backtraces name wrong functions and
+    lines, or none ([#39](https://github.com/tinkworks/brrrlift/issues/39)). Where rustc itself has inlined a call
+    (some of std's in dev builds, more in optimized ones), the backend's debug info doesn't say so: LLVM shows a frame
+    for each function, the backend one, with the outer function's name and the inlined function's line.
+  - lldb breaks on a line, steps over and into calls, `finish`es with the returned value and walks the stack as on LLVM,
+    with `"unpacked"` and `"packed"` (`patches/checks/lldb.sh`). It prints statics that are numbers, `bool`s, `char`s, or
+arrays or tuples of those; a struct or an enum (so an atomic or an `Option` too) shows as raw bytes, and a `&str` or
+a slice as a bare pointer, where LLVM's show their fields. Stepping past a function's closing
+    brace can take one `next` more than on LLVM.
   - gdb breaks on a line, steps over and into calls, `finish`es with the returned value and walks the stack as on LLVM
-    (`patches/checks/debugger.sh`). It shows no arguments and no local variables: the backend writes no debuginfo for
-    them ([#36](https://github.com/tinkworks/brrrlift/issues/36)).
+    (`patches/checks/debugger.sh`). Neither debugger shows arguments or local variables: the backend writes no
+    debuginfo for them ([#36](https://github.com/tinkworks/brrrlift/issues/36)).
 - `opt-level` overrides do less: Cranelift's optimizer is not LLVM's.
 - Windows hosts: the names are there, the build has not been run.
 - Keep shipped artifacts on LLVM.
