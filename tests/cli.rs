@@ -41,8 +41,10 @@ mod unix {
             script(&dir.join("rustc"), &rustc);
             script(
                 &dir.join("cargo"),
-                "#!/bin/sh\necho \"WRAPPER=$RUSTC_WRAPPER BACKEND=$BRRRLIFT_BACKEND TARGET=$CARGO_TARGET_DIR ARGS=$*\"\nexit 3\n",
+                "#!/bin/sh\necho \"JOBS=$CARGO_BUILD_JOBS WRAPPER=$RUSTC_WRAPPER BACKEND=$BRRRLIFT_BACKEND TARGET=$CARGO_TARGET_DIR ARGS=$*\"\nexit 3\n",
             );
+            fake_cgroup(&dir.join("sys"), 3 << 30);
+            fs::create_dir_all(dir.join("cargo-home")).unwrap();
             Self { dir }
         }
 
@@ -58,7 +60,12 @@ mod unix {
                 .env("CARGO", self.dir.join("cargo"))
                 .env("BRRRLIFT_HOME", self.dir.join("home"))
                 .env("BRRRLIFT_RELEASES", format!("file://{}", self.dir.join("releases").display()))
+                .env("BRRRLIFT_TEST_SYSROOT", self.dir.join("sys"))
+                .env("CARGO_HOME", self.dir.join("cargo-home"))
+                .current_dir(&self.dir)
                 .env_remove("CARGO_TARGET_DIR")
+                .env_remove("CARGO_BUILD_JOBS")
+                .env_remove("BRRRLIFT_MEMORY_BUDGET")
                 .env_remove("RUSTC_WRAPPER")
                 .env_remove("BRRRLIFT_BACKEND")
                 .output()
@@ -84,6 +91,26 @@ mod unix {
 
         fn installed(&self) -> PathBuf {
             self.installed_from("rustc-1.99.1")
+        }
+    }
+
+    /// Pretend `/proc` and `/sys` under `root`: a cgroup v2 `job` under a parent `ci` whose memory.max is `limit`,
+    /// nothing in use, a machine with 64 GiB available.
+    fn fake_cgroup(root: &Path, limit: u64) {
+        let files = [
+            ("proc/self/cgroup", "0::/ci/job\n".to_owned()),
+            ("proc/self/mountinfo", "30 23 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n".to_owned()),
+            ("proc/meminfo", "MemTotal: 134217728 kB\nMemAvailable: 67108864 kB\n".to_owned()),
+            ("sys/fs/cgroup/ci/memory.max", format!("{limit}\n")),
+            ("sys/fs/cgroup/ci/memory.current", "0\n".to_owned()),
+            ("sys/fs/cgroup/ci/memory.stat", "anon 0\ninactive_file 0\n".to_owned()),
+            ("sys/fs/cgroup/ci/job/memory.max", "max\n".to_owned()),
+            ("sys/fs/cgroup/ci/job/memory.events", "oom 0\noom_kill 0\n".to_owned()),
+        ];
+        for (path, text) in files {
+            let p = root.join(path);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
         }
     }
 
@@ -128,6 +155,7 @@ mod unix {
         let env = text(&w.run(&["env"]).stdout);
         assert!(env.contains(&format!("BRRRLIFT_BACKEND={}", w.installed().display())), "{env}");
         assert!(env.contains("CARGO_TARGET_DIR=target/brrrlift"), "{env}");
+        assert!(env.contains(&format!("BRRRLIFT_LEDGER={}", w.dir.join("target/brrrlift/.brrrlift-ledger").display())), "{env}");
 
         // cargo's own exit code comes back.
         let out = w.run(&["cargo", "build", "--release"]);
@@ -267,6 +295,231 @@ mod unix {
             .unwrap();
         assert!(out.status.success(), "{}", text(&out.stderr));
         assert_eq!(text(&out.stdout).trim(), "BOOTSTRAP=1 ARGS=--crate-name x lib.rs -Zcodegen-backend=/b/lib.so");
+    }
+
+    /// `brrrlift` as cargo's `RUSTC_WRAPPER` for a compile of crate `x`, with the ledger under `w` and pretend
+    /// cgroups under `w/sys`.
+    fn wrapper(w: &World, rustc: &str) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_brrrlift"));
+        c.arg(w.dir.join(rustc))
+            .args(["--crate-name", "x", "-C", "extra-filename=-0f0f", "lib.rs"])
+            .env("BRRRLIFT_BACKEND", "/b/lib.so")
+            .env("BRRRLIFT_LEDGER", w.dir.join("ledger"))
+            .env("BRRRLIFT_TEST_SYSROOT", w.dir.join("sys"))
+            .env("DIR", &w.dir)
+            .env_remove("BRRRLIFT_INNER_WRAPPER")
+            .env_remove("BRRRLIFT_MEMORY_BUDGET");
+        c
+    }
+
+    /// A fake rustc that counts its runs in `runs`; the first `$KILLS` runs are killed with SIGKILL, and with `$OOM`
+    /// the pretend cgroup counts each as an out-of-memory kill. `$FAIL` makes it fail as a compile error does.
+    const COUNTING_RUSTC: &str = "#!/bin/sh\nn=$(cat \"$DIR/runs\" 2>/dev/null || echo 0); n=$((n+1)); echo $n > \"$DIR/runs\"\n\
+        [ -n \"$FAIL\" ] && exit 1\n\
+        if [ \"$n\" -le \"${KILLS:-0}\" ]; then\n\
+          [ -n \"$OOM\" ] && printf 'oom 0\\noom_kill %s\\n' \"$n\" > \"$DIR/sys/sys/fs/cgroup/ci/job/memory.events\"\n\
+          kill -9 $$\n\
+        fi\necho built\n";
+
+    fn runs(w: &World) -> String {
+        fs::read_to_string(w.dir.join("runs")).unwrap_or_default().trim().to_owned()
+    }
+
+    #[test]
+    fn a_rustc_killed_for_lack_of_memory_runs_again_alone_once() {
+        let w = World::new("oom_retry", "1.99.1");
+        script(&w.dir.join("counting"), COUNTING_RUSTC);
+        let out = wrapper(&w, "counting").env("KILLS", "1").env("OOM", "1").output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(runs(&w), "2");
+        assert_eq!(text(&out.stdout).trim(), "built");
+        assert!(text(&out.stderr).contains("brrrlift: x was killed for lack of memory: running it again, alone"), "{}", text(&out.stderr));
+        // What it took is its estimate next time, and its place in the ledger is gone.
+        let peak: u64 = fs::read_to_string(w.dir.join("ledger/peak/x-0f0f")).unwrap().trim().parse().unwrap();
+        assert!(peak > 0);
+        assert_eq!(fs::read_dir(w.dir.join("ledger/run")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn its_lines_go_to_cargos_own_stderr_when_that_is_a_pipe_so_cargo_doesnt_replay_them() {
+        use std::io::Read as _;
+        let w = World::new("cargo_stderr", "1.99.1");
+        script(&w.dir.join("counting"), COUNTING_RUSTC);
+        // This test is the wrapper's parent, as cargo is: its pretend stderr is a FIFO, held open to read.
+        let fd = w.dir.join(format!("sys/proc/{}/fd", std::process::id()));
+        fs::create_dir_all(&fd).unwrap();
+        assert!(Command::new("mkfifo").arg(fd.join("2")).status().unwrap().success());
+        let mut pipe = fs::OpenOptions::new().read(true).write(true).open(fd.join("2")).unwrap();
+        let out = wrapper(&w, "counting").env("KILLS", "1").env("OOM", "1").output().unwrap();
+        assert!(out.status.success());
+        // Not through the wrapper's stderr, which cargo reads, stores and replays.
+        assert_eq!(text(&out.stderr), "");
+        let mut buf = [0; 200];
+        let n = pipe.read(&mut buf).unwrap();
+        assert_eq!(text(&buf[..n]), "brrrlift: x was killed for lack of memory: running it again, alone\n");
+    }
+
+    #[test]
+    fn with_nobody_reading_cargos_stderr_the_line_goes_through_cargo_and_nothing_waits() {
+        let w = World::new("cargo_stderr_gone", "1.99.1");
+        script(&w.dir.join("counting"), COUNTING_RUSTC);
+        let fd = w.dir.join(format!("sys/proc/{}/fd", std::process::id()));
+        fs::create_dir_all(&fd).unwrap();
+        assert!(Command::new("mkfifo").arg(fd.join("2")).status().unwrap().success());
+        let out = wrapper(&w, "counting").env("KILLS", "1").env("OOM", "1").output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(text(&out.stderr), "brrrlift: x was killed for lack of memory: running it again, alone\n");
+    }
+
+    #[test]
+    fn a_rustc_killed_for_lack_of_memory_twice_fails_the_build() {
+        let w = World::new("oom_twice", "1.99.1");
+        script(&w.dir.join("counting"), COUNTING_RUSTC);
+        let out = wrapper(&w, "counting").env("KILLS", "2").env("OOM", "1").output().unwrap();
+        assert_eq!(out.status.code(), Some(137), "{}", text(&out.stderr));
+        assert_eq!(runs(&w), "2");
+        assert!(text(&out.stderr).contains("x was killed for lack of memory again, running alone"), "{}", text(&out.stderr));
+        // A failed compile leaves the raised estimate: next time it runs alone from the start.
+        // The budget: the pretend 3 GiB limit less a tenth.
+        let budget = (3u64 << 30) - (3u64 << 30) / 100 * 10;
+        assert_eq!(fs::read_to_string(w.dir.join("ledger/peak/x-0f0f")).unwrap().trim(), budget.to_string());
+    }
+
+    #[test]
+    fn any_other_failure_is_never_run_again() {
+        let w = World::new("no_retry", "1.99.1");
+        script(&w.dir.join("counting"), COUNTING_RUSTC);
+        // Killed, but not for memory: the cgroup counted no kill.
+        let out = wrapper(&w, "counting").env("KILLS", "1").output().unwrap();
+        assert_eq!(out.status.code(), Some(137));
+        assert_eq!(runs(&w), "1");
+        fs::remove_file(w.dir.join("runs")).unwrap();
+        let out = wrapper(&w, "counting").env("FAIL", "1").output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(runs(&w), "1");
+        assert_eq!(text(&out.stderr), "");
+        // Nothing is recorded for a compile that didn't finish.
+        assert!(!w.dir.join("ledger/peak/x-0f0f").exists());
+    }
+
+    /// A fake rustc that prints `started`, then runs until the file `release` is there, then leaves `done-<pid>`.
+    const HOLDING_RUSTC: &str = "#!/bin/sh\necho started\nwhile [ ! -e \"$DIR/release\" ]; do sleep 0.05; done\ntouch \"$DIR/done\"\n";
+    /// A fake rustc that says whether the holding one had finished when it ran.
+    const AFTER_RUSTC: &str = "#!/bin/sh\nif [ -e \"$DIR/done\" ]; then echo after; else echo before; fi\n";
+
+    #[test]
+    fn a_rustc_that_does_not_fit_waits_says_so_and_runs_when_the_other_ends() {
+        use std::io::{BufRead as _, BufReader};
+        use std::process::Stdio;
+        let w = World::new("wait", "1.99.1");
+        script(&w.dir.join("holding"), HOLDING_RUSTC);
+        script(&w.dir.join("after"), AFTER_RUSTC);
+        // 2 GiB less a tenth is free: one rustc at the default 1 GiB fits, two don't.
+        fake_cgroup(&w.dir.join("sys"), 2 << 30);
+        let mut first = wrapper(&w, "holding").stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(first.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "started");
+        let mut second = wrapper(&w, "after").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut err = BufReader::new(second.stderr.take().unwrap());
+        line.clear();
+        err.read_line(&mut line).unwrap();
+        assert!(line.starts_with("brrrlift: holding x: it needs 1.0 GiB, 0.8 GiB free, 1 rustcs running"), "{line}");
+        fs::write(w.dir.join("release"), "").unwrap();
+        assert!(first.wait().unwrap().success());
+        let out = second.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(text(&out.stdout).trim(), "after");
+    }
+
+    #[test]
+    fn a_killed_wrappers_place_is_freed_and_its_pid_is_not_trusted() {
+        use std::io::{BufRead as _, BufReader};
+        use std::process::Stdio;
+        let w = World::new("killed_wrapper", "1.99.1");
+        script(&w.dir.join("holding"), HOLDING_RUSTC);
+        script(&w.dir.join("after"), AFTER_RUSTC);
+        let mut first = wrapper(&w, "holding").stdout(Stdio::piped()).spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(first.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        // The wrapper is killed and its rustc runs on: the entry stays, with nobody holding its lock.
+        first.kill().unwrap();
+        first.wait().unwrap();
+        let left: Vec<_> = fs::read_dir(w.dir.join("ledger/run")).unwrap().collect();
+        assert_eq!(left.len(), 1);
+        // Even naming a PID that is alive (this test's), it is taken for what it is: left behind.
+        let left = left[0].as_ref().unwrap().path();
+        fs::write(&left, format!("running shared {} {} x\n", 2u64 << 30, std::process::id())).unwrap();
+        let out = wrapper(&w, "after").output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(text(&out.stderr), "");
+        assert_eq!(text(&out.stdout).trim(), "before");
+        assert!(!left.exists());
+        fs::write(w.dir.join("release"), "").unwrap();
+    }
+
+    #[test]
+    fn a_ledger_that_cant_be_used_runs_rustc_without_admission_and_says_so() {
+        let w = World::new("bad_ledger", "1.99.1");
+        script(&w.dir.join("counting"), COUNTING_RUSTC);
+        fs::create_dir_all(w.dir.join("ledger")).unwrap();
+        fs::write(w.dir.join("ledger/run"), "not a directory").unwrap();
+        let out = wrapper(&w, "counting").output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(text(&out.stdout).trim(), "built");
+        assert!(text(&out.stderr).contains("ledger/run is not a directory: x runs without waiting for memory"), "{}", text(&out.stderr));
+    }
+
+    #[test]
+    fn limits_prints_what_it_read_and_fails_when_it_couldnt() {
+        let w = World::new("limits", "1.99.1");
+        let out = w.run(&["limits"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let said = text(&out.stdout);
+        assert!(said.contains("memory.max: 3.0 GiB at /sys/fs/cgroup/ci, 0.0 GiB in use\n"), "{said}");
+        assert!(said.contains("budget: 2.7 GiB free now"), "{said}");
+        assert!(said.contains("jobs: 2 (1.0 GiB a job"), "{said}");
+        fs::remove_file(w.dir.join("sys/proc/meminfo")).unwrap();
+        fs::write(w.dir.join("sys/sys/fs/cgroup/ci/memory.max"), "lots").unwrap();
+        let out = w.run(&["limits"]);
+        assert_eq!(out.status.code(), Some(3));
+        assert!(text(&out.stdout).contains("problem: can't read /proc/meminfo"), "{}", text(&out.stdout));
+        assert!(text(&out.stdout).contains("jobs: 1"), "{}", text(&out.stdout));
+    }
+
+    #[test]
+    fn the_job_count_fits_the_memory_unless_the_caller_set_it() {
+        let w = World::new("jobs", "1.99.1");
+        let bytes = b"not really a backend";
+        w.release(bytes, &sha256(bytes));
+        assert!(w.run(&["install"]).status.success());
+        // 1.5 GiB less a tenth: one job of 1 GiB.
+        fake_cgroup(&w.dir.join("sys"), 3 << 29);
+        assert!(text(&w.run(&["env"]).stdout).contains("CARGO_BUILD_JOBS=1\n"));
+        assert!(text(&w.run(&["cargo", "build"]).stdout).starts_with("JOBS=1 "));
+        // `-j` on the command line is the caller's; cargo would take it over the variable anyway.
+        assert!(text(&w.run(&["cargo", "build", "-j", "8"]).stdout).starts_with("JOBS= "));
+        // So is `jobs` in a cargo config, which the variable would override.
+        fs::create_dir_all(w.dir.join(".cargo")).unwrap();
+        fs::write(w.dir.join(".cargo/config.toml"), "[build]\njobs = 8\n").unwrap();
+        assert!(!text(&w.run(&["env"]).stdout).contains("CARGO_BUILD_JOBS"));
+        assert!(text(&w.run(&["cargo", "build"]).stdout).starts_with("JOBS= "));
+        fs::remove_file(w.dir.join(".cargo/config.toml")).unwrap();
+        fs::write(w.dir.join("cargo-home/config.toml"), "build.jobs = 8\n").unwrap();
+        assert!(!text(&w.run(&["env"]).stdout).contains("CARGO_BUILD_JOBS"));
+        fs::remove_file(w.dir.join("cargo-home/config.toml")).unwrap();
+        // A budget given sizes it: 64 GiB is 64 jobs, so as many as there are CPUs.
+        let out = Command::new(env!("CARGO_BIN_EXE_brrrlift"))
+            .arg("limits")
+            .env("BRRRLIFT_TEST_SYSROOT", w.dir.join("sys"))
+            .env("BRRRLIFT_MEMORY_BUDGET", "64G")
+            .output()
+            .unwrap();
+        let cpus = std::thread::available_parallelism().unwrap().get();
+        assert!(text(&out.stdout).contains(&format!("jobs: {cpus} ")), "{}", text(&out.stdout));
+        let out = Command::new(env!("CARGO_BIN_EXE_brrrlift")).arg("limits").env("BRRRLIFT_MEMORY_BUDGET", "lots").output().unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert!(text(&out.stdout).contains("BRRRLIFT_MEMORY_BUDGET=lots is not a size"), "{}", text(&out.stdout));
     }
 
     /// The publish script against a fake `gh` that lists `existing` releases (`tag draft`) and logs every call.

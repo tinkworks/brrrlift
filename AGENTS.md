@@ -23,10 +23,17 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
   and is only ever loaded into that compiler.
 - `src/main.rs`: the commands, and the `RUSTC_WRAPPER` mode (cargo runs `brrrlift <rustc> <args>`).
   Must not break: `RUSTC_BOOTSTRAP` goes to rustc only, never to cargo or build scripts.
+- `src/limits.rs`: what a build may use: the memory and CPU limits of the process's cgroup (v2 and v1, every parent)
+  and the machine, the budget and the job count. Must not break: a limit that can't be read is said, never taken for
+  "no limit".
+- `src/ledger.rs`: admission in the wrapper: a rustc waits until what it needed last time fits. Must not break: a
+  rustc always starts when none runs, and a wrapper that is gone (killed) never holds a place.
 - `src/patches.rs`, `patches/`: what brrrlift changes in upstream's source, each until upstream has it. A patch
   that is in the source already is skipped; one that neither applies nor is there fails the build.
 - `patches/checks/x86-intrinsics.rs`: runs each intrinsic a patch adds or changes, built with LLVM and with the backend; `Backends` compares
   the two outputs.
+- `docs/memory.md`, `scripts/measure-memory.py`, `scripts/gen-link-workspace.py`: peak memory, Cranelift against
+  LLVM, measured, and a generated workspace shaped like issue 31's build.
 - `docs/ci-jobs.md`, `scripts/measure-job.sh`: which CI jobs gain from Cranelift, measured, and the script that measures a job
   (`scripts/o0-only-wrapper.sh` is the experiment's wrapper).
 - `tests/cli.rs`: the binary against a fake rustc and cargo, releases from `file://`.

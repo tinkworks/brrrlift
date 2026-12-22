@@ -2,19 +2,24 @@
 //!
 //! The decisions are in `plan.rs`; this file runs rustc, rustup, git, cargo and curl.
 
+mod ledger;
+mod limits;
 mod patches;
 mod plan;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::io::Write as _;
+use std::fs::OpenOptions;
+use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, ExitStatus};
 use std::{env, fs};
 
 use clap::{Parser, Subcommand};
 use sha2::{Digest, Sha256};
 
+use crate::ledger::{Ledger, Unit};
+use crate::limits::{Limits, Sys};
 use crate::plan::Rustc;
 
 /// Where releases are downloaded from: `<base>/<tag>/<asset>`.
@@ -25,6 +30,8 @@ const CG_CLIF: &str = "compiler/rustc_codegen_cranelift";
 
 /// Exit code when there is no backend for this compiler: not installed, or no release has one.
 const NO_BACKEND: u8 = 2;
+/// Exit code of `brrrlift limits` when a limit couldn't be read.
+const UNREAD_LIMIT: u8 = 3;
 
 #[derive(Parser)]
 #[command(name = "brrrlift", version, about)]
@@ -82,6 +89,9 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         args: Vec<OsString>,
     },
+    /// Prints the memory and CPU limits read here, where from, and the budget and job count they give. Exits 3 if one
+    /// couldn't be read.
+    Limits,
 }
 
 /// A failure, and the exit code it ends with.
@@ -125,7 +135,7 @@ fn run(cli: Cli) -> Result<(), Fail> {
             Ok(())
         }
         Cmd::Env { toolchain, tag } => {
-            for (name, value) in cargo_env(toolchain.as_deref(), tag.as_deref())? {
+            for (name, value) in cargo_env(toolchain.as_deref(), tag.as_deref(), &[])? {
                 println!("{name}={}", value.to_string_lossy());
             }
             Ok(())
@@ -133,7 +143,7 @@ fn run(cli: Cli) -> Result<(), Fail> {
         Cmd::Cargo { toolchain, tag, args } => {
             let status = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
                 .args(&args)
-                .envs(cargo_env(toolchain.as_deref(), tag.as_deref())?)
+                .envs(cargo_env(toolchain.as_deref(), tag.as_deref(), &args)?)
                 .status()
                 .map_err(|e| format!("can't run cargo: {e}"))?;
             match status.code() {
@@ -141,13 +151,31 @@ fn run(cli: Cli) -> Result<(), Fail> {
                 code => Err(Fail(code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1), format!("cargo exited with {status}"))),
             }
         }
+        Cmd::Limits => {
+            let limits = Limits::read(&Sys::new());
+            print!("{}", limits.report());
+            let cwd = env::current_dir().map_err(|e| format!("can't read the current directory: {e}"))?;
+            if let Some(by) = limits::jobs_set_by(&[], &cwd) {
+                println!("CARGO_BUILD_JOBS: set by {by}, so brrrlift leaves it");
+            }
+            if limits.problems.is_empty() {
+                Ok(())
+            } else {
+                Err(Fail(UNREAD_LIMIT, format!("{} of the limits couldn't be read", limits.problems.len())))
+            }
+        }
     }
 }
 
-/// Runs rustc (or the wrapper that was set before brrrlift's, such as sccache) with the backend.
+/// Runs rustc (or the wrapper that was set before brrrlift's, such as sccache) with the backend. With a ledger
+/// (`BRRRLIFT_LEDGER`), a compile first waits until what it needed last time fits in the memory that is free, and one
+/// the kernel kills for lack of memory runs once more, alone.
 fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
     let args = plan::wrap_args(args, backend);
-    let mut command = match env::var_os("BRRRLIFT_INNER_WRAPPER").filter(|w| !w.is_empty()) {
+    let inner = env::var_os("BRRRLIFT_INNER_WRAPPER").filter(|w| !w.is_empty());
+    // Through an inner wrapper such as sccache, rustc may run in another process tree: its peak is not measured here.
+    let measured = inner.is_none();
+    let mut command = match inner {
         Some(inner) => {
             let mut c = Command::new(inner);
             c.arg(rustc);
@@ -157,17 +185,130 @@ fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
     };
     // `-Z` needs it, and only rustc gets it: cargo and build scripts still see a stable compiler.
     command.args(&args).env("RUSTC_BOOTSTRAP", "1");
-    match command.status() {
-        Ok(status) => ExitCode::from(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1)),
+    let sys = Sys::new();
+    let unit = Unit::from_args(&args);
+    let ledger = match (&unit, env::var_os("BRRRLIFT_LEDGER").filter(|l| !l.is_empty())) {
+        (Some(unit), Some(dir)) => {
+            Ledger::open(Path::new(&dir)).map_err(|e| say(&sys, &format!("{e}: {} runs without waiting for memory", unit.name))).ok()
+        }
+        _ => None,
+    };
+    let (Some(unit), Some(ledger)) = (unit, ledger) else {
+        return exit_code(run_rustc(&mut command, rustc, None));
+    };
+    let mut tell = |line: String| say(&sys, &line);
+    let (need, _) = ledger.estimate(&unit, &mut tell);
+    let mut ticket = match ledger.admit(&unit, need, false, &sys, &mut tell) {
+        Ok(t) => t,
         Err(e) => {
-            eprintln!("brrrlift: can't run {}: {e}", rustc.to_string_lossy());
-            ExitCode::FAILURE
+            tell(format!("{e}: {} runs without waiting for memory", unit.name));
+            return exit_code(run_rustc(&mut command, rustc, None));
+        }
+    };
+    let oom_file = limits::oom_file(&sys);
+    let oom_kills = || oom_file.as_deref().and_then(|f| limits::oom_kills(&sys, f));
+    let before = oom_kills();
+    let mut status = run_rustc(&mut command, rustc, Some((&mut ticket, &ledger)));
+    if killed_for_memory(status, before, oom_kills()) {
+        let budget = Limits::read(&sys).budget().unwrap_or(need).max(need);
+        if let Err(e) = ledger.record(&unit, budget) {
+            tell(format!("can't record {}'s estimate: {e}", unit.name));
+        }
+        tell(format!("{} was killed for lack of memory: running it again, alone", unit.name));
+        if let Err(e) = ledger.readmit_alone(&mut ticket, budget, &sys, &mut tell) {
+            tell(format!("{e}: {} can't run alone, so it isn't run again", unit.name));
+            ticket.finish();
+            return exit_code(status);
+        }
+        let before = oom_kills();
+        status = run_rustc(&mut command, rustc, Some((&mut ticket, &ledger)));
+        if killed_for_memory(status, before, oom_kills()) {
+            tell(format!("{} was killed for lack of memory again, running alone", unit.name));
         }
     }
+    if measured
+        && matches!(status, Ok(s) if s.success())
+        && let Some(peak) = children_peak()
+        && let Err(e) = ledger.record(&unit, peak)
+    {
+        tell(format!("can't record {}'s peak memory: {e}", unit.name));
+    }
+    ticket.finish();
+    exit_code(status)
 }
 
-/// The environment `brrrlift cargo` runs cargo with.
-fn cargo_env(toolchain: Option<&str>, tag: Option<&str>) -> Result<Vec<(&'static str, OsString)>, Fail> {
+/// Starts `command` and waits for it; the ticket, if any, notes its PID while it runs.
+fn run_rustc(command: &mut Command, rustc: &OsString, ticket: Option<(&mut ledger::Ticket, &Ledger)>) -> Result<ExitStatus, ()> {
+    let mut child = command.spawn().map_err(|e| eprintln!("brrrlift: can't run {}: {e}", rustc.to_string_lossy()))?;
+    if let Some((ticket, ledger)) = ticket {
+        ticket.started(ledger, child.id());
+    }
+    child.wait().map_err(|e| eprintln!("brrrlift: can't wait for {}: {e}", rustc.to_string_lossy()))
+}
+
+/// rustc's exit code; 128 plus the signal that killed it, as a shell says it.
+fn exit_code(status: Result<ExitStatus, ()>) -> ExitCode {
+    let Ok(status) = status else { return ExitCode::FAILURE };
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return ExitCode::from(u8::try_from(128 + signal).unwrap_or(1));
+    }
+    ExitCode::from(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1))
+}
+
+/// Whether the kernel killed it for lack of memory: SIGKILL, and the cgroup's `oom_kill` count went up meanwhile.
+/// Without a count to read (no memory cgroup, macOS) a kill is never taken for one.
+fn killed_for_memory(status: Result<ExitStatus, ()>, before: Option<u64>, after: Option<u64>) -> bool {
+    #[cfg(unix)]
+    let sigkill = matches!(status, Ok(s) if std::os::unix::process::ExitStatusExt::signal(&s) == Some(9));
+    #[cfg(not(unix))]
+    let sigkill = {
+        let _ = status;
+        false
+    };
+    sigkill && matches!((before, after), (Some(b), Some(a)) if a > b)
+}
+
+/// The largest resident memory of a child this process waited for, and of the children they waited for: the
+/// rustc, and the linker it ran.
+#[cfg(unix)]
+fn children_peak() -> Option<u64> {
+    let max = nix::sys::resource::getrusage(nix::sys::resource::UsageWho::RUSAGE_CHILDREN).ok()?.max_rss();
+    let max = u64::try_from(max).ok().filter(|m| *m > 0)?;
+    // Bytes on macOS, KiB elsewhere.
+    Some(if cfg!(target_os = "macos") { max } else { max * 1024 })
+}
+
+#[cfg(not(unix))]
+fn children_peak() -> Option<u64> {
+    None
+}
+
+/// A line for the user, `brrrlift: <line>`. cargo stores a rustc's stderr and replays it every time the crate is
+/// fresh, so on Linux the line goes to cargo's own stderr when that is a terminal or a pipe; else (macOS, or cargo's
+/// stderr is a file) through cargo, which shows it and replays it.
+fn say(sys: &Sys, line: &str) {
+    let line = format!("brrrlift: {line}\n");
+    #[cfg(unix)]
+    if sys.linux() {
+        use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
+        let cargo_stderr = sys.path(Path::new(&format!("/proc/{}/fd/2", std::os::unix::process::parent_id())));
+        let usable = fs::metadata(&cargo_stderr).is_ok_and(|m| m.file_type().is_fifo() || m.file_type().is_char_device());
+        // Non-blocking: a pipe whose reader is gone fails to open at once rather than waiting for one.
+        let open = OpenOptions::new().append(true).custom_flags(nix::libc::O_NONBLOCK).open(&cargo_stderr);
+        if usable && let Ok(mut f) = open {
+            // Over cargo's progress bar, on a terminal.
+            let clear = if f.is_terminal() { "\r\x1b[K" } else { "" };
+            if f.write_all(format!("{clear}{line}").as_bytes()).is_ok() {
+                return;
+            }
+        }
+    }
+    eprint!("{line}");
+}
+
+/// The environment `brrrlift cargo` runs cargo with; `args` are cargo's (none for `brrrlift env`).
+fn cargo_env(toolchain: Option<&str>, tag: Option<&str>, args: &[OsString]) -> Result<Vec<(&'static str, OsString)>, Fail> {
     let (_, backend) = installed(toolchain, tag)?;
     let me = env::current_exe().map_err(|e| format!("can't find brrrlift's own path: {e}"))?;
     let mut vars = vec![
@@ -176,8 +317,26 @@ fn cargo_env(toolchain: Option<&str>, tag: Option<&str>) -> Result<Vec<(&'static
         ("BRRRLIFT_INNER_WRAPPER", env::var_os("RUSTC_WRAPPER").unwrap_or_default()),
     ];
     // An LLVM build and a Cranelift build never share a target directory: switching would rebuild everything.
-    if env::var_os("CARGO_TARGET_DIR").is_none() {
-        vars.push(("CARGO_TARGET_DIR", OsString::from("target/brrrlift")));
+    let target = env::var_os("CARGO_TARGET_DIR").map_or_else(
+        || {
+            vars.push(("CARGO_TARGET_DIR", OsString::from("target/brrrlift")));
+            PathBuf::from("target/brrrlift")
+        },
+        PathBuf::from,
+    );
+    let cwd = env::current_dir().map_err(|e| format!("can't read the current directory: {e}"))?;
+    vars.push(("BRRRLIFT_LEDGER", cwd.join(target).join(".brrrlift-ledger").into_os_string()));
+    if limits::jobs_set_by(args, &cwd).is_none() {
+        let limits = Limits::read(&Sys::new());
+        for p in &limits.problems {
+            eprintln!("brrrlift: {p}");
+        }
+        let (jobs, cpus) = (limits.jobs(), limits.cpus());
+        if jobs < cpus {
+            let budget = limits.budget().map_or_else(|| "unknown memory".to_owned(), |b| format!("{} for the build", limits::gib(b)));
+            eprintln!("brrrlift: CARGO_BUILD_JOBS={jobs} of {cpus} CPUs: {budget}, {} a job", limits::gib(limits::PER_JOB));
+        }
+        vars.push(("CARGO_BUILD_JOBS", jobs.to_string().into()));
     }
     if let Some(t) = toolchain {
         vars.push(("RUSTUP_TOOLCHAIN", t.into()));
