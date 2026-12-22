@@ -31,6 +31,9 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
   backend and both; `Backends` compares what they print on macOS.
 - `patches/checks/backtrace.sh`, `debugger.sh`, `lldb.sh`: backtraces, gdb (Linux) and lldb (macOS) on programs built with
   LLVM and with the backend; `Backends` runs each where it applies.
+- `patches/checks/debug-types.sh`, `debug-types.rs`: 66 statics, covering every kind of type patch 0006 describes, printed in
+  gdb and lldb on LLVM's build and the backend's, and `llvm-dwarfdump --verify` on the backend's objects. Must not break:
+  a type the backend can't describe shows as its bytes, never as a wrong value.
 - `docs/ci-jobs.md`, `scripts/measure-job.sh`: which CI jobs gain from Cranelift, measured, and the script that measures a job
   (`scripts/o0-only-wrapper.sh` is the experiment's wrapper).
 - `tests/cli.rs`: the binary against a fake rustc and cargo, releases from `file://`.

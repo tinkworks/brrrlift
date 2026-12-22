@@ -1,0 +1,708 @@
+diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/emit.rs b/compiler/rustc_codegen_cranelift/src/debuginfo/emit.rs
+--- a/compiler/rustc_codegen_cranelift/src/debuginfo/emit.rs
++++ b/compiler/rustc_codegen_cranelift/src/debuginfo/emit.rs
+@@ -5,4 +5,6 @@
+ use gimli::write::{Address, AttributeValue, EndianVec, Result, Sections, Writer};
+ use gimli::{RunTimeEndian, SectionId};
++use object::SectionKind;
++use object::write::StandardSegment;
+ use rustc_data_structures::fx::FxHashMap;
+ 
+@@ -51,4 +53,14 @@ pub(crate) fn emit(&mut self, product: &mut ObjectProduct) {
+             Ok(())
+         });
++
++        if let Some(gdb_scripts) = self.gdb_scripts.take() {
++            let segment = product.object.segment_name(StandardSegment::Debug).to_vec();
++            let section_id = product.object.add_section(
++                segment,
++                b".debug_gdb_scripts".to_vec(),
++                SectionKind::Debug,
++            );
++            product.object.section_mut(section_id).set_data(gdb_scripts, 1);
++        }
+     }
+ }
+diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/gdb.rs b/compiler/rustc_codegen_cranelift/src/debuginfo/gdb.rs
+new file mode 100644
+--- /dev/null
++++ b/compiler/rustc_codegen_cranelift/src/debuginfo/gdb.rs
+@@ -0,0 +1,37 @@
++//! The `.debug_gdb_scripts` section, as rustc's LLVM backend writes it (its `debuginfo/gdb.rs`):
++//! it names the pretty printers gdb loads for a program, rustc's own for `Vec`, `String`,
++//! slices, `Rc` and the rest, and those of `#[debugger_visualizer(gdb_script_file = ...)]`.
++
++use rustc_codegen_ssa::base::collect_debugger_visualizers_transitive;
++use rustc_hir::attrs::DebuggerVisualizerType;
++use rustc_middle::ty::TyCtxt;
++use rustc_session::config::DebugInfo;
++use rustc_span::def_id::LOCAL_CRATE;
++
++/// The section's contents, if this crate is an executable, a `cdylib` or a `staticlib` with
++/// debuginfo, for a target whose debugger reads them. (LLVM also writes it for a Rust `dylib`;
++/// the crate types have no name that both 1.99 and 1.100 know, and `has_metadata` tells a
++/// `dylib` from an `rlib` no better.) LLVM writes the section once per program; here each
++/// codegen unit has a copy, which the linker puts one after the other and gdb loads once.
++pub(super) fn scripts_section(tcx: TyCtxt<'_>) -> Option<Vec<u8>> {
++    let leaf = tcx.crate_types().iter().any(|crate_type| !crate_type.has_metadata());
++    if tcx.sess.opts.debuginfo == DebugInfo::None
++        || !tcx.sess.target.emit_debug_gdb_scripts
++        || !leaf
++    {
++        return None;
++    }
++
++    // `1` names a script file gdb finds itself, `4` a script given inline, after its name.
++    let mut contents = b"\x01gdb_load_rust_pretty_printers.py\0".to_vec();
++    let visualizers =
++        collect_debugger_visualizers_transitive(tcx, DebuggerVisualizerType::GdbPrettyPrinter);
++    let crate_name = tcx.crate_name(LOCAL_CRATE);
++    for (index, visualizer) in visualizers.iter().enumerate() {
++        contents.extend_from_slice(b"\x04");
++        contents.extend_from_slice(format!("pretty-printer-{crate_name}-{index}\n").as_bytes());
++        contents.extend_from_slice(&visualizer.src);
++        contents.extend_from_slice(b"\0");
++    }
++    Some(contents)
++}
+diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs b/compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs
+--- a/compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs
++++ b/compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs
+@@ -3,4 +3,5 @@
+ mod emit;
+ mod gcc_except_table;
++mod gdb;
+ mod line_info;
+ mod object;
+@@ -48,4 +49,6 @@ pub(crate) struct DebugContext {
+ 
+     embed_source: bool,
++    /// The `.debug_gdb_scripts` section, if this unit has one.
++    gdb_scripts: Option<Vec<u8>>,
+ }
+ 
+@@ -183,4 +186,5 @@ pub(crate) fn new(
+             array_size_type,
+             embed_source,
++            gdb_scripts: gdb::scripts_section(tcx),
+         })
+     }
+diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs
+--- a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs
++++ b/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs
+@@ -10,4 +10,15 @@
+ use crate::{DebugContext, FullyMonomorphizedLayoutCx};
+ 
++// The types below are described as rustc's LLVM backend describes them for DWARF (its
++// `debuginfo/metadata.rs` and `metadata/enums/{mod,native}.rs`), with the same names, so that
++// gdb's and lldb's Rust support and rustc's pretty printers read them the same way.
++use gimli::DwAccess;
++use rustc_abi::{FieldIdx, Size, TagEncoding, VariantIdx, Variants};
++use rustc_codegen_ssa::debuginfo::{tag_base_type, wants_c_like_enum_debuginfo};
++use rustc_hir::def::CtorKind;
++use rustc_hir::def_id::DefId;
++use rustc_middle::ty::layout::{TyAndLayout, WIDE_PTR_ADDR, WIDE_PTR_EXTRA};
++use rustc_middle::ty::{AdtDef, AdtKind, Unnormalized, Visibility};
++
+ #[derive(Default)]
+ pub(crate) struct TypeDebugContext<'tcx> {
+@@ -48,16 +59,34 @@ pub(crate) fn debug_type<'tcx>(
+                 len.try_to_target_usize(tcx).expect("expected monomorphic const in codegen"),
+             ),
+-            // ty::Slice(_) | ty::Str
+-            // ty::Dynamic
+-            // ty::Foreign
++            ty::Slice(_) | ty::Str => self.slice_type(tcx, type_dbg, ty),
++            ty::Dynamic(..) => self.dyn_type(tcx, type_dbg, ty),
++            ty::Foreign(def_id) => {
++                let scope = self.item_namespace(tcx, tcx.parent(*def_id));
++                let name = type_names::compute_debuginfo_type_name(tcx, ty, false);
++                let layout = FullyMonomorphizedLayoutCx(tcx).layout_of(ty);
++                self.composite_type(scope, gimli::DW_TAG_structure_type, &name, layout, None)
++            }
+             ty::RawPtr(pointee_type, _) | ty::Ref(_, pointee_type, _) => {
+                 self.pointer_type(tcx, type_dbg, ty, *pointee_type)
+             }
+-            // ty::Adt(def, args) if def.is_box() && args.get(1).map_or(true, |arg| cx.layout_of(arg.expect_ty()).is_1zst())
+-            // ty::FnDef(..) | ty::FnPtr(..)
+-            // ty::Closure(..)
+-            // ty::Adt(def, ..)
++            // A `Box` is a pointer if its allocator is a 1-ZST, as in the LLVM backend.
++            ty::Adt(def, args)
++                if def.is_box()
++                    && args.get(1).is_none_or(|arg| {
++                        FullyMonomorphizedLayoutCx(tcx).layout_of(arg.expect_ty()).is_1zst()
++                    }) =>
++            {
++                self.pointer_type(tcx, type_dbg, ty, ty.expect_boxed_ty())
++            }
++            ty::FnPtr(..) => self.fn_ptr_type(tcx, type_dbg, ty),
++            ty::Adt(def, _) => match def.adt_kind() {
++                AdtKind::Struct => self.struct_type(tcx, type_dbg, ty, *def),
++                AdtKind::Union => self.union_type(tcx, type_dbg, ty, *def),
++                AdtKind::Enum => self.enum_type(tcx, type_dbg, ty, *def),
++            },
+             ty::Tuple(components) => self.tuple_type(tcx, type_dbg, ty, components),
+-            // ty::Param(_)
++            ty::Pat(base, _) => self.debug_type(tcx, type_dbg, *base),
++            // Not described yet: a function item (zero-sized), a closure, a coroutine and an
++            // unsafe binder show as their bytes.
+             // FIXME implement remaining types and add unreachable!() to the fallback branch
+             _ => self.placeholder_for_type(tcx, type_dbg, ty),
+@@ -68,5 +97,4 @@ pub(crate) fn debug_type<'tcx>(
+         type_id
+     }
+-
+     fn basic_type<'tcx>(&mut self, tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> UnitEntryId {
+         let (name, encoding) = match ty.kind() {
+@@ -119,4 +147,7 @@ fn array_type<'tcx>(
+     }
+ 
++    /// `&T`, `*const T`, `*mut T` and `Box<T>`. A thin one is a `DW_TAG_pointer_type`; a wide
++    /// one a struct of the data pointer (`data_ptr` or `pointer`) and its metadata (`length` or
++    /// `vtable`), named like the pointer: rustc's pretty printers find `&str` and slices by it.
+     fn pointer_type<'tcx>(
+         &mut self,
+@@ -126,22 +157,459 @@ fn pointer_type<'tcx>(
+         pointee_type: Ty<'tcx>,
+     ) -> UnitEntryId {
+-        let pointee_dw_ty = self.debug_type(tcx, type_dbg, pointee_type);
++        let pointee_dw_ty = match pointee_type.kind() {
++            ty::Slice(elem_ty) => self.debug_type(tcx, type_dbg, *elem_ty),
++            ty::Str => self.debug_type(tcx, type_dbg, tcx.types.u8),
++            _ => self.debug_type(tcx, type_dbg, pointee_type),
++        };
+ 
+         return_if_type_created_in_meantime!(type_dbg, ptr_type);
+ 
+         let name = type_names::compute_debuginfo_type_name(tcx, ptr_type, true);
++        let cx = FullyMonomorphizedLayoutCx(tcx);
++        let tail = tcx.struct_tail_for_codegen(pointee_type, ty::TypingEnv::fully_monomorphized());
++        let field_names = match tail.kind() {
++            _ if cx.layout_of(tail).is_sized() => None,
++            ty::Str | ty::Slice(_) => Some(("data_ptr", "length")),
++            ty::Dynamic(..) => Some(("pointer", "vtable")),
++            _ => None,
++        };
++        let Some((addr_name, extra_name)) = field_names else {
++            return self.thin_pointer_type(pointee_dw_ty, Some(&name));
++        };
++
++        let ptr_layout = cx.layout_of(ptr_type);
++        let root = self.dwarf.unit.root();
++        let type_id =
++            self.composite_type(root, gimli::DW_TAG_structure_type, &name, ptr_layout, None);
++        type_dbg.type_map.insert(ptr_type, type_id);
+ 
+-        if !tcx.type_has_metadata(ptr_type, ty::TypingEnv::fully_monomorphized()) {
+-            let pointer_type_id =
+-                self.dwarf.unit.add(self.dwarf.unit.root(), gimli::DW_TAG_pointer_type);
+-            let pointer_entry = self.dwarf.unit.get_mut(pointer_type_id);
+-            pointer_entry.set(gimli::DW_AT_type, AttributeValue::UnitRef(pointee_dw_ty));
++        // A `Box`'s fields are its `Unique` and allocator: take a raw pointer's instead.
++        let layout = if ptr_type.is_box() {
++            cx.layout_of(Ty::new_mut_ptr(tcx, pointee_type))
++        } else {
++            ptr_layout
++        };
++        let addr_field = layout.field(&cx, WIDE_PTR_ADDR);
++        let extra_field = layout.field(&cx, WIDE_PTR_EXTRA);
++        let addr_dw_ty = self.thin_pointer_type(pointee_dw_ty, None);
++        let extra_dw_ty = self.debug_type(tcx, type_dbg, extra_field.ty);
++        self.member(
++            type_id,
++            addr_name,
++            addr_dw_ty,
++            addr_field,
++            layout.fields.offset(WIDE_PTR_ADDR),
++            None,
++        );
++        self.member(
++            type_id,
++            extra_name,
++            extra_dw_ty,
++            extra_field,
++            layout.fields.offset(WIDE_PTR_EXTRA),
++            None,
++        );
++
++        type_id
++    }
++
++    fn thin_pointer_type(&mut self, pointee_dw_ty: UnitEntryId, name: Option<&str>) -> UnitEntryId {
++        let pointer_type_id =
++            self.dwarf.unit.add(self.dwarf.unit.root(), gimli::DW_TAG_pointer_type);
++        let pointer_entry = self.dwarf.unit.get_mut(pointer_type_id);
++        pointer_entry.set(gimli::DW_AT_type, AttributeValue::UnitRef(pointee_dw_ty));
++        if let Some(name) = name {
+             pointer_entry
+                 .set(gimli::DW_AT_name, AttributeValue::StringRef(self.dwarf.strings.add(name)));
++        }
++        pointer_type_id
++    }
+ 
+-            pointer_type_id
+-        } else {
+-            // FIXME implement debuginfo for wide pointers
+-            self.placeholder_for_type(tcx, type_dbg, ptr_type)
++    /// `[T]` and `str`, as the pointee of a pointer to a struct with an unsized tail: an array
++    /// with no count.
++    fn slice_type<'tcx>(
++        &mut self,
++        tcx: TyCtxt<'tcx>,
++        type_dbg: &mut TypeDebugContext<'tcx>,
++        slice_type: Ty<'tcx>,
++    ) -> UnitEntryId {
++        let elem_ty = match slice_type.kind() {
++            ty::Slice(elem_ty) => *elem_ty,
++            _ => tcx.types.u8,
++        };
++        let elem_dw_ty = self.debug_type(tcx, type_dbg, elem_ty);
++
++        return_if_type_created_in_meantime!(type_dbg, slice_type);
++
++        let array_type_id = self.dwarf.unit.add(self.dwarf.unit.root(), gimli::DW_TAG_array_type);
++        let array_type_entry = self.dwarf.unit.get_mut(array_type_id);
++        array_type_entry.set(gimli::DW_AT_type, AttributeValue::UnitRef(elem_dw_ty));
++
++        let subrange_id = self.dwarf.unit.add(array_type_id, gimli::DW_TAG_subrange_type);
++        let subrange_entry = self.dwarf.unit.get_mut(subrange_id);
++        subrange_entry
++            .set(gimli::DW_AT_type, AttributeValue::UnitRef(self.array_size_type.unwrap()));
++        subrange_entry.set(gimli::DW_AT_lower_bound, AttributeValue::Udata(0));
++
++        array_type_id
++    }
++
++    /// `dyn Trait`: an empty struct with the trait object's name.
++    fn dyn_type<'tcx>(
++        &mut self,
++        tcx: TyCtxt<'tcx>,
++        type_dbg: &mut TypeDebugContext<'tcx>,
++        dyn_type: Ty<'tcx>,
++    ) -> UnitEntryId {
++        return_if_type_created_in_meantime!(type_dbg, dyn_type);
++        let name = type_names::compute_debuginfo_type_name(tcx, dyn_type, true);
++        let layout = FullyMonomorphizedLayoutCx(tcx).layout_of(dyn_type);
++        let root = self.dwarf.unit.root();
++        self.composite_type(root, gimli::DW_TAG_structure_type, &name, layout, None)
++    }
++
++    /// `fn(A, B) -> R`: a pointer, named like the type, to a `DW_TAG_subroutine_type`.
++    fn fn_ptr_type<'tcx>(
++        &mut self,
++        tcx: TyCtxt<'tcx>,
++        type_dbg: &mut TypeDebugContext<'tcx>,
++        fn_ty: Ty<'tcx>,
++    ) -> UnitEntryId {
++        let signature = tcx.normalize_erasing_late_bound_regions(
++            ty::TypingEnv::fully_monomorphized(),
++            fn_ty.fn_sig(tcx),
++        );
++        let output = match signature.output().kind() {
++            ty::Tuple(elems) if elems.is_empty() => None,
++            _ => Some(self.debug_type(tcx, type_dbg, signature.output())),
++        };
++        let inputs: Vec<UnitEntryId> =
++            signature.inputs().iter().map(|&ty| self.debug_type(tcx, type_dbg, ty)).collect();
++
++        return_if_type_created_in_meantime!(type_dbg, fn_ty);
++
++        let subroutine_id =
++            self.dwarf.unit.add(self.dwarf.unit.root(), gimli::DW_TAG_subroutine_type);
++        if let Some(output) = output {
++            let subroutine_entry = self.dwarf.unit.get_mut(subroutine_id);
++            subroutine_entry.set(gimli::DW_AT_type, AttributeValue::UnitRef(output));
++        }
++        for input in inputs {
++            let param_id = self.dwarf.unit.add(subroutine_id, gimli::DW_TAG_formal_parameter);
++            let param_entry = self.dwarf.unit.get_mut(param_id);
++            param_entry.set(gimli::DW_AT_type, AttributeValue::UnitRef(input));
++        }
++
++        let name = type_names::compute_debuginfo_type_name(tcx, fn_ty, false);
++        self.thin_pointer_type(subroutine_id, Some(&name))
++    }
++
++    fn struct_type<'tcx>(
++        &mut self,
++        tcx: TyCtxt<'tcx>,
++        type_dbg: &mut TypeDebugContext<'tcx>,
++        struct_type: Ty<'tcx>,
++        adt_def: AdtDef<'tcx>,
++    ) -> UnitEntryId {
++        let cx = FullyMonomorphizedLayoutCx(tcx);
++        let layout = cx.layout_of(struct_type);
++        let name = type_names::compute_debuginfo_type_name(tcx, struct_type, false);
++        let scope = self.item_namespace(tcx, tcx.parent(adt_def.did()));
++        let access = accessibility(tcx, adt_def.did(), adt_def.did());
++
++        // In the type map before its fields, so that a recursive type ends.
++        let type_id =
++            self.composite_type(scope, gimli::DW_TAG_structure_type, &name, layout, access);
++        type_dbg.type_map.insert(struct_type, type_id);
++        self.generic_type_params(tcx, type_dbg, type_id, struct_type);
++
++        let variant_def = adt_def.non_enum_variant();
++        for (i, field_def) in variant_def.fields.iter().enumerate() {
++            let field_name = if variant_def.ctor_kind() == Some(CtorKind::Fn) {
++                format!("__{i}")
++            } else {
++                field_def.name.to_string()
++            };
++            let field = layout.field(&cx, i);
++            let field_dw_ty = self.debug_type(tcx, type_dbg, field.ty);
++            let field_access = accessibility(tcx, field_def.did, adt_def.did());
++            self.member(
++                type_id,
++                &field_name,
++                field_dw_ty,
++                field,
++                layout.fields.offset(i),
++                field_access,
++            );
++        }
++
++        type_id
++    }
++
++    fn union_type<'tcx>(
++        &mut self,
++        tcx: TyCtxt<'tcx>,
++        type_dbg: &mut TypeDebugContext<'tcx>,
++        union_type: Ty<'tcx>,
++        adt_def: AdtDef<'tcx>,
++    ) -> UnitEntryId {
++        let cx = FullyMonomorphizedLayoutCx(tcx);
++        let layout = cx.layout_of(union_type);
++        let name = type_names::compute_debuginfo_type_name(tcx, union_type, false);
++        let scope = self.item_namespace(tcx, tcx.parent(adt_def.did()));
++
++        let type_id = self.composite_type(scope, gimli::DW_TAG_union_type, &name, layout, None);
++        type_dbg.type_map.insert(union_type, type_id);
++        self.generic_type_params(tcx, type_dbg, type_id, union_type);
++
++        for (i, field_def) in adt_def.non_enum_variant().fields.iter().enumerate() {
++            let field = layout.field(&cx, i);
++            let field_dw_ty = self.debug_type(tcx, type_dbg, field.ty);
++            self.member(type_id, field_def.name.as_str(), field_dw_ty, field, Size::ZERO, None);
++        }
++
++        type_id
++    }
++
++    /// An enum whose variants have no fields is a `DW_TAG_enumeration_type`. Any other is a
++    /// struct with a `DW_TAG_variant_part`: the tag as an artificial member, and for each
++    /// variant a `DW_TAG_variant` with its tag value (none for a niche's untagged variant)
++    /// and a member whose type is a struct, nested in the enum's, of the variant's fields.
++    /// An enum whose tag values don't fit in 64 bits shows as its bytes.
++    fn enum_type<'tcx>(
++        &mut self,
++        tcx: TyCtxt<'tcx>,
++        type_dbg: &mut TypeDebugContext<'tcx>,
++        enum_type: Ty<'tcx>,
++        adt_def: AdtDef<'tcx>,
++    ) -> UnitEntryId {
++        let cx = FullyMonomorphizedLayoutCx(tcx);
++        let layout = cx.layout_of(enum_type);
++        let name = type_names::compute_debuginfo_type_name(tcx, enum_type, false);
++
++        if wants_c_like_enum_debuginfo(tcx, layout) {
++            return self.c_like_enum_type(tcx, type_dbg, enum_type, adt_def, layout, &name);
++        }
++
++        let tag = match layout.variants {
++            Variants::Single { .. } | Variants::Empty => None,
++            Variants::Multiple { tag_field, .. } => {
++                let tag_ty = tag_base_type(tcx, layout);
++                Some((tag_ty, tag_field.as_usize()))
++            }
++        };
++        let mut discr_values = Vec::new();
++        for variant_index in adt_def.variant_range() {
++            let value = match discriminant_value(tcx, layout, variant_index) {
++                Some(value) => {
++                    let (tag_ty, _) = tag.unwrap();
++                    let tag_layout = cx.layout_of(tag_ty);
++                    let signed = matches!(tag_ty.kind(), ty::Int(_));
++                    match discr_value_attribute(value, tag_layout.size, signed) {
++                        Some(attr) => Some(attr),
++                        None => return self.placeholder_for_type(tcx, type_dbg, enum_type),
++                    }
++                }
++                None => None,
++            };
++            discr_values.push(value);
++        }
++
++        let scope = self.item_namespace(tcx, tcx.parent(adt_def.did()));
++        let access = accessibility(tcx, adt_def.did(), adt_def.did());
++        let type_id =
++            self.composite_type(scope, gimli::DW_TAG_structure_type, &name, layout, access);
++        type_dbg.type_map.insert(enum_type, type_id);
++
++        let variant_part_id = self.dwarf.unit.add(type_id, gimli::DW_TAG_variant_part);
++        if let Some((tag_ty, tag_field)) = tag {
++            let tag_dw_ty = self.debug_type(tcx, type_dbg, tag_ty);
++            let tag_layout = cx.layout_of(tag_ty);
++            let tag_id = self.dwarf.unit.add(variant_part_id, gimli::DW_TAG_member);
++            let tag_entry = self.dwarf.unit.get_mut(tag_id);
++            tag_entry.set(gimli::DW_AT_type, AttributeValue::UnitRef(tag_dw_ty));
++            tag_entry.set(gimli::DW_AT_alignment, AttributeValue::Udata(tag_layout.align.bytes()));
++            tag_entry.set(
++                gimli::DW_AT_data_member_location,
++                AttributeValue::Udata(layout.fields.offset(tag_field).bytes()),
++            );
++            tag_entry.set(gimli::DW_AT_artificial, AttributeValue::FlagPresent);
++            let variant_part_entry = self.dwarf.unit.get_mut(variant_part_id);
++            variant_part_entry.set(gimli::DW_AT_discr, AttributeValue::UnitRef(tag_id));
++        }
++
++        for (variant_index, discr_value) in adt_def.variant_range().zip(discr_values) {
++            let variant_def = adt_def.variant(variant_index);
++            let variant_layout = layout.for_variant(&cx, variant_index);
++
++            // The variant's fields, in a struct of the enum's size, nested in the enum's.
++            let variant_struct_id = self.composite_type(
++                type_id,
++                gimli::DW_TAG_structure_type,
++                variant_def.name.as_str(),
++                layout,
++                access,
++            );
++            self.generic_type_params(tcx, type_dbg, variant_struct_id, enum_type);
++            for i in 0..variant_layout.fields.count() {
++                let field_name = if variant_def.ctor_kind() == Some(CtorKind::Fn) {
++                    format!("__{i}")
++                } else {
++                    variant_def.fields[FieldIdx::from_usize(i)].name.to_string()
++                };
++                let field = variant_layout.field(&cx, i);
++                let field_dw_ty = self.debug_type(tcx, type_dbg, field.ty);
++                self.member(
++                    variant_struct_id,
++                    &field_name,
++                    field_dw_ty,
++                    field,
++                    variant_layout.fields.offset(i),
++                    access,
++                );
++            }
++
++            let variant_id = self.dwarf.unit.add(variant_part_id, gimli::DW_TAG_variant);
++            if let Some(discr_value) = discr_value {
++                let variant_entry = self.dwarf.unit.get_mut(variant_id);
++                variant_entry.set(gimli::DW_AT_discr_value, discr_value);
++            }
++            self.member(
++                variant_id,
++                variant_def.name.as_str(),
++                variant_struct_id,
++                layout,
++                Size::ZERO,
++                None,
++            );
++        }
++
++        type_id
++    }
++
++    fn c_like_enum_type<'tcx>(
++        &mut self,
++        tcx: TyCtxt<'tcx>,
++        type_dbg: &mut TypeDebugContext<'tcx>,
++        enum_type: Ty<'tcx>,
++        adt_def: AdtDef<'tcx>,
++        layout: TyAndLayout<'tcx>,
++        name: &str,
++    ) -> UnitEntryId {
++        let tag_ty = tag_base_type(tcx, layout);
++        let tag_layout = FullyMonomorphizedLayoutCx(tcx).layout_of(tag_ty);
++        let signed = matches!(tag_ty.kind(), ty::Int(_));
++        let mut enumerators = Vec::new();
++        for (variant_index, discr) in adt_def.discriminants(tcx) {
++            let value = if signed {
++                match i64::try_from(tag_layout.size.sign_extend(discr.val)) {
++                    Ok(value) => AttributeValue::Sdata(value),
++                    Err(_) => return self.placeholder_for_type(tcx, type_dbg, enum_type),
++                }
++            } else {
++                match u64::try_from(tag_layout.size.truncate(discr.val)) {
++                    Ok(value) => AttributeValue::Udata(value),
++                    Err(_) => return self.placeholder_for_type(tcx, type_dbg, enum_type),
++                }
++            };
++            enumerators.push((adt_def.variant(variant_index).name, value));
++        }
++
++        let tag_dw_ty = self.debug_type(tcx, type_dbg, tag_ty);
++        let scope = self.item_namespace(tcx, tcx.parent(adt_def.did()));
++        let type_id = self.dwarf.unit.add(scope, gimli::DW_TAG_enumeration_type);
++        let type_entry = self.dwarf.unit.get_mut(type_id);
++        type_entry.set(gimli::DW_AT_type, AttributeValue::UnitRef(tag_dw_ty));
++        type_entry.set(gimli::DW_AT_enum_class, AttributeValue::FlagPresent);
++        type_entry.set(gimli::DW_AT_name, AttributeValue::StringRef(self.dwarf.strings.add(name)));
++        type_entry.set(gimli::DW_AT_byte_size, AttributeValue::Udata(tag_layout.size.bytes()));
++        type_entry.set(gimli::DW_AT_alignment, AttributeValue::Udata(tag_layout.align.bytes()));
++        for (variant_name, value) in enumerators {
++            let enumerator_id = self.dwarf.unit.add(type_id, gimli::DW_TAG_enumerator);
++            let enumerator_entry = self.dwarf.unit.get_mut(enumerator_id);
++            enumerator_entry.set(
++                gimli::DW_AT_name,
++                AttributeValue::StringRef(self.dwarf.strings.add(variant_name.as_str())),
++            );
++            enumerator_entry.set(gimli::DW_AT_const_value, value);
++        }
++
++        type_id
++    }
++
++    /// A `DW_TAG_structure_type` or `DW_TAG_union_type` with a name, size and alignment.
++    fn composite_type(
++        &mut self,
++        parent: UnitEntryId,
++        tag: gimli::DwTag,
++        name: &str,
++        layout: TyAndLayout<'_>,
++        access: Option<DwAccess>,
++    ) -> UnitEntryId {
++        let type_id = self.dwarf.unit.add(parent, tag);
++        let type_entry = self.dwarf.unit.get_mut(type_id);
++        type_entry.set(gimli::DW_AT_name, AttributeValue::StringRef(self.dwarf.strings.add(name)));
++        type_entry.set(gimli::DW_AT_byte_size, AttributeValue::Udata(layout.size.bytes()));
++        if let Some(access) = access {
++            type_entry.set(gimli::DW_AT_accessibility, AttributeValue::Accessibility(access));
++        }
++        type_entry.set(gimli::DW_AT_alignment, AttributeValue::Udata(layout.align.bytes()));
++        type_id
++    }
++
++    fn member(
++        &mut self,
++        parent: UnitEntryId,
++        name: &str,
++        dw_ty: UnitEntryId,
++        layout: TyAndLayout<'_>,
++        offset: Size,
++        access: Option<DwAccess>,
++    ) {
++        let member_id = self.dwarf.unit.add(parent, gimli::DW_TAG_member);
++        let member_entry = self.dwarf.unit.get_mut(member_id);
++        member_entry
++            .set(gimli::DW_AT_name, AttributeValue::StringRef(self.dwarf.strings.add(name)));
++        member_entry.set(gimli::DW_AT_type, AttributeValue::UnitRef(dw_ty));
++        member_entry.set(gimli::DW_AT_alignment, AttributeValue::Udata(layout.align.bytes()));
++        member_entry.set(gimli::DW_AT_data_member_location, AttributeValue::Udata(offset.bytes()));
++        if let Some(access) = access {
++            member_entry.set(gimli::DW_AT_accessibility, AttributeValue::Accessibility(access));
++        }
++    }
++
++    /// A `DW_TAG_template_type_parameter` for each type argument of a generic struct, union
++    /// or enum: rustc's lldb formatters take a `Vec`'s element type from it.
++    fn generic_type_params<'tcx>(
++        &mut self,
++        tcx: TyCtxt<'tcx>,
++        type_dbg: &mut TypeDebugContext<'tcx>,
++        owner: UnitEntryId,
++        ty: Ty<'tcx>,
++    ) {
++        let ty::Adt(def, args) = *ty.kind() else { return };
++        if args.types().next().is_none() {
++            return;
++        }
++        let mut names = Vec::new();
++        let mut generics = Some(tcx.generics_of(def.did()));
++        while let Some(g) = generics {
++            names.splice(0..0, g.own_params.iter().map(|param| param.name));
++            generics = g.parent.map(|parent| tcx.generics_of(parent));
++        }
++        for (arg, name) in args.iter().zip(names) {
++            let Some(arg_ty) = arg.as_type() else { continue };
++            let arg_ty = tcx.normalize_erasing_regions(
++                ty::TypingEnv::fully_monomorphized(),
++                Unnormalized::new_wip(arg_ty),
++            );
++            let arg_dw_ty = self.debug_type(tcx, type_dbg, arg_ty);
++            let param_id = self.dwarf.unit.add(owner, gimli::DW_TAG_template_type_parameter);
++            let param_entry = self.dwarf.unit.get_mut(param_id);
++            param_entry.set(gimli::DW_AT_type, AttributeValue::UnitRef(arg_dw_ty));
++            param_entry.set(
++                gimli::DW_AT_name,
++                AttributeValue::StringRef(self.dwarf.strings.add(name.as_str())),
++            );
+         }
+     }
+@@ -209,2 +677,72 @@ fn placeholder_for_type<'tcx>(
+     }
+ }
++
++/// The DWARF accessibility of the item `did` in the type `type_did`, as the LLVM backend's
++/// `visibility_di_flags` gives it.
++fn accessibility(tcx: TyCtxt<'_>, did: DefId, type_did: DefId) -> Option<DwAccess> {
++    let parent_did = tcx.parent(type_did);
++    Some(match tcx.visibility(did) {
++        Visibility::Public => gimli::DW_ACCESS_public,
++        Visibility::Restricted(did) if did.to_def_id() == parent_did => gimli::DW_ACCESS_private,
++        Visibility::Restricted(..) => gimli::DW_ACCESS_protected,
++    })
++}
++
++/// The tag value that selects `variant_index`, or `None` for a single-variant enum and for the
++/// untagged variant of a niche layout (that is the variant when no other's value matches).
++fn discriminant_value<'tcx>(
++    tcx: TyCtxt<'tcx>,
++    layout: TyAndLayout<'tcx>,
++    variant_index: VariantIdx,
++) -> Option<u128> {
++    match layout.variants {
++        Variants::Single { .. } | Variants::Empty => None,
++        Variants::Multiple { tag_encoding: TagEncoding::Direct, .. } => {
++            Some(layout.ty.discriminant_for_variant(tcx, variant_index).unwrap().val)
++        }
++        Variants::Multiple {
++            tag_encoding: TagEncoding::Niche { ref niche_variants, niche_start, untagged_variant },
++            tag,
++            ..
++        } => {
++            if variant_index == untagged_variant {
++                return None;
++            }
++            let value = (variant_index.as_u32() as u128)
++                .wrapping_sub(niche_variants.start.as_u32() as u128)
++                .wrapping_add(niche_start);
++            Some(tag.size(&tcx).truncate(value))
++        }
++    }
++}
++
++/// `DW_AT_discr_value` in the smallest constant form that holds it, sign-extended for a signed
++/// tag, as LLVM writes it. `None` if it doesn't fit in 64 bits.
++fn discr_value_attribute(value: u128, size: Size, signed: bool) -> Option<AttributeValue> {
++    let bits = if signed {
++        let value = i64::try_from(size.sign_extend(value)).ok()?;
++        if value == i64::from(value as i8) {
++            return Some(AttributeValue::Data1(value as u8));
++        }
++        if value == i64::from(value as i16) {
++            return Some(AttributeValue::Data2(value as u16));
++        }
++        if value == i64::from(value as i32) {
++            return Some(AttributeValue::Data4(value as u32));
++        }
++        value as u64
++    } else {
++        let value = u64::try_from(size.truncate(value)).ok()?;
++        if let Ok(value) = u8::try_from(value) {
++            return Some(AttributeValue::Data1(value));
++        }
++        if let Ok(value) = u16::try_from(value) {
++            return Some(AttributeValue::Data2(value));
++        }
++        if let Ok(value) = u32::try_from(value) {
++            return Some(AttributeValue::Data4(value));
++        }
++        value
++    };
++    Some(AttributeValue::Data8(bits))
++}

@@ -24,6 +24,12 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     // wrong functions and lines, or none (#39). ELF's objects are unchanged. Also `git diff -U2`, without `index` lines.
     // `patches/checks/backtrace.sh` and `lldb.sh` compare with LLVM's.
     ("0005-macos-debug-lines", include_str!("../patches/0005-macos-debug-lines.patch")),
+    // Debug info types as LLVM writes them: structs, enums (C-like, tagged, niche-encoded), unions, references and raw
+    // pointers, `&str`, slices, trait objects, `Box`, function pointers, and the generic parameters of each. Before it
+    // the backend described only numbers, `bool`, `char`, arrays and tuples, and showed the rest as bytes (#49). It
+    // also writes `.debug_gdb_scripts`, which loads rustc's gdb pretty printers. Also `git diff -U2`, without `index`
+    // lines. `patches/checks/debug-types.sh` compares gdb's and lldb's view of every kind of static with LLVM's.
+    ("0006-debug-types", include_str!("../patches/0006-debug-types.patch")),
 ];
 
 #[cfg(test)]
@@ -56,6 +62,14 @@ mod tests {
     fn the_unwinding_patch_has_no_context_that_differs_between_the_toolchains() {
         let patch = PATCHES.iter().find(|(name, _)| name.starts_with("0004")).unwrap().1;
         assert!(!patch.contains(".gcc_except_table\""), "regenerate the patch with `git diff -U2`");
+    }
+
+    /// 1.100.1's `debuginfo/types.rs` imports `ConstExt` and 1.99.1's doesn't, so a patch with that line in its
+    /// context applies to one of them only.
+    #[test]
+    fn the_debug_types_patch_has_no_context_that_differs_between_the_toolchains() {
+        let patch = PATCHES.iter().find(|(name, _)| name.starts_with("0006")).unwrap().1;
+        assert!(!patch.contains("ConstExt"), "regenerate the patch with `git diff -U2`, the new imports after `use crate::`");
     }
 
     /// Every LLVM intrinsic name on a line the second patch adds, and the `std::arch` function that lowers to it.
