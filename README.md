@@ -197,7 +197,8 @@ releases need. Releases that exist now were published before the setting, so the
   `rsqrt` return the exact quotient, not the hardware's approximation, and are only held to its error bound on
   normal inputs (on a subnormal input, and for `rcp` a result too small to be normal, they differ from the hardware).
   Other `std::arch` intrinsics may still be missing: such code aborts naming the intrinsic, and the abort takes the
-  whole test binary, with every test after it.
+  whole test binary, with every test after it. Every tinkworks repository's tests, and those of widely used crates, are compared
+  test by test between LLVM and Cranelift by `scripts/corpus.sh`: [`docs/corpus.md`](docs/corpus.md).
 - Tests that time a panic closely can fail: Cranelift's binaries are bigger (2.6 times, for spectra's daemon tests), and the
   first backtrace of a process reads all of it (spectra's 30 ms deadline, `docs/ci-jobs.md`). `RUST_BACKTRACE=0` is the fix.
 - Inline asm and debuginfo are not tested here. `opt-level` overrides do less: Cranelift's optimizer is not LLVM's.
