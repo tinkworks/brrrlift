@@ -36,7 +36,8 @@ cd "$work"
 line=$(grep -n '// break$' debug-types.rs | cut -d: -f1)
 [[ $line =~ ^[0-9]+$ ]] || { echo "::error::debug-types.rs needs exactly one \`// break\` line"; exit 1; }
 statics=$(sed -nE 's/^static (mut )?([A-Z_0-9]+):.*/\2/p' debug-types.rs)
-[[ $(wc -w <<<"$statics") -gt 50 ]] || { echo "::error::found too few statics in debug-types.rs"; exit 1; }
+count=$(($(wc -w <<<"$statics")))
+[[ $count -gt 50 ]] || { echo "::error::found too few statics in debug-types.rs"; exit 1; }
 
 rustup run "$toolchain" rustc --edition 2021 -g debug-types.rs -o llvm
 RUSTC_BOOTSTRAP=1 rustup run "$toolchain" rustc --edition 2021 -g -Zcodegen-backend="$backend" debug-types.rs -o clif
@@ -60,8 +61,8 @@ if [[ $gdb == yes ]]; then
     '&[u16](size=3) = {10, 20, 30}' 'Vec(size=3) = {4, 5, 6}' 'debug_types::Bits {int: 1065353216, float: 1}'; do
     grep -qxF "$want" llvm.gdb || { echo "::error::gdb on LLVM doesn't show $want"; missing=1; }
   done
-  if [[ $missing -eq 0 && $(grep -c '^== ' llvm.gdb) -eq $(wc -w <<<"$statics") ]] && diff -u llvm.gdb clif.gdb; then
-    echo "gdb: each of the $(wc -w <<<"$statics") statics prints and has the same type on both"
+  if [[ $missing -eq 0 && $(grep -c '^== ' llvm.gdb) -eq $count ]] && diff -u llvm.gdb clif.gdb; then
+    echo "gdb: each of the $count statics prints and has the same type on both"
   else
     cat llvm.gdb
     echo "::error::gdb shows the backend's statics (+) other than LLVM's (-), or LLVM's session is not as expected"
@@ -104,8 +105,8 @@ if [[ ${#lldb[@]} -gt 0 ]]; then
   done
   if grep -qxF '(debug_types::Point) POINT = {x:1, y:-2}' llvm.lldb &&
     grep -qF ') VEC = size=3 {' llvm.lldb &&
-    [[ $(grep -c '^(lldb) target variable' llvm.lldb) -eq $(wc -w <<<"$statics") ]] && diff -u llvm.lldb clif.lldb; then
-    echo "lldb: each of the $(wc -w <<<"$statics") statics prints the same on both"
+    [[ $(grep -c '^(lldb) target variable' llvm.lldb) -eq $count ]] && diff -u llvm.lldb clif.lldb; then
+    echo "lldb: each of the $count statics prints the same on both"
   else
     cat llvm.lldb
     echo "::error::lldb shows the backend's statics (+) other than LLVM's (-), or LLVM's session is not as expected"
