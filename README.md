@@ -168,7 +168,7 @@ curl -fsSL -o backend.so "$url" && echo "<sha256>  backend.so" | sha256sum -c -
 brrrlift install --tag "$tag"    # or let brrrlift fetch and check it, then `brrrlift cargo --tag "$tag" ...`
 ```
 
-Pin a tag `-2` or later, for 1.99.1 and 1.100.1 `-5` or later (on Apple silicon `-8`: `-7` is the first that catches panics, `-8` the first with right backtraces), never "the newest". Their builds `-2` to `-4` can't be replaced either, but lack the x86 patch (0002), so a program that uses
+Pin a tag `-2` or later, for 1.99.1 and 1.100.1 `-5` or later (on Apple silicon `-8`: `-7` is the first that catches panics, `-8` the first with right backtraces, `-9` the first that builds `no_std` programs with `panic = "abort"`), never "the newest". Their builds `-2` to `-4` can't be replaced either, but lack the x86 patch (0002), so a program that uses
 one of its instructions stops, or gets a wrong `min` or `max` for NaN and zeros; a pin that follows `rustc-<version>` alone gets build 1, which can still be replaced as above.
 
 ### Immutable releases (the owner's step)
@@ -191,14 +191,21 @@ releases need. Releases that exist now were published before the setting, so the
   nothing on the way, and where no code built by LLVM catches it, the program aborts ("failed to initiate panic, error
   5"). On an Intel Mac, which no release is for, unwinding stays off (upstream writes no unwind tables there), and
   Windows can't unwind under cg_clif at all.
+- A **`no_std` program with `panic = "abort"`** builds on Apple silicon with `-9` or later, and with `-6` and before. `-7`
+  and `-8` name the function `rust_eh_personality` in every object: a program that has none doesn't link, and one with
+  the usual empty stub makes the backend panic with `IncompatibleSignature`
+  ([#44](https://github.com/tinkworks/brrrlift/issues/44)). From `-9` on, an object built with `panic = "abort"` names it
+  only if it calls something that can still unwind, such as an `extern "C-unwind"` function, as LLVM's do. On Linux the
+  backend still fails in both ways: use LLVM for such a program there.
 - Deep recursion can overflow a stack that is enough for LLVM's code: one round of a recursion in nagz took 1616 bytes on
   the backend and 1248 on LLVM (debug build, Apple silicon, 2026-12-22, from `otool -tV` on both test binaries), so its
   test in a 1.5 MiB thread overflows. A larger stack (`RUST_MIN_STACK`, or `Builder::stack_size`) is the fix.
-- On Apple silicon `scripts/check-panics.sh` compares a program that catches panics in some 30 ways with LLVM's, and
-  runs for each Mac backend before it is published. A panic can't start in or cross inline assembly (upstream's limit).
+- On Apple silicon `scripts/check-panics.sh` compares a program that catches panics in some 30 ways with LLVM's, builds a
+  `no_std` crate with `panic = "abort"` as a program, a staticlib in a C program and a library in a std program, and runs
+  for each Mac backend before it is published. A panic can't start in or cross inline assembly (upstream's limit).
 - brrrlift carries five patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
-  form Apple's linker takes (0004). Two, a call's line in a backtrace (0003) and debug info on macOS (0005), are under
-  "Inline asm, backtraces and debuggers" below. Two are for x86: the 256- and 512-bit `pclmulqdq` intrinsics,
+  form Apple's linker takes, which with `panic = "abort"` name `rust_eh_personality` only where LLVM's objects do (0004).
+  Two, a call's line in a backtrace (0003) and debug info on macOS (0005), are under "Inline asm, backtraces and debuggers" below. Two are for x86: the 256- and 512-bit `pclmulqdq` intrinsics,
   without which crc32fast (png, zip) aborted on a host with VPCLMULQDQ, and 24 more x86 intrinsics (the shifts by a
   count in a register, `rcp`, `rsqrt` and the 256-bit `min`, `max`, `cvt.ps2dq` and `vcvtps2ph`), without which
   a desktop app's tests aborted in `_mm_srl_epi32`. The latter (0002) makes upstream's 128-bit `min` and `max` return
@@ -235,8 +242,8 @@ releases need. Releases that exist now were published before the setting, so the
     for each function, the backend one, with the outer function's name and the inlined function's line.
   - lldb breaks on a line, steps over and into calls, `finish`es with the returned value and walks the stack as on LLVM,
     with `"unpacked"` and `"packed"` (`patches/checks/lldb.sh`). It prints statics that are numbers, `bool`s, `char`s, or
-arrays or tuples of those; a struct or an enum (so an atomic or an `Option` too) shows as raw bytes, and a `&str` or
-a slice as a bare pointer, where LLVM's show their fields. Stepping past a function's closing
+    arrays or tuples of those; a struct or an enum (so an atomic or an `Option` too) shows as raw bytes, and a `&str` or
+    a slice as a bare pointer, where LLVM's show their fields. Stepping past a function's closing
     brace can take one `next` more than on LLVM.
   - gdb breaks on a line, steps over and into calls, `finish`es with the returned value and walks the stack as on LLVM
     (`patches/checks/debugger.sh`). Neither debugger shows arguments or local variables: the backend writes no
