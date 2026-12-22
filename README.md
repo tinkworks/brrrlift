@@ -42,6 +42,42 @@ saves build time only where the profile makes LLVM optimize (simee's desktop dep
 `opt-level = 0` throughout, the build is a wash. Its code is slower in every test run. A Cranelift target directory is
 1.2 to 2.4 times an LLVM one.
 
+## Memory
+
+Is it Cranelift, or the job count, that makes a build run out of memory? On the builds measured, the job count. At the
+same settings, Cranelift's build peaked at 0.91 to 1.00 times LLVM's anon memory; on the largest crate measured,
+rust-analyzer's `hir_ty`, its rustc at 1056 MiB against 1101 MiB (**0.96**). Only its links took more, 1.11 to 1.14
+times. Going from one job to four raised the build's peak 1.7 to 2.4 times on both back ends, while the largest single
+rustc grew 0 to 10%. Median of 3 alternating cold builds, on a 4 vCPU Xeon VM, x86_64 Linux, 3.85 GiB, 2026-12-22,
+rustc 1.100.1 and backend build `rustc-1.100.1-5`; every run, the commands and the uncertainty are in
+[`docs/memory.md`](docs/memory.md). In rust-analyzer's checkout at `f7b00e7`, with the backend installed:
+`MEASURE_JOBS="1 default" MEASURE_CGUS="256 16" python3 scripts/measure-memory.py matrix 'cargo build --locked -p
+rust-analyzer'`.
+
+
+| Build, codegen-units 256 | Build peak (anon), 1 job | 4 jobs | Largest rustc | Largest link |
+| --- | --- | --- | --- | --- |
+| rust-analyzer, LLVM | 934 MiB | 1687 MiB | 1101 MiB | 1333 MiB |
+| rust-analyzer, Cranelift | 900 MiB | 1600 MiB | 1056 MiB | 1504 MiB |
+
+That is two workspaces with their dependencies at `opt-level = 0`, built with `cargo build`, and none of them failed:
+it does not reproduce a build killed only on Cranelift, and says nothing yet of `opt-level = 2` dependencies or of many
+test binaries linked at once.
+
+Until brrrlift fits a build to its limits ([#31](https://github.com/tinkworks/brrrlift/issues/31)), a CI job should
+give the build a memory limit and a job count that fits it:
+
+1. Run the job in a container with a memory limit and no swap (`docker run --memory 6g --memory-swap 6g`), so a build
+   that doesn't fit fails alone, not the machine.
+2. Measure the job's own build once, at one job and at the default, under that limit, on the runner type:
+   `MEASURE_MEMORY_MAX=6G MEASURE_JOBS="1 default" MEASURE_CGUS=256 python3 scripts/measure-memory.py matrix '<the
+   job's cargo command>'`.
+3. Keep a quarter of the limit free and take the largest `CARGO_BUILD_JOBS` that fits: at one job the build needs its
+   one-job peak, and each job beyond the first adds about (default peak − one-job peak) / (CPUs − 1): 210 to 250 MiB
+   on rust-analyzer. That is a straight line from one job to four; two and three jobs were not measured, so check the
+   number you pick with one more run. If even one job doesn't fit, the limit is too small for the build, on either
+   back end.
+
 ## Use
 
 ```bash

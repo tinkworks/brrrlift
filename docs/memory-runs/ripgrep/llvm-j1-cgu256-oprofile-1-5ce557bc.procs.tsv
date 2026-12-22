@@ -1,0 +1,133 @@
+event	pid	role	crate	kind	dep	opt	cgu	debug	start	wall_s	maxrss_kib	status
+start	70	rustc	memchr	lib	1	0	256	line-tables-only	1797943415.395			
+end	70	rustc	memchr	lib	1	0	256	line-tables-only	1797943415.395	1.039	162692	0
+start	123	rustc	aho_corasick	lib	1	0	256	line-tables-only	1797943416.500			
+end	123	rustc	aho_corasick	lib	1	0	256	line-tables-only	1797943416.500	3.035	222208	0
+start	251	rustc	regex_syntax	lib	1	0	256	line-tables-only	1797943419.667			
+end	251	rustc	regex_syntax	lib	1	0	256	line-tables-only	1797943419.667	3.929	295732	0
+start	361	rustc	build_script_build	bin	1	0	256	0	1797943423.712			
+start	434	link	build_script_build	build_script_build					1797943424.442			
+end	434	link	build_script_build	build_script_build					1797943424.442	0.146	56036	0
+end	361	rustc	build_script_build	bin	1	0	256	0	1797943423.712	0.916	134020	0
+start	447	rustc	regex_automata	lib	1	0	256	line-tables-only	1797943424.855			
+end	447	rustc	regex_automata	lib	1	0	256	line-tables-only	1797943424.855	7.802	332236	0
+start	644	rustc	bstr	lib	1	0	256	line-tables-only	1797943432.789			
+end	644	rustc	bstr	lib	1	0	256	line-tables-only	1797943432.789	1.224	180340	0
+start	726	rustc	rustversion	proc-macro	1	0	256	0	1797943434.131			
+start	813	link	rustversion	librustversion-fc730ee3e04bbae3.so					1797943435.136			
+end	813	link	rustversion	librustversion-fc730ee3e04bbae3.so					1797943435.136	0.137	61472	0
+end	726	rustc	rustversion	proc-macro	1	0	256	0	1797943434.131	1.186	147124	0
+start	822	rustc	build_script_build	bin	1	0	256	0	1797943435.441			
+start	901	link	build_script_build	build_script_build					1797943436.255			
+end	901	link	build_script_build	build_script_build					1797943436.255	0.101	57948	0
+end	822	rustc	build_script_build	bin	1	0	256	0	1797943435.441	0.956	143616	0
+start	910	rustc	log	lib	1	0	256	line-tables-only	1797943436.507			
+end	910	rustc	log	lib	1	0	256	line-tables-only	1797943436.507	0.278	114040	0
+start	937	rustc	build_script_build	bin	1	0	256	0	1797943437.013			
+start	951	link	build_script_build	build_script_build					1797943437.200			
+end	951	link	build_script_build	build_script_build					1797943437.200	0.089	55588	0
+end	937	rustc	build_script_build	bin	1	0	256	0	1797943437.013	0.310	92688	0
+start	960	rustc	build_script_build	bin	1	0	256	0	1797943437.440			
+start	1025	link	build_script_build	build_script_build					1797943438.015			
+end	1025	link	build_script_build	build_script_build					1797943438.015	0.099	56140	0
+end	960	rustc	build_script_build	bin	1	0	256	0	1797943437.440	0.712	129388	0
+start	1040	rustc	libc	lib	1	0	256	line-tables-only	1797943438.300			
+end	1040	rustc	libc	lib	1	0	256	line-tables-only	1797943438.300	1.103	215612	0
+start	1062	rustc	cfg_if	lib	1	0	256	line-tables-only	1797943439.518			
+end	1062	rustc	cfg_if	lib	1	0	256	line-tables-only	1797943439.518	0.053	58556	0
+start	1070	rustc	multiversion_no_op	proc-macro	1	0	256	0	1797943439.686			
+start	1095	link	multiversion_no_op	libmultiversion_no_op-f55318363ec2bc39.so					1797943439.996			
+end	1095	link	multiversion_no_op	libmultiversion_no_op-f55318363ec2bc39.so					1797943439.996	0.111	61428	0
+end	1070	rustc	multiversion_no_op	proc-macro	1	0	256	0	1797943439.686	0.456	108848	0
+start	1104	rustc	build_script_build	bin	1	0	256	0	1797943440.265			
+start	1156	link	build_script_build	build_script_build					1797943440.733			
+end	1156	link	build_script_build	build_script_build					1797943440.733	0.095	55948	0
+end	1104	rustc	build_script_build	bin	1	0	256	0	1797943440.265	0.600	125288	0
+start	1165	rustc	core_detect	lib	1	0	256	line-tables-only	1797943440.978			
+end	1165	rustc	core_detect	lib	1	0	256	line-tables-only	1797943440.978	0.183	109108	0
+start	1179	rustc	build_script_build	bin	1	0	256	0	1797943441.274			
+start	1236	link	build_script_build	build_script_build					1797943441.773			
+end	1236	link	build_script_build	build_script_build					1797943441.773	0.099	55800	0
+end	1179	rustc	build_script_build	bin	1	0	256	0	1797943441.274	0.635	129816	0
+start	1245	rustc	simdutf8	lib	1	0	256	line-tables-only	1797943442.019			
+end	1245	rustc	simdutf8	lib	1	0	256	line-tables-only	1797943442.019	0.290	120052	0
+start	1271	rustc	scopeguard	lib	1	0	256	line-tables-only	1797943442.423			
+end	1271	rustc	scopeguard	lib	1	0	256	line-tables-only	1797943442.423	0.080	85656	0
+start	1279	rustc	encoding_rs	lib	1	0	256	line-tables-only	1797943442.622			
+end	1279	rustc	encoding_rs	lib	1	0	256	line-tables-only	1797943442.622	2.457	241216	0
+start	1371	rustc	serde_core	lib	1	0	256	line-tables-only	1797943445.238			
+end	1371	rustc	serde_core	lib	1	0	256	line-tables-only	1797943445.238	2.250	269872	0
+start	1426	rustc	grep_matcher	lib	0	0	256	line-tables-only	1797943447.604			
+end	1426	rustc	grep_matcher	lib	0	0	256	line-tables-only	1797943447.604	0.221	128568	0
+start	1439	rustc	build_script_build	bin	1	0	256	0	1797943447.943			
+start	1456	link	build_script_build	build_script_build					1797943448.150			
+end	1456	link	build_script_build	build_script_build					1797943448.150	0.113	55940	0
+end	1439	rustc	build_script_build	bin	1	0	256	0	1797943447.943	0.354	103604	0
+start	1465	rustc	build_script_build	bin	1	0	256	0	1797943448.410			
+start	1530	link	build_script_build	build_script_build					1797943448.959			
+end	1530	link	build_script_build	build_script_build					1797943448.959	0.110	57356	0
+end	1465	rustc	build_script_build	bin	1	0	256	0	1797943448.410	0.700	128160	0
+start	1539	rustc	build_script_build	bin	1	0	256	0	1797943449.220			
+start	1580	link	build_script_build	build_script_build					1797943449.596			
+end	1580	link	build_script_build	build_script_build					1797943449.596	0.094	55600	0
+end	1539	rustc	build_script_build	bin	1	0	256	0	1797943449.220	0.506	121452	0
+start	1597	rustc	zmij	lib	1	0	256	line-tables-only	1797943449.885			
+end	1597	rustc	zmij	lib	1	0	256	line-tables-only	1797943449.885	0.419	128260	0
+start	1624	rustc	crossbeam_utils	lib	1	0	256	line-tables-only	1797943450.424			
+end	1624	rustc	crossbeam_utils	lib	1	0	256	line-tables-only	1797943450.424	0.803	162660	0
+start	1687	rustc	encoding_rs_io	lib	1	0	256	line-tables-only	1797943451.337			
+end	1687	rustc	encoding_rs_io	lib	1	0	256	line-tables-only	1797943451.337	0.212	122364	0
+start	1704	rustc	memmap2	lib	1	0	256	line-tables-only	1797943451.638			
+end	1704	rustc	memmap2	lib	1	0	256	line-tables-only	1797943451.638	0.471	144260	0
+start	1747	rustc	globset	lib	0	0	256	line-tables-only	1797943452.222			
+end	1747	rustc	globset	lib	0	0	256	line-tables-only	1797943452.222	1.535	178016	0
+start	1853	rustc	itoa	lib	1	0	256	line-tables-only	1797943453.868			
+end	1853	rustc	itoa	lib	1	0	256	line-tables-only	1797943453.868	0.267	118108	0
+start	1874	rustc	build_script_build	bin	1	0	256	0	1797943454.246			
+start	1915	link	build_script_build	build_script_build					1797943454.630			
+end	1915	link	build_script_build	build_script_build					1797943454.630	0.096	56776	0
+end	1874	rustc	build_script_build	bin	1	0	256	0	1797943454.246	0.533	121288	0
+start	1924	rustc	termcolor	lib	1	0	256	line-tables-only	1797943454.876			
+end	1924	rustc	termcolor	lib	1	0	256	line-tables-only	1797943454.876	0.652	147272	0
+start	1983	rustc	serde_json	lib	1	0	256	line-tables-only	1797943455.655			
+end	1983	rustc	serde_json	lib	1	0	256	line-tables-only	1797943455.655	1.828	193560	0
+start	2076	rustc	grep_searcher	lib	0	0	256	line-tables-only	1797943457.603			
+end	2076	rustc	grep_searcher	lib	0	0	256	line-tables-only	1797943457.603	0.567	158304	0
+start	2116	rustc	crossbeam_epoch	lib	1	0	256	line-tables-only	1797943458.279			
+end	2116	rustc	crossbeam_epoch	lib	1	0	256	line-tables-only	1797943458.279	0.541	143160	0
+start	2157	rustc	serde	lib	1	0	256	line-tables-only	1797943458.933			
+end	2157	rustc	serde	lib	1	0	256	line-tables-only	1797943458.933	0.685	153624	0
+start	2196	rustc	same_file	lib	1	0	256	line-tables-only	1797943459.729			
+end	2196	rustc	same_file	lib	1	0	256	line-tables-only	1797943459.729	0.251	122528	0
+start	2224	rustc	build_script_build	bin	1	0	256	0	1797943460.098			
+start	2281	link	build_script_build	build_script_build					1797943460.631			
+end	2281	link	build_script_build	build_script_build					1797943460.631	0.098	56668	0
+end	2224	rustc	build_script_build	bin	1	0	256	0	1797943460.098	0.667	128684	0
+start	2297	rustc	walkdir	lib	1	0	256	line-tables-only	1797943461.045			
+end	2297	rustc	walkdir	lib	1	0	256	line-tables-only	1797943461.045	0.695	142328	0
+start	2357	rustc	grep_printer	lib	0	0	256	line-tables-only	1797943461.874			
+end	2357	rustc	grep_printer	lib	0	0	256	line-tables-only	1797943461.874	1.199	186992	0
+start	2434	rustc	crossbeam_deque	lib	1	0	256	line-tables-only	1797943463.185			
+end	2434	rustc	crossbeam_deque	lib	1	0	256	line-tables-only	1797943463.185	0.181	119232	0
+start	2442	rustc	grep_cli	lib	0	0	256	line-tables-only	1797943463.468			
+end	2442	rustc	grep_cli	lib	0	0	256	line-tables-only	1797943463.468	1.011	170180	0
+start	2542	rustc	grep_regex	lib	0	0	256	line-tables-only	1797943464.593			
+end	2542	rustc	grep_regex	lib	0	0	256	line-tables-only	1797943464.593	0.909	156556	0
+start	2612	rustc	build_script_build	bin	0	0	-	0	1797943465.606			
+start	2621	link	build_script_build	build_script_build					1797943465.883			
+end	2621	link	build_script_build	build_script_build					1797943465.883	0.089	56516	0
+end	2612	rustc	build_script_build	bin	0	0	-	0	1797943465.606	0.400	124928	0
+start	2633	rustc	grep	lib	0	0	256	line-tables-only	1797943466.139			
+end	2633	rustc	grep	lib	0	0	256	line-tables-only	1797943466.139	0.060	64868	0
+start	2641	rustc	ignore	lib	0	0	256	line-tables-only	1797943466.306			
+end	2641	rustc	ignore	lib	0	0	256	line-tables-only	1797943466.306	2.989	211744	0
+start	2805	rustc	anyhow	lib	1	0	256	line-tables-only	1797943469.409			
+end	2805	rustc	anyhow	lib	1	0	256	line-tables-only	1797943469.409	0.705	143916	0
+start	2870	rustc	textwrap	lib	1	0	256	line-tables-only	1797943470.240			
+end	2870	rustc	textwrap	lib	1	0	256	line-tables-only	1797943470.240	0.875	134372	0
+start	2943	rustc	lexopt	lib	1	0	256	line-tables-only	1797943471.228			
+end	2943	rustc	lexopt	lib	1	0	256	line-tables-only	1797943471.228	0.490	134352	0
+start	2991	rustc	rg	bin	0	0	256	line-tables-only	1797943471.832			
+start	3239	link	rg	rg					1797943478.151			
+end	3239	link	rg	rg					1797943478.151	0.467	178032	0
+end	2991	rustc	rg	bin	0	0	256	line-tables-only	1797943471.832	6.855	276056	0
