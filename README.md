@@ -195,8 +195,9 @@ releases need. Releases that exist now were published before the setting, so the
   and `-8` name the function `rust_eh_personality` in every object: a program that has none doesn't link, and one with
   the usual empty stub makes the backend panic with `IncompatibleSignature`
   ([#44](https://github.com/tinkworks/brrrlift/issues/44)). From `-9` on, an object built with `panic = "abort"` names it
-  only if it calls something that can still unwind, such as an `extern "C-unwind"` function, as LLVM's do. On Linux the
-  backend still fails in both ways: use LLVM for such a program there.
+  only if it calls something that can still unwind, such as an `extern "C-unwind"` function, as LLVM's do. A crate that
+  defines the stub and is built with `panic = "unwind"` still makes the backend panic. On Linux the backend still fails
+  in both ways: use LLVM for such a program there.
 - Deep recursion can overflow a stack that is enough for LLVM's code: one round of a recursion in nagz took 1616 bytes on
   the backend and 1248 on LLVM (debug build, Apple silicon, 2026-12-22, from `otool -tV` on both test binaries), so its
   test in a 1.5 MiB thread overflows. A larger stack (`RUST_MIN_STACK`, or `Builder::stack_size`) is the fix.
