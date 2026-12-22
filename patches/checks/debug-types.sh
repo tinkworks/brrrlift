@@ -43,8 +43,9 @@ rustup run "$toolchain" rustc --edition 2021 -g debug-types.rs -o llvm
 RUSTC_BOOTSTRAP=1 rustup run "$toolchain" rustc --edition 2021 -g -Zcodegen-backend="$backend" debug-types.rs -o clif
 
 # Addresses differ between the two builds. The backend also keeps its anonymous data's local symbols (`.Ldata12`), which
-# gdb names after an address that points into one; the value is the same.
-normalize() { sed -E -e 's/0x[0-9a-f]{5,}/0x_/g' -e 's/ <\.Ldata[0-9a-f]+>//g' -e 's/^\$[0-9]+ = //' -e 's/(^Process|process) [0-9]+/\1 _/'; }
+# gdb names after an address that points into one; the value is the same. Xcode's lldb warns once that it has no Rust
+# plugin, at a moment of its own, so the warning lands in different places of the two transcripts, or in one only.
+normalize() { sed -E -e '/^warning: This version of LLDB has no plugin for the language "rust"/d' -e 's/0x[0-9a-f]{5,}/0x_/g' -e 's/ <\.Ldata[0-9a-f]+>//g' -e 's/^\$[0-9]+ = //' -e 's/(^Process|process) [0-9]+/\1 _/'; }
 
 fail=0
 if [[ $gdb == yes ]]; then
