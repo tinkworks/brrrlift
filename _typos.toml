@@ -8,5 +8,6 @@ mek = "mek"
 SEH = "SEH"
 
 [files]
-# Measurement records: crate names and hashes as the builds printed them, not prose.
-extend-exclude = ["docs/memory-runs/"]
+# Measurement records: crate names and hashes as the builds printed them, and test names as nextest printed them, not
+# prose.
+extend-exclude = ["docs/memory-runs/", "docs/corpus-results/"]

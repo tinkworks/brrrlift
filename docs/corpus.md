@@ -4,8 +4,31 @@ The question ([#21](https://github.com/tinkworks/brrrlift/issues/21)): do progra
 as they do on LLVM? Each public tinkworks repository with Rust code, and a second corpus of widely used crates, ran its
 own tests on both backends, and the results were compared test by test, by name.
 
-**Status: the run is under way; the results, each difference explained and the unsupported names follow here when
-it ends.**
+<!-- results -->
+**Status: the run is under way.** Each repository is added here as it finishes; those not run yet are listed
+as such, and none of them counts as a result. The explanation of each difference and the unsupported names
+follow when it ends. Per-repository results (summary, each test by name on both sides, the reruns) are in
+[`docs/corpus-results/`](corpus-results/).
+
+### tinkworks repositories: 3 of 32 finished
+
+| Repository | Commit | Toolchain, backend | LLVM | Cranelift | Differing, after 5 reruns each | Unsupported names in test binaries |
+| --- | --- | --- | --- | --- | --- | --- |
+| lorz | `1b54428d37ae` | 1.99.1, `rustc-1.99.1-5` | 1 tests: 1 passed | 1 tests: 1 passed | 0 | 0 |
+| runz | `3c7e94f9ac61` | 1.99.1, `rustc-1.99.1-5` | 1 tests: 1 passed | 1 tests: 1 passed | 0 | 0 |
+| tenz | `d714159c953c` | 1.99.1, `rustc-1.99.1-5` | 1 tests: 1 passed | 1 tests: 1 passed | 0 | 0 |
+
+Not finished, not run yet: rune-i18n-lint, rune-render-lint, rune-goldens, kae-spectra-proc, rune-a11y-lint, kae-spectra-sys, rune-web-build, repo-upkeep, kae-spectra-host, perf-report, tlala, brrrlift, lock-rules, repo-rules, ci-verdict, ci-setup, release-plan, one-unit, reseetz, tot, pgmig, erk, rust-build, nagz, rok, pgmem, mek, waaagh, spectra.
+
+### Widely used crates: 0 of 14 finished
+
+| Repository | Commit | Toolchain, backend | LLVM | Cranelift | Differing, after 5 reruns each | Unsupported names in test binaries |
+| --- | --- | --- | --- | --- | --- | --- |
+None finished yet.
+
+Not finished, not run yet: ryu, half, num-bigint, memchr, hashbrown, crc32fast, chacha20, sha2, blake3, crossbeam, regex-automata, wide, safe_arch, glam.
+
+<!-- /results -->
 
 ## How
 
