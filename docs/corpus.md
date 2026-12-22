@@ -10,20 +10,35 @@ as such, and none of them counts as a result. The explanation of each difference
 follow when it ends. Per-repository results (summary, each test by name on both sides, the reruns) are in
 [`docs/corpus-results/`](corpus-results/).
 
-### tinkworks repositories: 3 of 32 finished
+### tinkworks repositories: 20 of 32 finished
 
 | Repository | Commit | Toolchain, backend | LLVM | Cranelift | Differing, after 5 reruns each | Unsupported names in test binaries |
 | --- | --- | --- | --- | --- | --- | --- |
+| brrrlift | `493833527967` | 1.100.1, `rustc-1.100.1-5` | 47 tests: 47 passed | 47 tests: 47 passed | 0 | 0 |
+| ci-setup | `56ec38ffd04b` | 1.100.1, `rustc-1.100.1-5` | 237 tests: 235 passed, 2 failed | 237 tests: 235 passed, 2 failed | 0 | 0 |
+| ci-verdict | `61561f374973` | 1.100.1, `rustc-1.100.1-5` | 250 tests: 250 passed | 250 tests: 250 passed | 0 | 0 |
+| kae-spectra-host | `b1e26cc5d322` | 1.99.1, `rustc-1.99.1-5` | 40 tests: 40 passed | 40 tests: 40 passed | 0 | 0 |
+| kae-spectra-proc | `10c75995abcb` | 1.99.1, `rustc-1.99.1-5` | 38 tests: 38 passed | 38 tests: 37 passed, 1 failed | 1: 1 the same in the reruns | 0 |
+| kae-spectra-sys | `add07df424c9` | 1.99.1, `rustc-1.99.1-5` | 21 tests: 20 passed, 1 skipped | 21 tests: 20 passed, 1 skipped | 0 | 0 |
+| lock-rules | `3ed609325626` | 1.100.1, `rustc-1.100.1-5` | 167 tests: 165 passed, 2 skipped | 167 tests: 165 passed, 2 skipped | 0 | 0 |
 | lorz | `1b54428d37ae` | 1.99.1, `rustc-1.99.1-5` | 1 tests: 1 passed | 1 tests: 1 passed | 0 | 0 |
+| perf-report | `d521ff5c7c2c` | 1.100.1, `rustc-1.100.1-5` | 102 tests: 100 passed, 2 failed | 102 tests: 100 passed, 2 failed | 0 | 0 |
+| release-plan | `f4ea0c3e0ff7` | 1.100.1, `rustc-1.100.1-5` | 220 tests: 220 passed | 220 tests: 220 passed | 0 | 0 |
+| repo-rules | `074bcd7a12ab` | 1.100.1, `rustc-1.100.1-5` | 103 tests: 98 passed, 5 failed | 103 tests: 98 passed, 5 failed | 0 | 0 |
+| repo-upkeep | `5789ae7ec6d7` | 1.100.1, `rustc-1.100.1-5` | 68 tests: 68 passed | 68 tests: 68 passed | 0 | 0 |
+| rune-a11y-lint | `4d7101d82f27` | 1.100.1, `rustc-1.100.1-5` | 40 tests: 40 passed | 40 tests: 40 passed | 0 | 0 |
+| rune-goldens | `ea5c7f076b25` | 1.100.1, `rustc-1.100.1-5` | 43 tests: 43 passed | 43 tests: 43 passed | 0 | 0 |
+| rune-i18n-lint | `a42cf1f24ebe` | 1.100.1, `rustc-1.100.1-5` | 2 tests: 2 passed | 2 tests: 2 passed | 0 | 0 |
+| rune-render-lint | `a5b5cbcf3bf4` | 1.100.1, `rustc-1.100.1-5` | 2 tests: 2 passed | 2 tests: 2 passed | 0 | 0 |
+| rune-web-build | `1241e5861305` | 1.100.1, `rustc-1.100.1-5` | 58 tests: 55 passed, 3 failed | 58 tests: 55 passed, 3 failed | 0 | 0 |
 | runz | `3c7e94f9ac61` | 1.99.1, `rustc-1.99.1-5` | 1 tests: 1 passed | 1 tests: 1 passed | 0 | 0 |
 | tenz | `d714159c953c` | 1.99.1, `rustc-1.99.1-5` | 1 tests: 1 passed | 1 tests: 1 passed | 0 | 0 |
+| tlala | `a7be076fedb2` | 1.100.1, `rustc-1.100.1-5` | 30 tests: 30 passed | 30 tests: 30 passed | 0 | 0 |
 
-Not finished, not run yet: rune-i18n-lint, rune-render-lint, rune-goldens, kae-spectra-proc, rune-a11y-lint, kae-spectra-sys, rune-web-build, repo-upkeep, kae-spectra-host, perf-report, tlala, brrrlift, lock-rules, repo-rules, ci-verdict, ci-setup, release-plan, one-unit, reseetz, tot, pgmig, erk, rust-build, nagz, rok, pgmem, mek, waaagh, spectra.
+Not finished, not run yet: one-unit, reseetz, tot, pgmig, erk, rust-build, nagz, rok, pgmem, mek, waaagh, spectra.
 
 ### Widely used crates: 0 of 14 finished
 
-| Repository | Commit | Toolchain, backend | LLVM | Cranelift | Differing, after 5 reruns each | Unsupported names in test binaries |
-| --- | --- | --- | --- | --- | --- | --- |
 None finished yet.
 
 Not finished, not run yet: ryu, half, num-bigint, memchr, hashbrown, crc32fast, chacha20, sha2, blake3, crossbeam, regex-automata, wide, safe_arch, glam.

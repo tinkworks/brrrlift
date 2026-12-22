@@ -1,0 +1,12 @@
+name	lock-rules
+url	https://github.com/tinkworks/lock-rules
+commit	3ed6093256264025a4df9f67fce22a2502692926
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	167 tests: 165 passed, 2 skipped; build 12 s, tests 11 s, target 182 MB, nextest exit 0
+clif	167 tests: 165 passed, 2 skipped; build 10 s, tests 17 s, target 189 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

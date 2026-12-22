@@ -1,0 +1,12 @@
+name	rune-goldens
+url	https://github.com/tinkworks/rune-goldens
+commit	ea5c7f076b25fba3a1b0f93db3d9a9912fd58247
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	43 tests: 43 passed; build 9 s, tests 2 s, target 97 MB, nextest exit 0
+clif	43 tests: 43 passed; build 8 s, tests 2 s, target 111 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

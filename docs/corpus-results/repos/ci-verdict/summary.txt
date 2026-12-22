@@ -1,0 +1,12 @@
+name	ci-verdict
+url	https://github.com/tinkworks/ci-verdict
+commit	61561f374973c37969b19da6d76c029b1455477a
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	250 tests: 250 passed; build 14 s, tests 40 s, target 228 MB, nextest exit 0
+clif	250 tests: 250 passed; build 14 s, tests 54 s, target 262 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

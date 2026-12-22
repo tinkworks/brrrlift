@@ -1,0 +1,12 @@
+name	brrrlift
+url	https://github.com/tinkworks/brrrlift
+commit	49383352796783a32946df4a1a41bcce32a02e8a
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	47 tests: 47 passed; build 6 s, tests 3 s, target 70 MB, nextest exit 0
+clif	47 tests: 47 passed; build 6 s, tests 3 s, target 80 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

@@ -1,0 +1,12 @@
+name	rune-i18n-lint
+url	https://github.com/tinkworks/rune-i18n-lint
+commit	a42cf1f24ebe7ad34dcb4f5fa0df0698bd0741b2
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	2 tests: 2 passed; build 6 s, tests 1 s, target 50 MB, nextest exit 0
+clif	2 tests: 2 passed; build 5 s, tests 1 s, target 56 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0
