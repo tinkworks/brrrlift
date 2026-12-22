@@ -2,7 +2,7 @@
 # Builds debug-types.rs with `-g`, with LLVM and with the Cranelift backend, and prints each of its statics at the
 # `// break` line, through rustc's wrappers and their pretty printers: in gdb (`print` and `ptype`) on Linux, and in
 # lldb (`target variable`) on macOS, or on Linux too with `LLDB=<lldb>` set. Fails unless the backend's transcript is
-# LLVM's, addresses taken out. Then `llvm-dwarfdump --verify` checks every object the backend wrote, in one codegen
+# LLVM's, addresses taken out. Enums with a 128-bit tag must show as bytes, and `debug = 1` has no types. Then `llvm-dwarfdump --verify` checks every object the backend wrote, in one codegen
 # unit and in 16.
 #
 #   debug-types.sh <toolchain> <backend> <empty work directory>
@@ -133,4 +133,29 @@ for cgus in 1 16; do
     fail=1
   fi
 done
+
+# An `Option<u128>` as bytes: described as LLVM does it, lldb shows a `Some` as `None`.
+for want in 'OPTION u8[32]' 'NICHE u8[16]'; do
+  found=0
+  for o in objects-1/*.rcgu.o; do
+    # Not `grep -q`: it stops reading at the first match, and pipefail then reports the writer's broken pipe.
+    if "${dwarfdump[@]}" --name "${want% *}" "$o" | grep -F "DW_AT_type" | grep -F "\"${want#* }\"" >/dev/null; then found=1; fi
+  done
+  [[ $found -eq 1 ]] || { echo "::error::wide::${want% *} isn't ${want#* } in the backend's debug info"; fail=1; }
+done
+
+# `debug = 1` has functions and lines, no types or statics, as on LLVM.
+mkdir objects-limited
+RUSTC_BOOTSTRAP=1 rustup run "$toolchain" rustc --edition 2021 -C debuginfo=1 -Zcodegen-backend="$backend" -C save-temps \
+  -C codegen-units=1 debug-types.rs -o objects-limited/clif
+"${dwarfdump[@]}" --debug-info objects-limited/*.rcgu.o >limited.txt
+if ! grep -q DW_TAG_subprogram limited.txt; then
+  echo "::error::debug = 1 has no functions in its debug info"
+  fail=1
+elif grep -E 'DW_TAG_(variable|structure_type|enumeration_type|array_type|pointer_type)' limited.txt >limited.types; then
+  echo "::error::debug = 1 has $(wc -l <limited.types) types or statics in its debug info"
+  fail=1
+else
+  echo "debug = 1: functions, no types and no statics"
+fi
 exit "$fail"

@@ -4,6 +4,13 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+### Added
+
+- Linux: `brrrlift cargo` and `brrrlift env` fit a build to its container's memory: a rustc waits until what that crate
+  took last time fits, and one that the kernel kills for lack of memory runs once more, alone
+  ([#31](https://github.com/tinkworks/brrrlift/issues/31)). `BRRRLIFT_MEMORY_BUDGET=off` turns it off.
+- `brrrlift limits`: prints the memory limits it read and whether rustcs wait.
+
 ### Fixed
 
 - Apple silicon: a program built with the backend catches panics and drops values as they pass, as on Linux
@@ -13,10 +20,15 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
 - macOS: backtraces of code the backend built name the right functions, files and lines, and lldb stops at a line and
   prints statics of simple types ([#39](https://github.com/tinkworks/brrrlift/issues/39)). It needs build `-8` or later, or one built
   with this version, and a clean target folder as above.
+- Apple silicon: `no_std` programs with `panic = "abort"` build again, without a `rust_eh_personality` or with an empty one
+  ([#44](https://github.com/tinkworks/brrrlift/issues/44)). Builds `-7` and `-8` broke them; it needs `-9` or later, or one
+  built with this version. If `brrrlift build` then says that patch 0004 neither applies nor is in the source, an
+  unreleased version patched it: delete `src` in `~/.cache/brrrlift` (or in `$BRRRLIFT_HOME`).
 - gdb and lldb show structs, enums (`Option` too), unions, references, raw pointers, `Box`, `&str`, slices, trait
   objects, function pointers and atomics in a program built with the backend as in one built with LLVM, where they
   showed raw bytes or a bare pointer, and gdb loads rustc's pretty printers for `Vec`, `String`, `HashMap` and the rest
-  ([#49](https://github.com/tinkworks/brrrlift/issues/49)). It needs a backend built with this version, and a clean
+  ([#49](https://github.com/tinkworks/brrrlift/issues/49)). With `debug = 1` a program now has no types and no
+  statics in its debug info, as on LLVM. It needs build `-11` or later, or one built with this version, and a clean
   target folder as above.
 
 ## [0.1.0] - 2026-12-21

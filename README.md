@@ -44,39 +44,79 @@ saves build time only where the profile makes LLVM optimize (simee's desktop dep
 
 ## Memory
 
-Does a build need more memory on Cranelift? Not on the two workspaces measured: the job count moved the peak far more
-than the back end did. At the same settings, Cranelift's build peaked at 0.89 to 1.00 times LLVM's anon memory; on the
-crate with the largest rustc, rust-analyzer's `hir_ty`, that rustc took 1056 MiB against 1101 MiB (**0.96**). The
-largest link took more, 1.11 to 1.14 times, and so did some crates: `intern` 1.17 to 1.19 times. Going from one job to four raised the build's peak 1.7 to 2.4 times on both back ends, while the largest single
-rustc grew 0 to 10%. Median of 3 alternating cold builds, on a 4 vCPU Xeon VM, x86_64 Linux, 3.85 GiB, 2026-12-22,
-rustc 1.100.1 and backend build `rustc-1.100.1-5`; every run, the commands and the uncertainty are in
-[`docs/memory.md`](docs/memory.md). In rust-analyzer's checkout at `f7b00e7`, with the backend installed:
-`MEASURE_JOBS="1 default" MEASURE_CGUS="256 16" python3 scripts/measure-memory.py matrix 'cargo build --locked -p
-rust-analyzer'`.
+On Linux, `brrrlift cargo` and `brrrlift env` fit the build to the memory it runs inside. cargo still starts as many
+rustcs as it would by itself (one per CPU, a container's CPU quota included); a rustc that doesn't fit waits:
 
+- **What is free.** The `memory.max` and `memory.high` of the process's own cgroup and of every parent (cgroup v2;
+  `memory.limit_in_bytes` on v1), less what is in use (the file cache doesn't count, since it can be reclaimed), and
+  the machine's `MemAvailable`: the tightest of them, with a tenth of each limit, or of what the machine has
+  available, kept back for cargo, the linker and the shell. `brrrlift limits` prints what it read, from where, and
+  exits 3 if something couldn't be read; a build says it too. A limit whose use can't be read leaves no room; one that
+  can't be read itself is left out, and the others decide; with no memory read at all one rustc runs at a time.
+- **What a rustc needs.** What that crate's rustc, or the link it ran, took at its peak last time, recorded in a ledger
+  under the target directory (`BRRRLIFT_LEDGER`, which `env` prints). Without a record 0.5 GiB: in a simulation of the
+  recorded cold builds, none of them then waits with 0.8 GiB available per CPU
+  ([`docs/memory.md`](docs/memory.md), "What a crate without a record needs").
+- **When it starts.** When what it needs fits beside what the running rustcs still grow to, or when no rustc runs.
+  While one runs, no rustc starts ahead of one that came first and waits; when the last one ends, whichever looks
+  first starts. After an hour's wait it starts anyway. A wait over a second prints one line: `brrrlift: holding
+  serde_core: it needs 0.5 GiB, 0.4 GiB free, 2 rustcs running`.
+- **A rustc the kernel kills for lack of memory runs once more, alone**, when it died of SIGKILL and its cgroup's
+  `oom_kill` count went up. No other failure is run again: not when the kernel kills the linker, a build script or cargo
+  instead, and a second kill fails the build (exit 137 from that rustc). In a systemd service or a
+  `systemd-run` scope with a limit, set `OOMPolicy=continue`: by default systemd stops all of it at the first kill
+  (a scope since systemd 253).
+- The wait and retry lines go straight to cargo's own stderr when that is a terminal or a pipe: cargo stores a rustc's
+  stderr and replays it whenever the crate is fresh, so they would come back on later builds. Where cargo's stderr is a
+  file, and on macOS, they go through cargo, which replays them.
 
-| Build, codegen-units 256 | Build peak (anon), 1 job | 4 jobs | Largest rustc | Largest link |
-| --- | --- | --- | --- | --- |
-| rust-analyzer, LLVM | 934 MiB | 1687 MiB | 1101 MiB | 1333 MiB |
-| rust-analyzer, Cranelift | 900 MiB | 1600 MiB | 1056 MiB | 1504 MiB |
+`BRRRLIFT_MEMORY_BUDGET` (such as `6G`) also limits what the running rustcs may take together; on Linux a rustc still
+waits when less than it needs is free. **`BRRRLIFT_MEMORY_BUDGET=off` turns all of this off**: no waits, no retry.
 
-That is two workspaces with their dependencies at `opt-level = 0`, built with `cargo build`, and none of them failed:
-it does not reproduce a build killed only on Cranelift, and says nothing yet of `opt-level = 2` dependencies or of many
-test binaries linked at once.
+On macOS and Windows all of this is off unless `BRRRLIFT_MEMORY_BUDGET` is a size. brrrlift reads no memory there (a
+Mac's free pages are low whenever its file cache is full, which held back builds that fit), so the budget alone decides,
+each running rustc counts at its whole estimate, and with no `oom_kill` count a kill is never retried. On Windows the
+peaks aren't recorded either.
 
-Until brrrlift fits a build to its limits ([#31](https://github.com/tinkworks/brrrlift/issues/31)), a CI job should
-give the build a memory limit and a job count that fits it:
+A CI job should still run in a container with a memory limit and no swap (`docker run --memory 6g --memory-swap 6g`):
+brrrlift sees that limit, the retry needs a cgroup to count kills in, and a build that still doesn't fit fails alone,
+not the machine and the jobs beside it.
 
-1. Run the job in a container with a memory limit and no swap (`docker run --memory 6g --memory-swap 6g`), so a build
-   that doesn't fit fails alone, not the machine.
-2. Measure the job's own build once, at one job and at the default, under that limit, on the runner type:
-   `MEASURE_MEMORY_MAX=6G MEASURE_JOBS="1 default" MEASURE_CGUS=256 python3 scripts/measure-memory.py matrix '<the
-   job's cargo command>'`.
-3. Keep a quarter of the limit free and take the largest `CARGO_BUILD_JOBS` that fits: at one job the build needs its
-   one-job peak, and each job beyond the first adds about (default peak − one-job peak) / (CPUs − 1): 210 to 250 MiB
-   on rust-analyzer. That is a straight line from one job to four; two and three jobs were not measured, so check the
-   number you pick with one more run. If even one job doesn't fit, the limit is too small for the build, on either
-   back end.
+Measured on the shape of the build in [#31](https://github.com/tinkworks/brrrlift/issues/31): a cold
+`brrrlift cargo test --no-run` of a generated workspace (`scripts/gen-link-workspace.py`: dependencies at
+`opt-level = 2`, four large crates at `opt-level = 0` with line tables, 14 test binaries that link them all), on a 4
+vCPU Xeon @ 2.40GHz VM, x86_64 Linux 6.1, 7.85 GiB, no swap, 2026-12-22, rustc 1.100.1 and backend `rustc-1.100.1-5`.
+Commands, every run and the load are in [`docs/memory.md`](docs/memory.md):
+
+| Cranelift, cold | brrrlift without limits (0.1.1) | with the waits |
+| --- | --- | --- |
+| In a cgroup with `MemoryMax=1600M`, no swap (`systemd-run --scope`), 4 jobs | killed, 1 run: rustc OOM-killed, exit 101 after 83 s | passes, 3 of 3: 289, 418 and 291 s |
+| Memory to spare (7.45 GiB cgroup limit), 5 runs each, alternating | 144.2 s (122.4–155.2) | 143.6 s (135.4–157.3), no line from brrrlift |
+
+These runs took 1 GiB for a crate without a record, not today's 0.5 GiB, which no run of this workspace has tried under a
+limit: in the simulation it finishes sooner there, and can go over the limit, where the retry has to save the build. It
+can only do that when a rustc is what the kernel kills.
+
+CI tests today's version in a real limit (`scripts/check-memory-limit.py`: 800 MiB, no swap, on GitHub's x86_64 Linux
+runner, cgroup v2, with LLVM): three crates whose rustcs take 500 MiB each build one after the other and nothing is
+killed, and a library's rustc that the kernel kills after its metadata is written runs again and the build passes. With
+`BRRRLIFT_MEMORY_BUDGET=off` both builds fail there. These are small generated builds; cgroup v1 and a container's
+own view of its cgroup are tested with pretend files only.
+
+Does a build need more memory on Cranelift? Not on the three workspaces measured: the job count moved the peak far
+more than the back end did. On the generated one above, at 4 jobs, Cranelift's build peaked at 2318 MiB of anon memory
+against LLVM's 2560 (0.91) and took 0.73 of LLVM's time; its test-binary links took 1.32 times LLVM's (366 against 277
+MiB), but they are small beside the large crates' rustcs. On rust-analyzer and ripgrep (dependencies at `opt-level =
+0`, `cargo build`), 0.89 to 1.00 times; the largest rustc, rust-analyzer's `hir_ty` at one job, 1056 MiB against 1101 MiB; one job
+to four raised the build's peak 1.7 to 2.4 times on both back ends. So none of these reproduces a build killed only on
+Cranelift, and why the issue's build was killed only on Cranelift is still unexplained.
+
+| Build, 4 jobs | Build peak (anon) | Largest rustc | Largest link |
+| --- | --- | --- | --- |
+| generated, `cargo test --no-run`, LLVM | 2560 MiB | 812 MiB | 277 MiB |
+| generated, `cargo test --no-run`, Cranelift | 2318 MiB | 728 MiB | 366 MiB |
+| rust-analyzer, `cargo build`, LLVM | 1687 MiB | 1137 MiB | 1334 MiB |
+| rust-analyzer, `cargo build`, Cranelift | 1600 MiB | 1071 MiB | 1503 MiB |
 
 ## Use
 
@@ -105,10 +145,12 @@ $ readelf -p .comment target/brrrlift/debug/simee | grep cranelift
 | `brrrlift path [--tag TAG]` | the installed backend for this directory's compiler: the newest build installed, or `TAG` |
 | `brrrlift env [--tag TAG]` | the `NAME=value` environment that makes cargo use it, for CI and other tools |
 | `brrrlift cargo [--tag TAG] ARGS...` | runs cargo with that environment |
+| `brrrlift limits` | the memory limits read here, where from, the budget, and whether rustcs wait ("Memory" above) |
 
 How `cargo` uses it: brrrlift sets itself as `RUSTC_WRAPPER` and adds `-Zcodegen-backend=<backend>` to each rustc
 call, with `RUSTC_BOOTSTRAP=1` for rustc only (cargo and build scripts still see a stable compiler). A
-`RUSTC_WRAPPER` you already had (sccache) still runs, inside it. Your `RUSTFLAGS` and `.cargo/config.toml`
+`RUSTC_WRAPPER` you already had (sccache) still runs, inside it; rustc may then run outside brrrlift's process tree, so
+its peak isn't recorded and each crate keeps the 0.5 GiB estimate. Your `RUSTFLAGS` and `.cargo/config.toml`
 rustflags are untouched. Output goes to `target/brrrlift` unless `CARGO_TARGET_DIR` is set, so switching between
 LLVM and Cranelift never rebuilds the other.
 
@@ -123,6 +165,7 @@ use the newest build installed (one `brrrlift build` made here counts as the old
 | 0 | done |
 | 1 | a step failed (rustup, git, the build, the smoke program, a SHA-256 mismatch) |
 | 2 | no backend for this compiler: none installed, no release has it, or it is not a stable release (`build` it) |
+| 3 | `brrrlift limits`: a limit couldn't be read (it prints what it could, and each problem) |
 | other | `brrrlift cargo` returns cargo's own code |
 
 ## Releases
@@ -168,7 +211,7 @@ curl -fsSL -o backend.so "$url" && echo "<sha256>  backend.so" | sha256sum -c -
 brrrlift install --tag "$tag"    # or let brrrlift fetch and check it, then `brrrlift cargo --tag "$tag" ...`
 ```
 
-Pin a tag `-2` or later, for 1.99.1 and 1.100.1 `-5` or later (on Apple silicon `-8`: `-7` is the first that catches panics, `-8` the first with right backtraces), never "the newest". Their builds `-2` to `-4` can't be replaced either, but lack the x86 patch (0002), so a program that uses
+Pin a tag `-2` or later, for 1.99.1 and 1.100.1 `-5` or later (on Apple silicon `-8`: `-7` is the first that catches panics, `-8` the first with right backtraces, `-9` the first that builds `no_std` programs with `panic = "abort"`), never "the newest". Their builds `-2` to `-4` can't be replaced either, but lack the x86 patch (0002), so a program that uses
 one of its instructions stops, or gets a wrong `min` or `max` for NaN and zeros; a pin that follows `rustc-<version>` alone gets build 1, which can still be replaced as above.
 
 ### Immutable releases (the owner's step)
@@ -191,14 +234,23 @@ releases need. Releases that exist now were published before the setting, so the
   nothing on the way, and where no code built by LLVM catches it, the program aborts ("failed to initiate panic, error
   5"). On an Intel Mac, which no release is for, unwinding stays off (upstream writes no unwind tables there), and
   Windows can't unwind under cg_clif at all.
+- A **`no_std` program with `panic = "abort"`** builds on Apple silicon with `-9` or later, and with `-6` and before. `-7`
+  and `-8` name the function `rust_eh_personality` in every object: a program that has none doesn't link, and one with
+  the usual empty stub makes the backend panic with `IncompatibleSignature`
+  ([#44](https://github.com/tinkworks/brrrlift/issues/44)). From `-9` on, an object built with `panic = "abort"` names it
+  only if it calls something that can still unwind, such as an `extern "C-unwind"` function, as LLVM's do. A crate that
+  defines the stub and is built with `panic = "unwind"` still makes the backend panic. On Linux the backend still fails
+  in both ways: use LLVM for such a program there.
 - Deep recursion can overflow a stack that is enough for LLVM's code: one round of a recursion in nagz took 1616 bytes on
   the backend and 1248 on LLVM (debug build, Apple silicon, 2026-12-22, from `otool -tV` on both test binaries), so its
   test in a 1.5 MiB thread overflows. A larger stack (`RUST_MIN_STACK`, or `Builder::stack_size`) is the fix.
-- On Apple silicon `scripts/check-panics.sh` compares a program that catches panics in some 30 ways with LLVM's, and
-  runs for each Mac backend before it is published. A panic can't start in or cross inline assembly (upstream's limit).
+- On Apple silicon `scripts/check-panics.sh` compares a program that catches panics in some 30 ways with LLVM's, builds a
+  `no_std` crate with `panic = "abort"` as a program, a staticlib in a C program and a library in a std program, and runs
+  for each Mac backend before it is published. A panic can't start in or cross inline assembly (upstream's limit).
 - brrrlift carries six patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
-  form Apple's linker takes (0004). Three, a call's line in a backtrace (0003), debug info on macOS (0005) and debug
-  info types (0006), are under "Inline asm, backtraces and debuggers" below. Two are for x86: the 256- and 512-bit `pclmulqdq` intrinsics,
+  form Apple's linker takes, which with `panic = "abort"` name `rust_eh_personality` only where LLVM's objects do (0004).
+  Three, a call's line in a backtrace (0003), debug info on macOS (0005) and debug info types (0006), are under "Inline
+  asm, backtraces and debuggers" below. Two are for x86: the 256- and 512-bit `pclmulqdq` intrinsics,
   without which crc32fast (png, zip) aborted on a host with VPCLMULQDQ, and 24 more x86 intrinsics (the shifts by a
   count in a register, `rcp`, `rsqrt` and the 256-bit `min`, `max`, `cvt.ps2dq` and `vcvtps2ph`), without which
   a desktop app's tests aborted in `_mm_srl_epi32`. The latter (0002) makes upstream's 128-bit `min` and `max` return
@@ -239,17 +291,18 @@ releases need. Releases that exist now were published before the setting, so the
   - gdb breaks on a line, steps over and into calls, `finish`es with the returned value and walks the stack as on LLVM
     (`patches/checks/debugger.sh`). Neither debugger shows arguments or local variables: the backend writes no
     debuginfo for them ([#36](https://github.com/tinkworks/brrrlift/issues/36)).
-  - With patch 0006 both debuggers print a static as on LLVM, whatever its type: structs, tuple structs, generic and
+  - With patch 0006 both debuggers print a static of these types as on LLVM: structs, tuple structs, generic and
     packed ones, enums (fieldless, with fields, with negative tags, niche-encoded like `Option<&T>` and
     `Option<Option<bool>>`), unions, references, raw pointers, `Box`, `&str`, slices, trait objects, function
     pointers, atomics and recursive types; `Vec`, `String`, `HashMap`, `Rc`, `Arc`, `Cell` and `RefCell` through
     rustc's pretty printers, which gdb now loads from the program (`.debug_gdb_scripts`), as from LLVM's.
-    `patches/checks/debug-types.sh` prints 66 statics with `print` and `ptype` in gdb on x86_64 Linux and with `target
+    `patches/checks/debug-types.sh` prints 67 statics with `print` and `ptype` in gdb on x86_64 Linux and with `target
     variable` in lldb on macOS, compares each with LLVM's, and runs `llvm-dwarfdump --verify` on the backend's
-    objects. Closures, coroutines and function items still show as raw bytes. An enum whose tag values don't fit in
-    64 bits shows as raw bytes too (gdb can't read LLVM's either). Builds published before the patch show every
-    struct and enum as raw bytes, and a `&str` or a slice as a bare pointer
-    ([#49](https://github.com/tinkworks/brrrlift/issues/49)).
+    objects. Closures, coroutines and function items still show as raw bytes. So does an enum with fields and a tag wider
+    than 64 bits, such as `Option<u128>` and `Option<NonZeroU128>`: the debuggers can't read such a tag, and on LLVM's
+    build lldb shows a `Some(1 << 100)` as `None`. An enum without fields does if a value needs more than 64 bits.
+    With `debug = 1` there are no types and no statics, as on LLVM. Builds before `-11` show every struct and enum as
+    raw bytes, and a `&str` or a slice as a bare pointer ([#49](https://github.com/tinkworks/brrrlift/issues/49)).
 - `opt-level` overrides do less: Cranelift's optimizer is not LLVM's.
 - Windows hosts: the names are there, the build has not been run.
 - Keep shipped artifacts on LLVM.

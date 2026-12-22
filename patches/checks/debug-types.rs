@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::marker::PhantomData;
-use std::num::{NonZeroU32, Wrapping};
+use std::num::{NonZeroU32, NonZeroU128, Wrapping};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -87,6 +87,21 @@ struct Tree {
     children: &'static [Tree],
 }
 
+struct Wrap<T>(T);
+
+// Each level names a larger type, without end.
+enum Grows<T> {
+    More(fn(&Grows<Wrap<T>>)),
+    Item(T),
+}
+
+// Not compared: a debugger can't read a tag of 128 bits, and lldb shows LLVM's `Some(1 << 100)` as `None`. The backend
+// shows these as bytes, which debug-types.sh looks up in the object.
+mod wide {
+    pub static OPTION: Option<u128> = Some(1 << 100);
+    pub static NICHE: Option<super::NonZeroU128> = super::NonZeroU128::new(5);
+}
+
 fn triple(x: i32) -> i32 {
     x * 3
 }
@@ -152,6 +167,8 @@ static DURATION: Duration = Duration::from_secs(3);
 static LAST: Node = Node { value: 2, next: None };
 static LIST: Node = Node { value: 1, next: Some(&LAST) };
 static TREE: Tree = Tree { name: "root", children: &[Tree { name: "leaf", children: &[] }] };
+
+static GROWS: Grows<u8> = Grows::Item(5);
 
 static mut STRING: String = String::new();
 static mut VEC: Vec<i32> = Vec::new();
@@ -231,6 +248,7 @@ fn main() {
         LAST,
         LIST,
         TREE,
+        GROWS,
         STRING,
         VEC,
         BOXED,
@@ -241,6 +259,7 @@ fn main() {
         REF_CELL,
         MAP
     );
+    std::hint::black_box((&wide::OPTION, &wide::NICHE));
     unsafe {
         STRING.push_str("owned");
         VEC.extend([4, 5, 6]);

@@ -17,7 +17,8 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     ("0003-call-debug-loc", include_str!("../patches/0003-call-debug-loc.patch")),
     // Panics on Apple silicon: the unwind tables in the form Apple's linker takes. ELF's are unchanged. Its hunks have two
     // lines of context (`git diff -U2`), not three: the third differs between 1.99.1's source and 1.100.1's.
-    // `scripts/check-panics.sh` compares a program that catches panics with LLVM's.
+    // With `panic = "abort"` only what can still unwind names the personality function, which a `no_std` program needn't
+    // have (#44). `scripts/check-panics.sh` compares programs of both kinds with LLVM's.
     ("0004-macos-arm64-unwinding", include_str!("../patches/0004-macos-arm64-unwinding.patch")),
     // Debug info in Mach-O objects as LLVM writes it: offsets between debug sections as plain numbers, addresses with
     // their section's own address, and each function also with line tables only. Without it backtraces and lldb found
@@ -28,7 +29,8 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     // pointers, `&str`, slices, trait objects, `Box`, function pointers, and the generic parameters of each. Before it
     // the backend described only numbers, `bool`, `char`, arrays and tuples, and showed the rest as bytes (#49). It
     // also writes `.debug_gdb_scripts`, which loads rustc's gdb pretty printers. Also `git diff -U2`, without `index`
-    // lines. `patches/checks/debug-types.sh` compares gdb's and lldb's view of every kind of static with LLVM's.
+    // lines. `patches/checks/debug-types.sh` compares gdb's and lldb's view of every kind of static with LLVM's. No line
+    // that patch 0005 adds may change here: a source that has both would then fail the next build.
     ("0006-debug-types", include_str!("../patches/0006-debug-types.patch")),
 ];
 

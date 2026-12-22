@@ -87,10 +87,26 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs b/compiler/ru
 +            gdb_scripts: gdb::scripts_section(tcx),
          })
      }
+@@ -280,4 +284,8 @@ pub(crate) fn define_function<'tcx>(
+             entry.set(gimli::DW_AT_linkage_name, AttributeValue::StringRef(linkage_name_id));
+         }
++        // Types only with full debuginfo, as in the LLVM backend: `debug = 1` has none either. (A new name
++        // would need a line that patch 0005 adds, and that patch must stay recognizable.)
++        let line_tables_only = tcx.sess.opts.debuginfo != DebugInfo::Full;
++
+         // Gdb requires DW_AT_name. Otherwise the DW_TAG_subprogram is skipped.
+         entry.set(gimli::DW_AT_name, AttributeValue::StringRef(name_id));
+@@ -312,5 +320,5 @@ pub(crate) fn define_static<'tcx>(
+         data_id: DataId,
+     ) {
+-        if tcx.sess.opts.debuginfo == DebugInfo::LineTablesOnly {
++        if tcx.sess.opts.debuginfo != DebugInfo::Full {
+             return;
+         }
 diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs
 --- a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs
 +++ b/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs
-@@ -10,4 +10,15 @@
+@@ -10,7 +10,45 @@
  use crate::{DebugContext, FullyMonomorphizedLayoutCx};
  
 +// The types below are described as rustc's LLVM backend describes them for DWARF (its
@@ -106,7 +122,37 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +
  #[derive(Default)]
  pub(crate) struct TypeDebugContext<'tcx> {
-@@ -48,16 +59,34 @@ pub(crate) fn debug_type<'tcx>(
+     type_map: FxHashMap<Ty<'tcx>, UnitEntryId>,
++    /// The structs, unions and enums whose fields are being described, the outermost first.
++    adt_stack: Vec<(DefId, ty::GenericArgsRef<'tcx>)>,
++}
++
++impl<'tcx> TypeDebugContext<'tcx> {
++    /// Call before describing the fields of `ty`, a struct, union or enum, and pop `adt_stack` after.
++    /// False, and nothing to pop, if `ty` is a recursive type that grows without end, as in
++    /// `enum E<T> { More(*const E<Wrap<T>>), Item(T) }`: it then stays without fields. The rule is the
++    /// LLVM backend's, in its `type_map::build_type_with_children`.
++    fn enter_adt(&mut self, ty: Ty<'tcx>) -> bool {
++        let ty::Adt(def, args) = *ty.kind() else { unreachable!() };
++        let stack = &self.adt_stack;
++        let grows = stack.iter().enumerate().rev().skip(1).any(|(index, (ancestor, ancestor_args))| {
++            *ancestor == def.did()
++                && args.types().zip(ancestor_args.types()).any(|(arg, ancestor_arg)| {
++                    arg != ancestor_arg
++                        && arg.contains(ancestor_arg)
++                        && stack[index + 1..]
++                            .iter()
++                            .all(|(_, args)| args.types().any(|arg| arg.contains(ancestor_arg)))
++                })
++        });
++        if !grows {
++            self.adt_stack.push((def.did(), args));
++        }
++        !grows
++    }
+ }
+ 
+@@ -48,16 +86,34 @@ pub(crate) fn debug_type<'tcx>(
                  len.try_to_target_usize(tcx).expect("expected monomorphic const in codegen"),
              ),
 -            // ty::Slice(_) | ty::Str
@@ -149,13 +195,13 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +            // unsafe binder show as their bytes.
              // FIXME implement remaining types and add unreachable!() to the fallback branch
              _ => self.placeholder_for_type(tcx, type_dbg, ty),
-@@ -68,5 +97,4 @@ pub(crate) fn debug_type<'tcx>(
+@@ -68,5 +124,4 @@ pub(crate) fn debug_type<'tcx>(
          type_id
      }
 -
      fn basic_type<'tcx>(&mut self, tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> UnitEntryId {
          let (name, encoding) = match ty.kind() {
-@@ -119,4 +147,7 @@ fn array_type<'tcx>(
+@@ -119,4 +174,7 @@ fn array_type<'tcx>(
      }
  
 +    /// `&T`, `*const T`, `*mut T` and `Box<T>`. A thin one is a `DW_TAG_pointer_type`; a wide
@@ -163,7 +209,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +    /// `vtable`), named like the pointer: rustc's pretty printers find `&str` and slices by it.
      fn pointer_type<'tcx>(
          &mut self,
-@@ -126,22 +157,459 @@ fn pointer_type<'tcx>(
+@@ -126,22 +184,471 @@ fn pointer_type<'tcx>(
          pointee_type: Ty<'tcx>,
      ) -> UnitEntryId {
 -        let pointee_dw_ty = self.debug_type(tcx, type_dbg, pointee_type);
@@ -187,18 +233,18 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +        let Some((addr_name, extra_name)) = field_names else {
 +            return self.thin_pointer_type(pointee_dw_ty, Some(&name));
 +        };
-+
-+        let ptr_layout = cx.layout_of(ptr_type);
-+        let root = self.dwarf.unit.root();
-+        let type_id =
-+            self.composite_type(root, gimli::DW_TAG_structure_type, &name, ptr_layout, None);
-+        type_dbg.type_map.insert(ptr_type, type_id);
  
 -        if !tcx.type_has_metadata(ptr_type, ty::TypingEnv::fully_monomorphized()) {
 -            let pointer_type_id =
 -                self.dwarf.unit.add(self.dwarf.unit.root(), gimli::DW_TAG_pointer_type);
 -            let pointer_entry = self.dwarf.unit.get_mut(pointer_type_id);
 -            pointer_entry.set(gimli::DW_AT_type, AttributeValue::UnitRef(pointee_dw_ty));
++        let ptr_layout = cx.layout_of(ptr_type);
++        let root = self.dwarf.unit.root();
++        let type_id =
++            self.composite_type(root, gimli::DW_TAG_structure_type, &name, ptr_layout, None);
++        type_dbg.type_map.insert(ptr_type, type_id);
++
 +        // A `Box`'s fields are its `Unique` and allocator: take a raw pointer's instead.
 +        let layout = if ptr_type.is_box() {
 +            cx.layout_of(Ty::new_mut_ptr(tcx, pointee_type))
@@ -341,6 +387,9 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +        let type_id =
 +            self.composite_type(scope, gimli::DW_TAG_structure_type, &name, layout, access);
 +        type_dbg.type_map.insert(struct_type, type_id);
++        if !type_dbg.enter_adt(struct_type) {
++            return type_id;
++        }
 +        self.generic_type_params(tcx, type_dbg, type_id, struct_type);
 +
 +        let variant_def = adt_def.non_enum_variant();
@@ -363,6 +412,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +            );
 +        }
 +
++        type_dbg.adt_stack.pop();
 +        type_id
 +    }
 +
@@ -380,6 +430,9 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +
 +        let type_id = self.composite_type(scope, gimli::DW_TAG_union_type, &name, layout, None);
 +        type_dbg.type_map.insert(union_type, type_id);
++        if !type_dbg.enter_adt(union_type) {
++            return type_id;
++        }
 +        self.generic_type_params(tcx, type_dbg, type_id, union_type);
 +
 +        for (i, field_def) in adt_def.non_enum_variant().fields.iter().enumerate() {
@@ -388,6 +441,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +            self.member(type_id, field_def.name.as_str(), field_dw_ty, field, Size::ZERO, None);
 +        }
 +
++        type_dbg.adt_stack.pop();
 +        type_id
 +    }
 +
@@ -395,7 +449,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +    /// struct with a `DW_TAG_variant_part`: the tag as an artificial member, and for each
 +    /// variant a `DW_TAG_variant` with its tag value (none for a niche's untagged variant)
 +    /// and a member whose type is a struct, nested in the enum's, of the variant's fields.
-+    /// An enum whose tag values don't fit in 64 bits shows as its bytes.
++    /// An enum with fields and a tag wider than 64 bits shows as its bytes.
 +    fn enum_type<'tcx>(
 +        &mut self,
 +        tcx: TyCtxt<'tcx>,
@@ -440,6 +494,9 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +        let type_id =
 +            self.composite_type(scope, gimli::DW_TAG_structure_type, &name, layout, access);
 +        type_dbg.type_map.insert(enum_type, type_id);
++        if !type_dbg.enter_adt(enum_type) {
++            return type_id;
++        }
 +
 +        let variant_part_id = self.dwarf.unit.add(type_id, gimli::DW_TAG_variant_part);
 +        if let Some((tag_ty, tag_field)) = tag {
@@ -504,6 +561,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +            );
 +        }
 +
++        type_dbg.adt_stack.pop();
 +        type_id
 +    }
 +
@@ -633,7 +691,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +            );
          }
      }
-@@ -209,2 +677,72 @@ fn placeholder_for_type<'tcx>(
+@@ -209,2 +716,76 @@ fn placeholder_for_type<'tcx>(
      }
  }
 +
@@ -677,8 +735,12 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +}
 +
 +/// `DW_AT_discr_value` in the smallest constant form that holds it, sign-extended for a signed
-+/// tag, as LLVM writes it. `None` if it doesn't fit in 64 bits.
++/// tag, as LLVM writes it. `None` if the tag is wider than 64 bits, whatever its value: lldb can't
++/// read such a tag, and shows an `Option<NonZeroU128>` that is `Some` as `None`.
 +fn discr_value_attribute(value: u128, size: Size, signed: bool) -> Option<AttributeValue> {
++    if size.bytes() > 8 {
++        return None;
++    }
 +    let bits = if signed {
 +        let value = i64::try_from(size.sign_extend(value)).ok()?;
 +        if value == i64::from(value as i8) {
