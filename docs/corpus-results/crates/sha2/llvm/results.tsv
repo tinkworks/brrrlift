@@ -1,0 +1,14 @@
+sha2::mod	sha224_serialization	PASS
+sha2::mod	sha256_kat	PASS
+sha2::mod	sha224_kat	PASS
+sha2::mod	sha256_serialization	PASS
+sha2::mod	sha384_kat	PASS
+sha2::mod	sha512_224_kat	PASS
+sha2::mod	sha384_serialization	PASS
+sha2::mod	sha512_224_serialization	PASS
+sha2::mod	sha512_256_kat	PASS
+sha2::mod	sha512_256_serialization	PASS
+sha2::mod	sha512_kat	PASS
+sha2::mod	sha512_serialization	PASS
+sha2::mod	sha256_rand	PASS
+sha2::mod	sha512_rand	PASS

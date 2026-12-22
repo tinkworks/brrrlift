@@ -47,11 +47,22 @@ follow when it ends. Per-repository results (summary, each test by name on both 
 | tot | `24f65a0bbbae` | 1.99.1, `rustc-1.99.1-5` | 393 tests: 389 passed, 4 skipped | 393 tests: 389 passed, 4 skipped | 0 | 0 |
 | waaagh | `57227a18edb1` | 1.100.1, `rustc-1.100.1-5` | 284 tests: 284 passed | 284 tests: 284 passed | 0 | 0 |
 
-### Widely used crates: 0 of 14 finished
+### Widely used crates: 10 of 14 finished
 
-None finished yet.
+| Repository | Commit | Toolchain, backend | LLVM | Cranelift | Differing, after 5 reruns each | Unsupported names in test binaries |
+| --- | --- | --- | --- | --- | --- | --- |
+| blake3 | `3d2992d47ca4` | 1.100.1, `rustc-1.100.1-5` | 49 tests: 49 passed | 49 tests: 49 passed | 0 | 0 |
+| chacha20 | `6b236b758a02` | 1.100.1, `rustc-1.100.1-5` | 4 tests: 4 passed | 4 tests: 4 passed | 0 | 0 |
+| crc32fast | `1cc840080a9f` | 1.100.1, `rustc-1.100.1-5` | 16 tests: 16 passed | 16 tests: 16 passed | 0 | 0 |
+| crossbeam | `2920c9842902` | 1.100.1, `rustc-1.100.1-5` | 102 tests: 102 passed | 102 tests: 102 passed | 0 | 0 |
+| half | `8cc891f3e4aa` | 1.100.1, `rustc-1.100.1-5` | 45 tests: 45 passed | 45 tests: 45 passed | 0 | 0 |
+| hashbrown | `838464314d0f` | 1.100.1, `rustc-1.100.1-5` | 115 tests: 115 passed | 115 tests: 115 passed | 0 | 0 |
+| memchr | `9a179612d1a5` | 1.100.1, `rustc-1.100.1-5` | 142 tests: 142 passed | 142 tests: 142 passed | 0 | 0 |
+| num-bigint | `65330056d6c0` | 1.100.1, `rustc-1.100.1-5` | 168 tests: 168 passed | 168 tests: 168 passed | 0 | 0 |
+| ryu | `f0b52bb194be` | 1.100.1, `rustc-1.100.1-5` | 47 tests: 46 passed, 1 skipped | 47 tests: 46 passed, 1 skipped | 0 | 0 |
+| sha2 | `9efc7ca3478f` | 1.100.1, `rustc-1.100.1-5` | 14 tests: 14 passed | 14 tests: 14 passed | 0 | 0 |
 
-Not finished, not run yet: ryu, half, num-bigint, memchr, hashbrown, crc32fast, chacha20, sha2, blake3, crossbeam, regex-automata, wide, safe_arch, glam.
+Not finished, not run yet: regex-automata, wide, safe_arch, glam.
 
 <!-- /results -->
 

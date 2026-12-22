@@ -1,0 +1,12 @@
+name	chacha20
+url	https://github.com/RustCrypto/stream-ciphers
+commit	6b236b758a0279f64d777797514813b2cb572c8b
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	-p chacha20
+llvm	4 tests: 4 passed; build 4 s, tests 1 s, target 35 MB, nextest exit 0
+clif	4 tests: 4 passed; build 3 s, tests 1 s, target 35 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

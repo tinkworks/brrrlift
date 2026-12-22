@@ -1,0 +1,16 @@
+crc32fast	combine::fold_keys_match_the_x86_constants	PASS
+crc32fast	baseline::test::slow	PASS
+crc32fast	baseline::test::fast_16_is_the_same_as_slow	PASS
+crc32fast	combine::golden	PASS
+crc32fast	combine::shift_table_appends_zeros	PASS
+crc32fast	specialized::pclmulqdq::test::check_large_inputs_against_baseline	PASS
+crc32fast	test::total_len_for_empty_and_unknown_initial_length	PASS
+crc32fast	test::combine	PASS
+crc32fast	test::total_len_tracks_resumed_and_combined_blocks	PASS
+crc32fast	test::combine_from_len	PASS
+crc32fast::exhaustive	combine_matches_reference	PASS
+crc32fast::exhaustive	reference_matches_known_vectors	PASS
+crc32fast	specialized::pclmulqdq::test::check_against_baseline	PASS
+crc32fast::exhaustive	large_sizes	PASS
+crc32fast::exhaustive	streaming_random_splits	PASS
+crc32fast::exhaustive	exhaustive_lengths_alignments_inits	PASS

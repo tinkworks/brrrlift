@@ -1,0 +1,12 @@
+name	ryu
+url	https://github.com/dtolnay/ryu
+commit	f0b52bb194befe6fd242154f2182fafd43a819b8
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	47 tests: 46 passed, 1 skipped; build 16 s, tests 5 s, target 299 MB, nextest exit 0
+clif	47 tests: 46 passed, 1 skipped; build 14 s, tests 7 s, target 307 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

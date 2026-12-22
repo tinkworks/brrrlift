@@ -1,0 +1,12 @@
+name	crc32fast
+url	https://github.com/srijs/rust-crc32fast
+commit	1cc840080a9f59b95018683890a0bf870fb64526
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	16 tests: 16 passed; build 14 s, tests 2 s, target 250 MB, nextest exit 0
+clif	16 tests: 16 passed; build 14 s, tests 4 s, target 258 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

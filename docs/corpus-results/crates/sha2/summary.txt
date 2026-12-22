@@ -1,0 +1,12 @@
+name	sha2
+url	https://github.com/RustCrypto/hashes
+commit	9efc7ca3478f4618751e7ad3391f86e774d753f1
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	-p sha2
+llvm	14 tests: 14 passed; build 5 s, tests 0 s, target 29 MB, nextest exit 0
+clif	14 tests: 14 passed; build 4 s, tests 3 s, target 30 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

@@ -1,0 +1,12 @@
+name	hashbrown
+url	https://github.com/rust-lang/hashbrown
+commit	838464314d0fac9e797c9dc1da99e5a4c07c54ae
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	115 tests: 115 passed; build 17 s, tests 5 s, target 312 MB, nextest exit 0
+clif	115 tests: 115 passed; build 16 s, tests 12 s, target 319 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0
