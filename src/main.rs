@@ -738,6 +738,8 @@ mod tests {
         }
         for notice in [
             "{\"$message_type\":\"artifact\",\"artifact\":\"/t/libx.rmeta\",\"emit\":\"metadata\"}",
+            // As long as a path can make it.
+            &format!("{{\"$message_type\":\"artifact\",\"artifact\":\"/{}/libx.rmeta\",\"emit\":\"metadata\"}}", "\\u0001".repeat(4096)),
             // cargo goes by the file's name.
             "{\"$message_type\":\"artifact\",\"artifact\":\"/a \\\"b\\\"/libx.rmeta\",\"emit\":\"link\"}",
             // Rust 1.72 and older.
@@ -746,5 +748,22 @@ mod tests {
             assert_eq!(passed(format!("a\n{notice}\nb\n").as_bytes()), "a\nb\n");
             assert_eq!(passed(notice.as_bytes()), "");
         }
+    }
+
+    #[test]
+    fn a_second_runs_stderr_is_read_to_its_end_when_nobody_takes_it() {
+        struct Gone;
+        impl std::io::Write for Gone {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let text = "line\n".repeat(50_000);
+        let mut from = text.as_bytes();
+        pass_on(&mut from, Gone);
+        assert_eq!(from.len(), 0);
     }
 }

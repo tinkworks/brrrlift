@@ -666,6 +666,9 @@ pub(crate) mod tests {
         let sys = "39 25 0:28 / /host/sys ro - sysfs sysfs rw\n".to_owned();
         assert_eq!(dir("0::/pod/ctr\n", &[base.clone(), sys.clone(), host.clone(), own.clone()]), Path::new("/host/sys/fs/cgroup/pod/ctr"));
         let over = "41 39 0:27 / /host/sys rw - tmpfs tmpfs rw\n".to_owned();
+        assert_eq!(dir("0::/pod/ctr\n", &[base.clone(), sys.clone(), host.clone(), over, own.clone()]), Path::new("/sys/fs/cgroup"));
+        // Nor when that is over a folder the mount it is in is under.
+        let over = "41 25 0:27 / /host rw - tmpfs tmpfs rw\n".to_owned();
         assert_eq!(dir("0::/pod/ctr\n", &[base, sys, host, over, own]), Path::new("/sys/fs/cgroup"));
         // Ids that name each other end, whatever they say.
         let _ = memory_hierarchy("0::/\n", "30 31 0:26 / /a ro - cgroup2 cgroup2 rw\n31 30 0:26 / /b ro - cgroup2 cgroup2 rw\n");
