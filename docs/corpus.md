@@ -10,7 +10,7 @@ as such, and none of them counts as a result. The explanation of each difference
 follow when it ends. Per-repository results (summary, each test by name on both sides, the reruns) are in
 [`docs/corpus-results/`](corpus-results/).
 
-### tinkworks repositories: 30 of 32 finished
+### tinkworks repositories: 31 of 32 finished
 
 | Repository | Commit | Toolchain, backend | LLVM | Cranelift | Differing, after 5 reruns each | Unsupported names in test binaries |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -44,8 +44,9 @@ follow when it ends. Per-repository results (summary, each test by name on both 
 | tenz | `d714159c953c` | 1.99.1, `rustc-1.99.1-5` | 1 tests: 1 passed | 1 tests: 1 passed | 0 | 0 |
 | tlala | `a7be076fedb2` | 1.100.1, `rustc-1.100.1-5` | 30 tests: 30 passed | 30 tests: 30 passed | 0 | 0 |
 | tot | `24f65a0bbbae` | 1.99.1, `rustc-1.99.1-5` | 393 tests: 389 passed, 4 skipped | 393 tests: 389 passed, 4 skipped | 0 | 0 |
+| waaagh | `57227a18edb1` | 1.100.1, `rustc-1.100.1-5` | 284 tests: 284 passed | 284 tests: 284 passed | 0 | 0 |
 
-Not finished, not run yet: waaagh, spectra.
+Not finished, not run yet: spectra.
 
 ### Widely used crates: 0 of 14 finished
 
