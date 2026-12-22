@@ -1,26 +1,53 @@
 diff --git a/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs b/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs
-index 136e989..c2263f0 100644
+index ec480e9..34c52fc 100644
 --- a/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs
 +++ b/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs
-@@ -173,7 +173,7 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
+@@ -173,30 +173,28 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
              }
          }
  
 -        "llvm.x86.sse.max.ps" => {
 +        "llvm.x86.sse.max.ps" | "llvm.x86.avx.max.ps.256" => {
              // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_max_ps&ig_expand=4357
++            // `a > b ? a : b`, lane by lane: the second operand if either is NaN or both are zero. Not Cranelift's
++            // `fmax`, which returns NaN for a NaN operand and orders -0 below +0.
              intrinsic_args!(fx, args => (a, b); intrinsic);
  
-@@ -186,7 +186,7 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
-             );
+-            simd_pair_for_each_lane(
+-                fx,
+-                a,
+-                b,
+-                ret,
+-                &|fx, _lane_ty, _res_lane_ty, a_lane, b_lane| fx.bcx.ins().fmax(a_lane, b_lane),
+-            );
++            simd_pair_for_each_lane(fx, a, b, ret, &|fx, _lane_ty, _res_lane_ty, a_lane, b_lane| {
++                let a_wins = fx.bcx.ins().fcmp(FloatCC::GreaterThan, a_lane, b_lane);
++                fx.bcx.ins().select(a_wins, a_lane, b_lane)
++            });
          }
  
 -        "llvm.x86.sse.min.ps" => {
 +        "llvm.x86.sse.min.ps" | "llvm.x86.avx.min.ps.256" => {
              // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_min_ps&ig_expand=4489
++            // `a < b ? a : b`, lane by lane: the second operand if either is NaN or both are zero. Not Cranelift's
++            // `fmin`, which returns NaN for a NaN operand and orders -0 below +0.
              intrinsic_args!(fx, args => (a, b); intrinsic);
  
-@@ -503,7 +503,10 @@ fn select4(
+-            simd_pair_for_each_lane(
+-                fx,
+-                a,
+-                b,
+-                ret,
+-                &|fx, _lane_ty, _res_lane_ty, a_lane, b_lane| fx.bcx.ins().fmin(a_lane, b_lane),
+-            );
++            simd_pair_for_each_lane(fx, a, b, ret, &|fx, _lane_ty, _res_lane_ty, a_lane, b_lane| {
++                let a_wins = fx.bcx.ins().fcmp(FloatCC::LessThan, a_lane, b_lane);
++                fx.bcx.ins().select(a_wins, a_lane, b_lane)
++            });
+         }
+ 
+         "llvm.x86.sse.cmp.ps" | "llvm.x86.sse2.cmp.pd" => {
+@@ -503,7 +501,10 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
                  },
              );
          }
@@ -32,7 +59,7 @@ index 136e989..c2263f0 100644
              intrinsic_args!(fx, args => (a, count); intrinsic);
  
              let count_lane = count.force_stack(fx).0.load(fx, types::I64, MemFlagsData::trusted());
-@@ -628,7 +631,7 @@ fn select4(
+@@ -628,7 +629,7 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
              }
          }
  
@@ -41,7 +68,7 @@ index 136e989..c2263f0 100644
              // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_mulhrs_epi16&ig_expand=4782
              intrinsic_args!(fx, args => (a, b); intrinsic);
  
-@@ -1346,6 +1349,113 @@ fn select4(
+@@ -1387,6 +1388,115 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
              );
          }
  
@@ -84,8 +111,10 @@ index 136e989..c2263f0 100644
 +        | "llvm.x86.sse.rsqrt.ps"
 +        | "llvm.x86.avx.rsqrt.ps.256" => {
 +            // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_rcp_ps
-+            // The instructions return an approximation with a relative error of at most 1.5 * 2^-12; the
-+            // exact quotient is inside that bound, though it is not the bits the hardware returns.
++            // The instructions return an approximation with a relative error of at most 1.5 * 2^-12 for normal
++            // inputs. This returns the exact quotient instead, which is not the bits the hardware returns, and differs
++            // by more than that bound where the hardware does not compute: it reads a subnormal input as 0 (so
++            // returns infinity), and `rcp` flushes a result too small to be normal to 0.
 +            intrinsic_args!(fx, args => (a); intrinsic);
 +
 +            let rsqrt = intrinsic.contains("rsqrt");

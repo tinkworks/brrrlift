@@ -85,7 +85,9 @@ jobs:
           cargo new -q --lib --vcs none "$RUNNER_TEMP/smoke"
           cd "$RUNNER_TEMP/smoke"
           "$brrrlift" cargo --toolchain "$TOOLCHAIN" test
-      # patches/0002's intrinsics give the same results on the backend as on LLVM (x86_64 hosts only).
+      # Every lane of each intrinsic patches/0002 adds or changes is bit-identical on the backend and on LLVM, `min` and
+      # `max` with NaN and +-0 included; `rcp` and `rsqrt` are held to their error bound on normal inputs instead
+      # (x86_64 hosts only).
       - name: x86 intrinsics match LLVM
         if: runner.arch == 'X64'
         run: |

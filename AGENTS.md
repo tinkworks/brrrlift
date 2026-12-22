@@ -25,7 +25,7 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
   Must not break: `RUSTC_BOOTSTRAP` goes to rustc only, never to cargo or build scripts.
 - `src/patches.rs`, `patches/`: what brrrlift changes in upstream's source, each until upstream has it. A patch
   that is in the source already is skipped; one that neither applies nor is there fails the build.
-- `patches/checks/x86-intrinsics.rs`: runs each intrinsic a patch adds, built with LLVM and with the backend; `Backends` compares
+- `patches/checks/x86-intrinsics.rs`: runs each intrinsic a patch adds or changes, built with LLVM and with the backend; `Backends` compares
   the two outputs.
 - `docs/ci-jobs.md`, `scripts/measure-job.sh`: which CI jobs gain from Cranelift, measured, and the script that measures a job
   (`scripts/o0-only-wrapper.sh` is the experiment's wrapper).

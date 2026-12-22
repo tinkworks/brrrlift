@@ -33,8 +33,8 @@ compared by name are in [`docs/ci-jobs.md`](docs/ci-jobs.md), and `scripts/measu
 | --- | --- | --- | --- |
 | simee, Post-merge desktop Linux (x86_64) | 1735 s | 2318 s (+34%): build -52%, tests +121% | none |
 | simee CI, every workspace test | 487 s | 514 s (+6%): build -14%, tests +58% | none |
-| pgmig, nextest | 745 s | 800 s (+7%) | none |
-| spectra, Linux nextest | 414 s | 420 s (+1%) | 1, a 30 ms deadline that a backtrace overruns |
+| pgmig, nextest | 745 s | 800 s: no gain shown, the runs overlap | none |
+| spectra, Linux nextest | 414 s | 420 s: no gain shown, the runs overlap | 1, a 30 ms deadline that a backtrace overruns |
 | tot, Properties | 606 s | 719 s (+19%): tests +20% | none |
 
 arm64 was not measured (the VM is x86_64): the commands for a hosted arm64 runner are in `docs/ci-jobs.md`. Cranelift
@@ -154,7 +154,11 @@ releases need. Releases that exist now were published before the setting, so the
 - brrrlift carries two patches until upstream has them (`patches/`): the 256- and 512-bit `pclmulqdq` intrinsics,
   without which crc32fast (png, zip) aborted on a host with VPCLMULQDQ, and 24 more x86 intrinsics (the shifts by a
   count in a register, `rcp`, `rsqrt` and the 256-bit `min`, `max`, `cvt.ps2dq` and `vcvtps2ph`), without which
-  simee's desktop tests aborted in `_mm_srl_epi32`. `patches/checks/x86-intrinsics.rs` compares them with LLVM's.
+  simee's desktop tests aborted in `_mm_srl_epi32`. The same patch makes upstream's 128-bit `min` and `max` return
+  x86's answer for NaN and ±0 (the second operand), not Cranelift's `fmin`/`fmax`. `patches/checks/x86-intrinsics.rs`
+  compares every lane of each with LLVM's, bit for bit, `min` and `max` with NaN and ±0 in both orders; `rcp` and
+  `rsqrt` return the exact quotient, not the hardware's approximation, and are only held to its error bound on
+  normal inputs (on a subnormal input, and for `rcp` a result too small to be normal, they differ from the hardware).
   Other `std::arch` intrinsics may still be missing: such code aborts naming the intrinsic, and the abort takes the
   whole test binary, with every test after it.
 - Tests that time a panic closely can fail: Cranelift's binaries are bigger (2.6 times, for spectra's daemon tests), and the

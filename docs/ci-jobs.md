@@ -12,12 +12,14 @@ After patch 0002, no test that passes on LLVM fails on Cranelift, except one tim
 | simee, Post-merge desktop Linux, x86_64 (1.99.1) | 874.8 s to 419.8 s (-52.0%) | 860.6 s to 1897.9 s (+120.5%) | 1735.4 s to 2317.7 s (**+33.6%**) | none (1790 of 1790 pass; 940 more were lost to one abort before patch 0002) | No |
 | simee, Post-merge desktop Linux, arm64 | not measured | not measured | not measured | not measured | Unknown: commands below |
 | simee CI, every workspace test (1.99.1) | 355.9 s to 307.2 s (-13.7%) | 130.6 s to 206.0 s (+57.7%) | 486.5 s to 513.6 s (**+5.6%**) | none (13234 of 13234 pass) | No |
-| pgmig, nextest (1.100.1) | 93.3 s to 104.2 s (+11.7%) | 652.1 s to 695.9 s (+6.7%) | 745.4 s to 800.1 s (**+7.3%**) | none (898 of 898 pass) | No |
-| spectra, Linux nextest (1.99.1) | 325.1 s to 317.7 s (-2.3%) | 90.6 s to 102.6 s (+13.2%) | 414.4 s to 420.3 s (**+1.4%**) | 1: `daemonjvm::tests::a_hung_or_panicking_list_collection_is_an_error_and_the_next_call_collects_again` | No |
+| pgmig, nextest (1.100.1) | 93.3 s to 104.2 s (+11.7%) | 652.1 s to 695.9 s (+6.7%) | 745.4 s to 800.1 s (**no gain shown**: the runs overlap) | none (898 of 898 pass) | No |
+| spectra, Linux nextest (1.99.1) | 325.1 s to 317.7 s (-2.3%) | 90.6 s to 102.6 s (+13.2%) | 414.4 s to 420.3 s (**no gain shown**: the runs overlap) | 1: `daemonjvm::tests::a_hung_or_panicking_list_collection_is_an_error_and_the_next_call_collects_again` | No |
 | tot, Properties (1.99.1) | 24.9 s to 23.1 s (-7.2%) | 578.2 s to 696.2 s (+20.4%) | 605.5 s to 719.2 s (**+18.8%**) | none (53 of 53 pass) | No: the property tests are the loser, as expected |
 
 Median of 3 runs each, alternating, a fresh target directory each, 2026-12-20, on one machine (below). The medians of
-the per-run sums are the "Build and tests" column. Every run is in the next section.
+the per-run sums are the "Build and tests" column. Every run is in the next section. For pgmig and spectra the runs
+with and without Cranelift overlap (pgmig 549.6 to 759.0 s against 692.8 to 981.5 s, spectra 387.7 to 499.7 s against
+368.7 to 457.5 s), so the difference of the medians is not a cost: those two show no gain, and no measurable loss.
 
 ## Why
 
@@ -36,9 +38,10 @@ An experiment, not a feature: the same desktop job where only `opt-level = 0` cr
 brrrlift's that drops `-Zcodegen-backend` from a rustc call whose arguments say `opt-level=1`, `2`, `3`, `s` or `z`,
 `scripts/o0-only-wrapper.sh`, used as `RUSTC_WRAPPER=scripts/o0-only-wrapper.sh brrrlift cargo ...`: brrrlift keeps a
 wrapper you had as the inner one). Build 762.9 s (-12.8%), tests 789.8 s (-8.2%), together 1552.7 s (-10.5%), 3 runs,
-every one of them below every LLVM run's sum (1664.7 s at least). The test part is probably noise: Cranelift's code is
-not faster. It is the only configuration measured here that saves anything; it is not worth a job's extra moving
-parts yet, and it is not built into brrrlift (follow-up issue).
+every one of them below every LLVM run's sum (1664.7 s at least). That is probably noise: the 3 runs came after all
+the others, one after another, not alternating with LLVM runs, on a machine that drifts (below), and the test part
+can't be a gain, since Cranelift's code is not faster. It is the only configuration measured here that seemed to save
+anything; it is not worth a job's extra moving parts, and it is not built into brrrlift (follow-up issue).
 
 ## Machine, commands, dates
 
@@ -138,14 +141,24 @@ fn main() {
 LLVM prints `16`. The backend without the patch aborts (exit 134) with the message above. With it, `16`.
 
 `patches/0002-x86-shifts-rcp-rsqrt-avx.patch` adds the nine and their siblings (24 names: the shifts by a count for
-every lane width at 128 and 256 bits, `rcp`/`rsqrt` at both widths). It applies to the 1.99.1 and 1.100.1 sources.
-`patches/checks/x86-intrinsics.rs` calls each on 760 lines of edge and pseudo-random inputs: the output of the Cranelift
-build is byte-identical to LLVM's (`rcp` and `rsqrt` assert the instruction's documented error bound instead, since the
-hardware's approximation is not the exact quotient, which is what the patch returns). On the unpatched backend the same
-program aborts at `llvm.x86.sse2.psrl.w` and the compiler warns of 24 unsupported intrinsics; Backends now runs it
-on every x86_64 build. Not matched to hardware: `min.ps.256` and `max.ps.256` use Cranelift's `fmin`/`fmax`, as the
-128-bit arms upstream already do, which differ from x86's `minps`/`maxps` when an input is NaN or both are zeros of
-opposite sign.
+every lane width at 128 and 256 bits, `rcp`/`rsqrt` at both widths). It also fixes upstream's 128-bit `min.ps` and
+`max.ps`, which the 256-bit ones share: they used Cranelift's `fmin`/`fmax`, which return NaN for a NaN operand and order
+-0 below +0, where x86's `minps`/`maxps` return the second operand if either is NaN or both are zero (`max(NaN, 0.0)`
+is `0.0`, `max(0.0, -0.0)` is `-0.0`). The patch compares and selects instead, lane by lane. Upstream has no arm for the
+`pd` or scalar (`ss`, `sd`) forms, so those abort as unsupported rather than give a wrong answer. The patch applies to
+the 1.99.1 and 1.100.1 sources.
+
+`patches/checks/x86-intrinsics.rs` calls each intrinsic the patch adds or changes and prints every lane of every result
+as bits: the Cranelift build's 947 lines must be byte-identical to LLVM's. The inputs are pseudo-random and edges:
+shift counts of 0, the lane width and more, and for `min` and `max` at 128 and 256 bits every pair of NaN (two
+payloads, and a signaling one), +0, -0, 1, -1 and the infinities, so NaN in either operand and in both, and both
+orders of +0 and -0. `rcp` and `rsqrt` are not compared bit for bit: the patch returns the exact quotient, not the
+hardware's approximation, so the check requires the instruction's documented relative error (1.5 * 2^-12) in every
+lane, on positive normal inputs only. On subnormal inputs (the hardware reads them as 0) and on `rcp` results too small
+to be normal (the hardware returns 0), the patch differs from the hardware by more than that, and nothing checks them.
+With the backend's old `fmin`/`fmax` arms the check fails, 47 `min`/`max` lines differing from LLVM's; on the
+unpatched backend it aborts at `llvm.x86.sse2.psrl.w` and the compiler warns of 24 unsupported intrinsics. Backends
+runs it on every x86_64 build.
 
 ### spectra: a 30 ms deadline and a backtrace
 
@@ -185,8 +198,8 @@ macOS, Windows and arm64 were not run. Doc tests are compiled by rustdoc and not
 
 | | Measured | Where |
 | --- | --- | --- |
-| Building the CLI | 14.3 s (`cargo build --release --locked`, warm registry) | this VM; CI has no release of the CLI yet (`AGENTS.md`, Next 3), so today a job builds it |
-| `brrrlift install` | 0.9 to 2.1 s, 15.9 MB (6 runs, 2 toolchains: 1.94, 0.92, 0.97, 2.06, 1.09, 0.95 s) | this VM, from this repository's GitHub releases. Those are the first builds, without patch 0002: it reaches a release when `Backends` runs on `main`, as a `-2` build |
+| Building the CLI | 14.3 s (`cargo build --release --locked`, warm registry) | this VM, measured before the CLI's first release (v0.1.0, 2026-12-21); a job can now install the release instead (`RELEASING.md`) |
+| `brrrlift install` | 0.9 to 2.1 s, 15.9 MB (6 runs, 2 toolchains: 1.94, 0.92, 0.97, 2.06, 1.09, 0.95 s) | this VM, from this repository's GitHub releases. Every backend published so far is without patch 0002; the first with it is the first build `Backends` publishes after this change merges |
 | Building the backend instead | 159 s (1.99.1), 161 s (1.100.1), of which `cargo build` 2 min 18 s and 2 min 20 s | this VM, `brrrlift build`, which also adds `rustc-dev` |
 | The second target directory | simee desktop 2464 to 3548 MB (+44%), simee workspace 2907 to 6416 MB (+121%), pgmig 946 to 1433 MB (+51%), spectra 3910 to 9289 MB (+138%), tot 169 to 209 MB (+24%) | Cranelift's against LLVM's, after the same build. It is a separate directory (`target/brrrlift`), so a job that caches both keeps both: 2.2 to 3.4 times the LLVM entry alone |
 | Cache key | the backend file (`~/.cache/brrrlift`, 16 MB) and `target/brrrlift` need their own entries, keyed with the toolchain and the backend's release tag | |
@@ -197,8 +210,8 @@ None of them should switch. If one is made a non-required lane anyway, its steps
 are for x86_64 Linux):
 
 ```yaml
-- run: cargo install --locked --git https://github.com/tinkworks/brrrlift --rev <sha>   # until a CLI release exists
-- run: brrrlift install --tag rustc-1.99.1-2   # pin the tag; the toolchain from rust-toolchain.toml (needs the -2 build)
+- run: cargo install --locked brrrlift --version <version>   # or `cargo binstall`, `RELEASING.md`
+- run: brrrlift install --tag <tag>   # pin the first backend release built with patch 0002, for the toolchain in rust-toolchain.toml
 - run: brrrlift cargo <the job's cargo command>
 ```
 
@@ -221,7 +234,7 @@ job of the repository to measure, with its toolchain installed as the job does:
 ```bash
 cargo install --locked --git https://github.com/tinkworks/brrrlift --rev <sha>
 git clone --depth 1 https://github.com/tinkworks/brrrlift /tmp/b && cp /tmp/b/scripts/measure-job.sh .
-brrrlift install --tag rustc-1.99.1-2
+brrrlift install --tag <tag>   # the first rustc-1.99.1 release built with patch 0002
 cd desktop     # simee's Post-merge desktop Linux step
 for i in 1 2 3; do
   for v in llvm clif; do

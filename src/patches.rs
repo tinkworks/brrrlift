@@ -8,8 +8,8 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     ("0001-pclmulqdq-256-512", include_str!("../patches/0001-pclmulqdq-256-512.patch")),
     // The x86 intrinsics Cranelift lacks that simee's desktop tests reach, and their siblings (24 names): the shifts by a
     // count in an xmm register (`_mm_srl_epi32` and the rest; tiny-skia calls it, and it aborted the run), `rcp.ps`,
-    // `rsqrt.ps`, the 256-bit `min`/`max`/`cvt.ps2dq`/`vcvtps2ph`, and `pmul.hr.sw`. `patches/checks/x86-intrinsics.rs`
-    // compares them with LLVM's.
+    // `rsqrt.ps`, the 256-bit `min`/`max`/`cvt.ps2dq`/`vcvtps2ph`, and `pmul.hr.sw`. It also gives upstream's 128-bit
+    // `min.ps`/`max.ps` x86's answer for NaN and ±0. `patches/checks/x86-intrinsics.rs` compares them with LLVM's.
     ("0002-x86-shifts-rcp-rsqrt-avx", include_str!("../patches/0002-x86-shifts-rcp-rsqrt-avx.patch")),
 ];
 
@@ -37,23 +37,62 @@ mod tests {
         }
     }
 
+    /// Every LLVM intrinsic name on a line the second patch adds, and the `std::arch` function that lowers to it.
+    const PATCH_0002_INTRINSICS: &[(&str, &str)] = &[
+        ("llvm.x86.sse.max.ps", "_mm_max_ps"),
+        ("llvm.x86.avx.max.ps.256", "_mm256_max_ps"),
+        ("llvm.x86.sse.min.ps", "_mm_min_ps"),
+        ("llvm.x86.avx.min.ps.256", "_mm256_min_ps"),
+        ("llvm.x86.sse2.psra.w", "_mm_sra_epi16"),
+        ("llvm.x86.sse2.psra.d", "_mm_sra_epi32"),
+        ("llvm.x86.avx2.psra.w", "_mm256_sra_epi16"),
+        ("llvm.x86.avx2.psra.d", "_mm256_sra_epi32"),
+        ("llvm.x86.ssse3.pmul.hr.sw.128", "_mm_mulhrs_epi16"),
+        ("llvm.x86.avx2.pmul.hr.sw", "_mm256_mulhrs_epi16"),
+        ("llvm.x86.sse2.psrl.w", "_mm_srl_epi16"),
+        ("llvm.x86.sse2.psrl.d", "_mm_srl_epi32"),
+        ("llvm.x86.sse2.psrl.q", "_mm_srl_epi64"),
+        ("llvm.x86.avx2.psrl.w", "_mm256_srl_epi16"),
+        ("llvm.x86.avx2.psrl.d", "_mm256_srl_epi32"),
+        ("llvm.x86.avx2.psrl.q", "_mm256_srl_epi64"),
+        ("llvm.x86.sse2.psll.w", "_mm_sll_epi16"),
+        ("llvm.x86.sse2.psll.d", "_mm_sll_epi32"),
+        ("llvm.x86.sse2.psll.q", "_mm_sll_epi64"),
+        ("llvm.x86.avx2.psll.w", "_mm256_sll_epi16"),
+        ("llvm.x86.avx2.psll.d", "_mm256_sll_epi32"),
+        ("llvm.x86.avx2.psll.q", "_mm256_sll_epi64"),
+        ("llvm.x86.sse.rcp.ps", "_mm_rcp_ps"),
+        ("llvm.x86.avx.rcp.ps.256", "_mm256_rcp_ps"),
+        ("llvm.x86.sse.rsqrt.ps", "_mm_rsqrt_ps"),
+        ("llvm.x86.avx.rsqrt.ps.256", "_mm256_rsqrt_ps"),
+        ("llvm.x86.avx.cvt.ps2dq.256", "_mm256_cvtps_epi32"),
+        ("llvm.x86.vcvtps2ph.256", "_mm256_cvtps_ph"),
+    ];
+
+    /// The quoted `llvm.x86.` names on the patch's lines that start with `sign`.
+    fn llvm_names(patch: &str, sign: char) -> Vec<&str> {
+        let mut names: Vec<&str> = patch
+            .lines()
+            .filter(|l| l.starts_with(sign))
+            .flat_map(|l| l.split('"').skip(1).step_by(2))
+            .filter(|s| s.starts_with("llvm.x86."))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
     #[test]
-    fn the_x86_intrinsics_check_names_every_intrinsic_the_second_patch_adds() {
+    fn the_x86_intrinsics_check_calls_every_intrinsic_the_second_patch_adds_or_changes() {
         let patch = PATCHES.iter().find(|(name, _)| name.starts_with("0002")).unwrap().1;
         let check = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("patches/checks/x86-intrinsics.rs")).unwrap();
-        for (llvm, rust) in [
-            ("llvm.x86.sse2.psrl.d", "_mm_srl_epi32"),
-            ("llvm.x86.sse2.psll.d", "_mm_sll_epi32"),
-            ("llvm.x86.avx2.psra.d", "_mm256_sra_epi32"),
-            ("llvm.x86.sse.rcp.ps", "_mm_rcp_ps"),
-            ("llvm.x86.sse.rsqrt.ps", "_mm_rsqrt_ps"),
-            ("llvm.x86.avx.min.ps.256", "_mm256_min_ps"),
-            ("llvm.x86.avx.max.ps.256", "_mm256_max_ps"),
-            ("llvm.x86.avx.cvt.ps2dq.256", "_mm256_cvtps_epi32"),
-            ("llvm.x86.vcvtps2ph.256", "_mm256_cvtps_ph"),
-            ("llvm.x86.avx2.pmul.hr.sw", "_mm256_mulhrs_epi16"),
-        ] {
-            assert!(patch.contains(llvm), "the patch does not handle {llvm}");
+        let mut listed: Vec<&str> = PATCH_0002_INTRINSICS.iter().map(|(llvm, _)| *llvm).collect();
+        listed.sort_unstable();
+        assert_eq!(llvm_names(patch, '+'), listed, "the patch's added lines and PATCH_0002_INTRINSICS name different intrinsics");
+        let removed = llvm_names(patch, '-');
+        let new = listed.iter().filter(|n| !removed.contains(n)).count();
+        assert_eq!(new, 24, "the patch adds a different number of intrinsics than src/patches.rs and the README say");
+        for (llvm, rust) in PATCH_0002_INTRINSICS {
             assert!(check.contains(rust), "the check never calls {rust}, which lowers to {llvm}");
         }
     }
