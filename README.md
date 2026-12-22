@@ -168,7 +168,7 @@ curl -fsSL -o backend.so "$url" && echo "<sha256>  backend.so" | sha256sum -c -
 brrrlift install --tag "$tag"    # or let brrrlift fetch and check it, then `brrrlift cargo --tag "$tag" ...`
 ```
 
-Pin a tag `-2` or later, for 1.99.1 and 1.100.1 `-5` or later (on Apple silicon `-7`, the first that catches panics), never "the newest". Their builds `-2` to `-4` can't be replaced either, but lack the x86 patch (0002), so a program that uses
+Pin a tag `-2` or later, for 1.99.1 and 1.100.1 `-5` or later (on Apple silicon `-8`: `-7` is the first that catches panics, `-8` the first with right backtraces), never "the newest". Their builds `-2` to `-4` can't be replaced either, but lack the x86 patch (0002), so a program that uses
 one of its instructions stops, or gets a wrong `min` or `max` for NaN and zeros; a pin that follows `rustc-<version>` alone gets build 1, which can still be replaced as above.
 
 ### Immutable releases (the owner's step)
@@ -186,7 +186,8 @@ releases need. Releases that exist now were published before the setting, so the
 - **Unwinding** is upstream's experimental `unwinding` feature, which brrrlift turns on (upstream leaves it off for
   its compile time; simee's clean build took 85.7 s with it and 85.9 s without, one run each on a 4 vCPU Linux VM,
   2026-12-20). With it, tests that catch a panic pass, on Linux and on Apple silicon. Apple silicon needs a
-  backend with patch 0004: with one from before it (`-6` and earlier) a panic goes past its `catch_unwind` and drops
+  backend with patch 0004 (`-7` or later) and a clean target folder: delete `target/brrrlift` after installing it,
+  because cargo doesn't rebuild when only the backend changes. With an earlier build (`-6` and before) a panic goes past its `catch_unwind` and drops
   nothing on the way, and where no code built by LLVM catches it, the program aborts ("failed to initiate panic, error
   5"). On an Intel Mac, which no release is for, unwinding stays off (upstream writes no unwind tables there), and
   Windows can't unwind under cg_clif at all.
@@ -227,7 +228,7 @@ releases need. Releases that exist now were published before the setting, so the
     1.100.1 lack it.
   - On macOS the same holds with patch 0005, in one and in 16 codegen units, with cargo's debuginfo setting there
     (`split-debuginfo = "unpacked"`) and with a dSYM (`"packed"`). With `"off"` a backtrace has function names and no
-    lines, as on LLVM. Builds up to `-6` of 1.99.1 and 1.100.1 lack the patch: their backtraces name wrong functions and
+    lines, as on LLVM. Builds up to `-7` of 1.99.1 and 1.100.1 lack the patch: their backtraces name wrong functions and
     lines, or none ([#39](https://github.com/tinkworks/brrrlift/issues/39)). Where rustc itself has inlined a call
     (some of std's in dev builds, more in optimized ones), the backend's debug info doesn't say so: LLVM shows a frame
     for each function, the backend one, with the outer function's name and the inlined function's line.

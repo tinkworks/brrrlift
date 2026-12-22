@@ -7,9 +7,12 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
 ### Fixed
 
 - Apple silicon: a program built with the backend catches panics and drops values as they pass, as on Linux
-  ([#19](https://github.com/tinkworks/brrrlift/issues/19)). It needs a backend built with this version.
+  ([#19](https://github.com/tinkworks/brrrlift/issues/19)). It needs build `-7` or later of the 1.99.1
+  or 1.100.1 backend (`brrrlift install`), or one built with this version. Delete `target/brrrlift` after installing it:
+  cargo doesn't rebuild when only the backend changes.
 - macOS: backtraces of code the backend built name the right functions, files and lines, and lldb stops at a line and
-  prints statics ([#39](https://github.com/tinkworks/brrrlift/issues/39)). It needs a backend built with this version.
+  prints statics ([#39](https://github.com/tinkworks/brrrlift/issues/39)). It needs build `-8` or later, or one built
+  with this version, and a clean target folder as above.
 
 ## [0.1.0] - 2026-12-21
 
