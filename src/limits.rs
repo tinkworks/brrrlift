@@ -19,6 +19,18 @@ const KEEP_BACK_PERCENT: u64 = 10;
 /// cgroup v1 writes "no limit" as a page-rounded `i64::MAX`; anything this large is no limit.
 const V1_UNLIMITED: u64 = 1 << 62;
 
+/// `BRRRLIFT_MEMORY_BUDGET=off`: no job count, no waits, no retry.
+const OFF: &str = "off";
+
+/// Whether brrrlift fits builds to the memory here: on Linux, unless `BRRRLIFT_MEMORY_BUDGET=off`. Elsewhere only with
+/// a budget set: no container limit applies there, and macOS's free pages say little about what it can give.
+pub(crate) fn fits_builds(sys: &Sys) -> bool {
+    match env::var_os("BRRRLIFT_MEMORY_BUDGET").filter(|v| !v.is_empty()) {
+        Some(v) => v != OFF,
+        None => sys.linux(),
+    }
+}
+
 /// Where `/proc` and `/sys` are read: `/`, or a directory of pretend files in tests (`BRRRLIFT_TEST_SYSROOT`), which
 /// is then read the Linux way on every host.
 #[derive(Clone)]
@@ -116,7 +128,7 @@ impl Limits {
             l.problems.push("can't tell how many CPUs cargo would use (available_parallelism failed)".into());
         }
         match env::var("BRRRLIFT_MEMORY_BUDGET") {
-            Ok(v) if !v.is_empty() => match parse_size(&v) {
+            Ok(v) if !v.is_empty() && v != OFF => match parse_size(&v) {
                 Some(b) => l.budget_override = Some(b),
                 None => l.problems.push(format!("BRRRLIFT_MEMORY_BUDGET={v} is not a size such as 6G, 6GiB or 6442450944: ignored")),
             },
@@ -166,17 +178,20 @@ impl Limits {
     }
 
     fn read_memory(&mut self, sys: &Sys, h: &Hierarchy) {
-        let (limit_files, usage, inactive, oom): (&[&'static str], _, _, _) = if h.v1 {
-            (&["memory.limit_in_bytes"], "memory.usage_in_bytes", "total_inactive_file", "memory.oom_control")
+        let (limit_files, usage, inactive, active, oom): (&[&'static str], _, _, _, _) = if h.v1 {
+            (&["memory.limit_in_bytes"], "memory.usage_in_bytes", "total_inactive_file", "total_active_file", "memory.oom_control")
         } else {
-            (&["memory.max", "memory.high"], "memory.current", "inactive_file", "memory.events")
+            (&["memory.max", "memory.high"], "memory.current", "inactive_file", "active_file", "memory.events")
         };
         self.oom_file = Some(h.dir.join(oom));
         for dir in h.ancestors() {
             for &file in limit_files {
                 let Some(limit) = self.read_value(sys, &dir.join(file)) else { continue };
                 let used = match (self.read_value(sys, &dir.join(usage)), sys.read(&dir.join("memory.stat"))) {
-                    (Some(usage), Ok(stat)) => Some(usage.saturating_sub(kv(&stat, inactive).unwrap_or(0))),
+                    (Some(usage), Ok(stat)) => {
+                        let cache = [inactive, active].iter().filter_map(|k| kv(&stat, k)).fold(0, u64::saturating_add);
+                        Some(usage.saturating_sub(cache))
+                    }
                     (Some(_), Err(e)) => {
                         self.problems.push(format!("can't read {}: {e}", dir.join("memory.stat").display()));
                         None
@@ -262,7 +277,7 @@ impl Limits {
     /// nothing could be read.
     pub(crate) fn free(&self) -> Option<u64> {
         let cgroups = self.memory.iter().map(|m| keep_back(m.limit).saturating_sub(m.used.unwrap_or(m.limit)));
-        let machine = self.machine.iter().map(|m| m.available.saturating_sub(m.total - keep_back(m.total)));
+        let machine = self.machine.iter().map(|m| keep_back(m.available));
         cgroups.chain(machine).min()
     }
 
@@ -320,6 +335,9 @@ impl Limits {
             (None, None) => s.push_str("budget: unknown\n"),
         }
         let _ = writeln!(s, "jobs: {} ({} a job, at most {} CPUs)", self.jobs(), gib(PER_JOB), self.cpus());
+        if !fits_builds(&Sys::new()) {
+            s.push_str("not used here: rustcs start as cargo starts them (set BRRRLIFT_MEMORY_BUDGET, such as 6G, to use them)\n");
+        }
         for p in &self.problems {
             let _ = writeln!(s, "problem: {p}");
         }
@@ -683,9 +701,9 @@ pub(crate) mod tests {
         let l = limits(&sys);
         assert!(l.problems.is_empty(), "{:?}", l.problems);
         assert_eq!(l.memory, []);
-        // 8 GiB available, less a tenth of 16 GiB.
-        assert_eq!(l.free(), Some(8 * GI - (16 * GI - keep_back(16 * GI))));
-        assert_eq!(l.jobs(), 6);
+        // 8 GiB available, less a tenth of that: what the rest of the machine holds is out of it already.
+        assert_eq!(l.free(), Some(keep_back(8 * GI)));
+        assert_eq!(l.jobs(), l.cpus().min(7));
         assert!(l.report().contains("memory limit: none"), "{}", l.report());
     }
 

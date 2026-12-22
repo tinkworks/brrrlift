@@ -184,7 +184,8 @@ fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
         None => Command::new(rustc),
     };
     // `-Z` needs it, and only rustc gets it: cargo and build scripts still see a stable compiler.
-    command.args(&args).env("RUSTC_BOOTSTRAP", "1");
+    // No ledger for it: a rustc that a proc macro starts would wait for the one it runs inside, and that one for it.
+    command.args(&args).env("RUSTC_BOOTSTRAP", "1").env_remove("BRRRLIFT_LEDGER");
     let sys = Sys::new();
     let unit = Unit::from_args(&args);
     let ledger = match (&unit, env::var_os("BRRRLIFT_LEDGER").filter(|l| !l.is_empty())) {
@@ -325,6 +326,14 @@ fn cargo_env(toolchain: Option<&str>, tag: Option<&str>, args: &[OsString]) -> R
         PathBuf::from,
     );
     let cwd = env::current_dir().map_err(|e| format!("can't read the current directory: {e}"))?;
+    if !limits::fits_builds(&Sys::new()) {
+        // Empty, so one set outside doesn't count: rustcs start as cargo starts them.
+        vars.push(("BRRRLIFT_LEDGER", OsString::new()));
+        if let Some(t) = toolchain {
+            vars.push(("RUSTUP_TOOLCHAIN", t.into()));
+        }
+        return Ok(vars);
+    }
     vars.push(("BRRRLIFT_LEDGER", cwd.join(target).join(".brrrlift-ledger").into_os_string()));
     if limits::jobs_set_by(args, &cwd).is_none() {
         let limits = Limits::read(&Sys::new());

@@ -53,8 +53,12 @@ mod unix {
         }
 
         fn run_with_path(&self, args: &[&str], path: &str) -> Output {
-            Command::new(env!("CARGO_BIN_EXE_brrrlift"))
-                .args(args)
+            self.command(args, path).output().unwrap()
+        }
+
+        fn command(&self, args: &[&str], path: &str) -> Command {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_brrrlift"));
+            c.args(args)
                 .env("PATH", path)
                 .env("RUSTC", self.dir.join("rustc"))
                 .env("CARGO", self.dir.join("cargo"))
@@ -67,9 +71,8 @@ mod unix {
                 .env_remove("CARGO_BUILD_JOBS")
                 .env_remove("BRRRLIFT_MEMORY_BUDGET")
                 .env_remove("RUSTC_WRAPPER")
-                .env_remove("BRRRLIFT_BACKEND")
-                .output()
-                .unwrap()
+                .env_remove("BRRRLIFT_BACKEND");
+            c
         }
 
         /// A release `rustc-1.99.1` holding `bytes`, with `sum` as its SHA-256 line.
@@ -400,6 +403,26 @@ mod unix {
         assert_eq!(text(&out.stderr), "");
         // Nothing is recorded for a compile that didn't finish.
         assert!(!w.dir.join("ledger/peak/x-0f0f").exists());
+    }
+
+    #[test]
+    fn rustc_gets_no_ledger_so_one_it_starts_never_waits_for_it() {
+        let w = World::new("nested", "1.99.1");
+        script(&w.dir.join("nested"), "#!/bin/sh\necho \"ledger=$BRRRLIFT_LEDGER\"\n");
+        let out = wrapper(&w, "nested").output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(text(&out.stdout).trim(), "ledger=");
+    }
+
+    #[test]
+    fn a_budget_of_off_leaves_the_job_count_and_every_rustc_to_cargo() {
+        let w = World::new("off", "1.99.1");
+        let bytes = b"not really a backend";
+        w.release(bytes, &sha256(bytes));
+        assert!(w.run(&["install"]).status.success());
+        let out = w.command(&["env"], &std::env::var("PATH").unwrap()).env("BRRRLIFT_MEMORY_BUDGET", "off").output().unwrap();
+        assert!(text(&out.stdout).contains("BRRRLIFT_LEDGER=\n"), "{}", text(&out.stdout));
+        assert!(!text(&out.stdout).contains("CARGO_BUILD_JOBS"), "{}", text(&out.stdout));
     }
 
     /// A fake rustc that prints `started`, then runs until the file `release` is there, then leaves `done-<pid>`.

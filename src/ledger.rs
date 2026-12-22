@@ -5,8 +5,8 @@
 //! - `lock`: held while a wrapper reads or changes `run/`, for microseconds.
 //! - `run/<ticket>`: one file per wrapper that waits or runs, locked by that wrapper for as long as it lives. The
 //!   kernel drops the lock when the process ends, however it ends, so a file whose lock can be taken is left by a
-//!   wrapper that is gone, and is removed. No PID is trusted: one used again by a stranger changes nothing. Ticket
-//!   names sort in arrival order.
+//!   wrapper that is gone, and is removed. Whether an entry is
+//!   live never depends on its PID, which only says whose resident memory to read. Ticket names sort in arrival order.
 //! - `peak/<crate>-<hash>`, and `peak/<crate>` for any build of it: the largest resident memory of that rustc and
 //!   the link it ran, last time it built.
 
@@ -111,7 +111,7 @@ pub(crate) fn decide(need: u64, alone: bool, others: &[Other], free: Option<u64>
     if ahead > 0 {
         return Err(Wait::Queue(ahead));
     }
-    let growth: u64 = running.iter().map(|o| o.need.saturating_sub(o.rss)).sum();
+    let growth: u64 = running.iter().map(|o| o.need.saturating_sub(o.rss)).fold(0, u64::saturating_add);
     let in_budget = budget.map(|b| b.saturating_sub(running.iter().map(|o| o.rss).sum()));
     let room = match (free, in_budget) {
         (Some(f), Some(b)) => Some(f.min(b)),
@@ -205,7 +205,10 @@ impl Ledger {
             if old.is_some_and(|o| o.abs_diff(peak) <= o / 20) {
                 continue;
             }
-            fs::write(&tmp, format!("{peak}\n")).and_then(|()| fs::rename(&tmp, &path)).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            // `create_new`: never through a link someone put there.
+            let new = OpenOptions::new().write(true).create_new(true).open(&tmp);
+            new.and_then(|mut f| f.write_all(format!("{peak}\n").as_bytes())).and_then(|()| fs::rename(&tmp, &path)).map_err(|e| {
                 let _ = fs::remove_file(&tmp);
                 format!("{}: {e}", path.display())
             })?;

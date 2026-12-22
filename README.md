@@ -47,10 +47,11 @@ saves build time only where the profile makes LLVM optimize (simee's desktop dep
 `brrrlift cargo` and `brrrlift env` fit the build to the memory and CPUs it runs inside:
 
 - **They read the limits.** On Linux, the `memory.max` and `memory.high` of the process's own cgroup and of every
-  parent (cgroup v2; `memory.limit_in_bytes` on v1), how much of each is in use (less the page cache that can be
+  parent (cgroup v2; `memory.limit_in_bytes` on v1), how much of each is in use (less the file cache, which can be
   reclaimed), and `MemAvailable`; the CPU quota (`cpu.max`, or v1's `cpu.cfs_quota_us`). On macOS, `hw.memsize` and the
-  free pages `vm_stat` reports. The budget is what is free under the tightest of them, with a tenth of each limit kept
-  back for cargo, the linker and the shell. `brrrlift limits` prints what it read, from where, and the budget; it
+  free pages `vm_stat` reports, used only when you set a budget (below). The budget is what is free under the tightest
+  of them, with a tenth of each limit, or of what the machine has available, kept back for cargo, the linker and the
+  shell. `brrrlift limits` prints what it read, from where, and the budget; it
   exits 3 if something couldn't be read. A read that fails is never taken for "no limit": a limit whose use can't be
   read leaves no room, and with no memory read at all the build runs one job at a time.
 - **They set `CARGO_BUILD_JOBS`** to the CPUs allowed, no more than the budget holds at 1 GiB a job, at least 1: never
@@ -59,8 +60,8 @@ saves build time only where the profile makes LLVM optimize (simee's desktop dep
 - **Each rustc waits for room.** Before rustc starts, the wrapper waits until what that crate needed last time (1 GiB
   when there is no record) fits beside what the running rustcs still grow to. It records each rustc's peak, with the
   link it ran, in a ledger under the target directory (`BRRRLIFT_LEDGER`, which `env` prints) for the next build. A
-  rustc always starts when none runs, rustcs that wait start in the order they came, and no wait outlasts the
-  rustcs running (or an hour). A wait over a second prints one line: `brrrlift: holding serde_core: it needs 1.0 GiB,
+  rustc always starts when none runs. While one runs, no rustc starts ahead of one that came first and waits; when
+  the last one ends, whichever looks first starts. No wait outlasts an hour. A wait over a second prints one line: `brrrlift: holding serde_core: it needs 1.0 GiB,
   0.4 GiB free, 2 rustcs running`.
 - **A rustc the kernel kills for lack of memory runs once more, alone**, when it died of SIGKILL and its cgroup's
   `oom_kill` count went up. Any other failure is never run again; a second kill fails the build (exit 137 from that
@@ -70,7 +71,8 @@ saves build time only where the profile makes LLVM optimize (simee's desktop dep
   stderr is a file, and on macOS, they go through cargo, which replays them.
 
 `BRRRLIFT_MEMORY_BUDGET` (such as `6G`) sets the budget instead of the free memory read, for the job count and for
-what the running rustcs may hold together; a rustc still waits when less than it needs is free. A CI job should still run in a container with a memory limit and no swap
+what the running rustcs may hold together; a rustc still waits when less than it needs is free.
+`BRRRLIFT_MEMORY_BUDGET=off` turns all of this off: no job count, no waits, no retry. A CI job should still run in a container with a memory limit and no swap
 (`docker run --memory 6g --memory-swap 6g`): brrrlift sees that limit, the out-of-memory retry needs a cgroup to count
 kills in, and a build that still doesn't fit fails alone, not the machine and the jobs beside it.
 
@@ -101,8 +103,8 @@ Cranelift, and why the issue's build was killed only on Cranelift is still unexp
 | rust-analyzer, `cargo build`, LLVM | 1687 MiB | 1137 MiB | 1334 MiB |
 | rust-analyzer, `cargo build`, Cranelift | 1600 MiB | 1071 MiB | 1503 MiB |
 
-Not done on macOS: nothing here has run on a Mac. There the free memory is `vm_stat`'s free pages, which macOS keeps
-low, so a Mac build may get fewer jobs than it could run; a running rustc's resident memory isn't read, so
+On macOS all of this is off unless `BRRRLIFT_MEMORY_BUDGET` is set. macOS keeps its free pages low (its file cache
+fills them), so they would hold back builds that fit. With a budget set, a running rustc's resident memory isn't read, so
 each counts at its whole estimate; and with no cgroup there is no `oom_kill` count, so a kill is never retried.
 
 ## Use
