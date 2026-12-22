@@ -375,6 +375,36 @@ mod unix {
     }
 
     #[test]
+    fn a_second_run_doesnt_tell_cargo_again_that_the_metadata_is_written() {
+        let w = World::new("oom_notice", "1.99.1");
+        let notice = r#"{"$message_type":"artifact","artifact":"/t/libx.rmeta","emit":"metadata"}"#;
+        let link = r#"{"$message_type":"artifact","artifact":"/t/libx.rlib","emit":"link"}"#;
+        script(
+            &w.dir.join("noticing"),
+            &COUNTING_RUSTC.replacen('\n', &format!("\necho '{notice}' >&2\n"), 1).replace("echo built", &format!("echo '{link}' >&2")),
+        );
+        let out = wrapper(&w, "noticing").env("KILLS", "1").env("OOM", "1").output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(runs(&w), "2");
+        // cargo panics at a second notice for one crate.
+        let err = text(&out.stderr);
+        assert_eq!(err.matches(notice).count(), 1, "{err}");
+        assert_eq!(err.matches(link).count(), 1, "{err}");
+    }
+
+    #[test]
+    fn a_kill_behind_an_inner_wrapper_leaves_no_estimate_that_nothing_would_replace() {
+        let w = World::new("oom_inner", "1.99.1");
+        script(&w.dir.join("counting"), COUNTING_RUSTC);
+        script(&w.dir.join("inner"), "#!/bin/sh\nexec \"$@\"\n");
+        let out =
+            wrapper(&w, "counting").env("BRRRLIFT_INNER_WRAPPER", w.dir.join("inner")).env("KILLS", "1").env("OOM", "1").output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(runs(&w), "2");
+        assert!(!w.dir.join("ledger/peak/x-0f0f").exists());
+    }
+
+    #[test]
     fn a_rustc_killed_for_lack_of_memory_twice_fails_the_build() {
         let w = World::new("oom_twice", "1.99.1");
         script(&w.dir.join("counting"), COUNTING_RUSTC);

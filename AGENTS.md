@@ -24,7 +24,8 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
 - `src/main.rs`: the commands, and the `RUSTC_WRAPPER` mode (cargo runs `brrrlift <rustc> <args>`).
   Must not break: `RUSTC_BOOTSTRAP` goes to rustc only, never to cargo or build scripts.
 - `src/limits.rs`: what memory a build may use: the limits of the process's cgroup (v2 and v1, every parent) and the
-  machine, and the budget. Must not break: a limit that can't be read is said, never taken for "no limit".
+  machine, and the budget. Must not break: a limit that can't be read is said, and one whose use can't be read
+  leaves no room.
 - `src/ledger.rs`: admission in the wrapper: a rustc waits until what it needed last time fits. Must not break: a
   rustc always starts when none runs, a wrapper that is gone (killed) never holds a place, and a build with memory to
   spare doesn't wait.

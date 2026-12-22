@@ -51,8 +51,8 @@ rustcs as it would by itself (one per CPU, a container's CPU quota included); a 
   `memory.limit_in_bytes` on v1), less what is in use (the file cache doesn't count, since it can be reclaimed), and
   the machine's `MemAvailable`: the tightest of them, with a tenth of each limit, or of what the machine has
   available, kept back for cargo, the linker and the shell. `brrrlift limits` prints what it read, from where, and
-  exits 3 if something couldn't be read. A read that fails is never taken for "no limit": a limit whose use can't be
-  read leaves no room, and with no memory read at all one rustc runs at a time.
+  exits 3 if something couldn't be read; a build says it too. A limit whose use can't be read leaves no room; one that
+  can't be read itself is left out, and the others decide; with no memory read at all one rustc runs at a time.
 - **What a rustc needs.** What that crate's rustc, or the link it ran, took at its peak last time, recorded in a ledger
   under the target directory (`BRRRLIFT_LEDGER`, which `env` prints). Without a record 0.5 GiB: in a simulation of the
   recorded cold builds, none of them then waits with 0.8 GiB available per CPU
@@ -62,7 +62,8 @@ rustcs as it would by itself (one per CPU, a container's CPU quota included); a 
   first starts. After an hour's wait it starts anyway. A wait over a second prints one line: `brrrlift: holding
   serde_core: it needs 0.5 GiB, 0.4 GiB free, 2 rustcs running`.
 - **A rustc the kernel kills for lack of memory runs once more, alone**, when it died of SIGKILL and its cgroup's
-  `oom_kill` count went up. No other failure is run again; a second kill fails the build (exit 137 from that rustc).
+  `oom_kill` count went up. No other failure is run again: not when the kernel kills the linker, a build script or cargo
+  instead, and a second kill fails the build (exit 137 from that rustc).
 - The wait and retry lines go straight to cargo's own stderr when that is a terminal or a pipe: cargo stores a rustc's
   stderr and replays it whenever the crate is fresh, so they would come back on later builds. Where cargo's stderr is a
   file, and on macOS, they go through cargo, which replays them.
@@ -91,7 +92,8 @@ Commands, every run and the load are in [`docs/memory.md`](docs/memory.md):
 | Memory to spare (7.45 GiB cgroup limit), 5 runs each, alternating | 144.2 s (122.4–155.2) | 143.6 s (135.4–157.3), no line from brrrlift |
 
 These runs took 1 GiB for a crate without a record, not today's 0.5 GiB, which no run has tried under a limit: in the
-simulation it finishes sooner there, and can go over the limit, where the retry has to save the build.
+simulation it finishes sooner there, and can go over the limit, where the retry has to save the build. It can only do
+that when a rustc is what the kernel kills.
 
 Does a build need more memory on Cranelift? Not on the three workspaces measured: the job count moved the peak far
 more than the back end did. On the generated one above, at 4 jobs, Cranelift's build peaked at 2318 MiB of anon memory

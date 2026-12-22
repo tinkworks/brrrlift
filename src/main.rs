@@ -9,9 +9,9 @@ mod plan;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::io::Write as _;
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus};
+use std::process::{ChildStderr, Command, ExitCode, ExitStatus, Stdio};
 use std::{env, fs};
 
 use clap::{Parser, Subcommand};
@@ -210,7 +210,8 @@ fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
     let mut status = run_rustc(&mut command, rustc, Some((&mut ticket, &ledger)));
     if killed_for_memory(status, before, oom_kills()) {
         let budget = Limits::read(&sys).budget().unwrap_or(need).max(need);
-        if let Err(e) = ledger.record(&unit, budget) {
+        // Unmeasured, it would never be replaced by a real peak, and the crate would run alone from then on.
+        if measured && let Err(e) = ledger.record(&unit, budget) {
             tell(format!("can't record {}'s estimate: {e}", unit.name));
         }
         tell(format!("{} was killed for lack of memory: running it again, alone", unit.name));
@@ -220,6 +221,8 @@ fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
             return exit_code(status);
         }
         let before = oom_kills();
+        // cargo may have read the first run's metadata notice already, and panics at a second: `pass_on` leaves it out.
+        command.stderr(Stdio::piped());
         status = run_rustc(&mut command, rustc, Some((&mut ticket, &ledger)));
         if killed_for_memory(status, before, oom_kills()) {
             tell(format!("{} was killed for lack of memory again, running alone", unit.name));
@@ -242,7 +245,27 @@ fn run_rustc(command: &mut Command, rustc: &OsString, ticket: Option<(&mut ledge
     if let Some((ticket, ledger)) = ticket {
         ticket.started(ledger, child.id());
     }
+    if let Some(stderr) = child.stderr.take() {
+        pass_on(stderr);
+    }
     child.wait().map_err(|e| eprintln!("brrrlift: can't wait for {}: {e}", rustc.to_string_lossy()))
+}
+
+/// Passes on a second run's stderr, line by line, without rustc's notice that the crate's metadata is written. cargo starts
+/// the crates that wait for it at the first notice and panics at another; a crate without one counts as written when its
+/// rustc ends, so nothing is lost when the first run was killed before it.
+fn pass_on(stderr: ChildStderr) {
+    let (mut from, mut line) = (BufReader::new(stderr), Vec::new());
+    while from.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        if !is_metadata_notice(&line) {
+            let _ = std::io::stderr().write_all(&line);
+        }
+        line.clear();
+    }
+}
+
+fn is_metadata_notice(line: &[u8]) -> bool {
+    line.starts_with(b"{\"$message_type\":\"artifact\"") && line.trim_ascii_end().ends_with(b",\"emit\":\"metadata\"}")
 }
 
 /// rustc's exit code; 128 plus the signal that killed it, as a shell says it.

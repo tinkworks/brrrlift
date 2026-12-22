@@ -148,7 +148,7 @@ pub(crate) struct Limits {
 }
 
 impl Limits {
-    /// Reads them all. A read that fails is in `problems`, never taken for "no limit".
+    /// Reads them all. A read that fails is in `problems`; a limit that can't be read itself is left out of `free`.
     pub(crate) fn read(sys: &Sys) -> Self {
         let mut l = Self { cpus: std::thread::available_parallelism().ok().map(std::num::NonZero::get), ..Self::default() };
         if l.cpus.is_none() {
@@ -201,6 +201,10 @@ impl Limits {
             (&["memory.max", "memory.high"], "memory.current", "inactive_file", "active_file", "memory.events")
         };
         self.oom_file = Some(h.dir.join(oom));
+        // Else a cgroup that isn't where the mount says would look like one without a limit.
+        if !sys.path(&h.dir).is_dir() {
+            self.problems.push(format!("this process's cgroup {} is not there: its own limit is unknown", h.dir.display()));
+        }
         for dir in h.ancestors() {
             for &file in limit_files {
                 let Some(limit) = self.read_value(sys, &dir.join(file)) else { continue };
@@ -320,7 +324,7 @@ impl Limits {
             let _ = writeln!(s, "{}: {} at {}, {used}", m.file, gib(m.limit), m.dir.display());
         }
         if self.memory_cgroup.is_some() && self.memory.is_empty() {
-            s.push_str("memory limit: none\n");
+            s.push_str(if self.problems.is_empty() { "memory limit: none\n" } else { "memory limit: none read, see the problems below\n" });
         }
         if let Some((swap, dir)) = &self.swap_max {
             let _ = writeln!(s, "memory.swap.max: {} at {} (not counted)", gib(*swap), dir.display());
@@ -364,19 +368,26 @@ pub(crate) fn memory_hierarchy(own: &str, mountinfo: &str) -> (Option<Hierarchy>
     }
     let Some(path) = v1_path.or(v2_path) else { return (None, None) };
     let v1 = v1_path.is_some();
-    let mount = mountinfo.lines().find_map(|line| {
-        let (left, right) = line.split_once(" - ")?;
+    // Of several mounts (a container's own, the host's bound in beside it), one that holds this cgroup, and of those the
+    // one with the shortest root, which shows the most parents. A mount hides an earlier one at the same place.
+    let mut mounts: Vec<(String, String)> = Vec::new();
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else { continue };
         let (mut left, right) = (left.split(' ').skip(3), right.split(' ').collect::<Vec<_>>());
-        let (root, point, fs, opts) = (left.next()?, left.next()?, *right.first()?, *right.get(2)?);
-        let ours = if v1 { fs == "cgroup" && opts.split(',').any(|o| o == "memory") } else { fs == "cgroup2" };
-        ours.then(|| (unescape(root), unescape(point)))
-    });
-    let Some((root, point)) = mount else {
-        return (None, Some("this process is in a memory cgroup that no mount shows".into()));
-    };
-    let (dir, problem) = match place_in_mount(&root, &point, path) {
-        Ok(dir) => (dir, None),
-        Err(why) => (PathBuf::from(&point), Some(why)),
+        let (Some(root), Some(point), Some(fs), Some(opts)) = (left.next(), left.next(), right.first(), right.get(2)) else { continue };
+        let point = unescape(point);
+        mounts.retain(|(_, p)| *p != point);
+        if if v1 { *fs == "cgroup" && opts.split(',').any(|o| o == "memory") } else { *fs == "cgroup2" } {
+            mounts.push((unescape(root), point));
+        }
+    }
+    let placed = mounts.iter().filter_map(|(root, point)| Some((root, point, place_in_mount(root, point, path).ok()?)));
+    let (point, dir, problem) = match placed.min_by_key(|(root, ..)| Path::new(root).components().count()) {
+        Some((_, point, dir)) => (point, dir, None),
+        None => match mounts.first() {
+            Some((root, point)) => (point, PathBuf::from(point), place_in_mount(root, point, path).err()),
+            None => return (None, Some("this process is in a memory cgroup that no mount shows".into())),
+        },
     };
     (Some(Hierarchy { v1, mount: point.into(), dir }), problem)
 }
@@ -598,6 +609,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn of_several_mounts_one_that_holds_the_cgroup_and_shows_the_most_parents_is_used() {
+        let mount = |root: &str, point: &str| format!("30 23 0:26 {root} {point} ro - cgroup2 cgroup2 rw\n");
+        let dir = |own: &str, mounts: &[String]| {
+            let (found, problem) = memory_hierarchy(own, &mounts.concat());
+            assert_eq!(problem, None);
+            found.unwrap().dir
+        };
+        let (own, host) = (mount("/", "/sys/fs/cgroup"), mount("/../..", "/host/sys/fs/cgroup"));
+        assert_eq!(dir("0::/\n", &[host.clone(), own.clone()]), Path::new("/sys/fs/cgroup"));
+        assert_eq!(dir("0::/\n", &[own, host]), Path::new("/sys/fs/cgroup"));
+        // Without a namespace of its own: the host's mount shows the parents' limits too.
+        let (own, host) = (mount("/pod/ctr", "/sys/fs/cgroup"), mount("/", "/host/sys/fs/cgroup"));
+        assert_eq!(dir("0::/pod/ctr\n", &[own.clone(), host.clone()]), Path::new("/host/sys/fs/cgroup/pod/ctr"));
+        // Not when something is mounted over it.
+        let over = "31 23 0:27 / /host/sys/fs/cgroup rw - tmpfs tmpfs rw\n".to_owned();
+        assert_eq!(dir("0::/pod/ctr\n", &[own, host, over]), Path::new("/sys/fs/cgroup"));
+    }
+
+    #[test]
     fn a_read_that_fails_is_a_problem_and_no_room_not_no_limit() {
         let sys = root("unreadable", &[("/proc/self/mountinfo", V2_MOUNT)]);
         let l = limits(&sys);
@@ -615,6 +645,11 @@ pub(crate) mod tests {
         );
         let l = limits(&sys);
         assert!(l.problems.iter().any(|p| p.contains("not a number")), "{:?}", l.problems);
+        assert!(!l.report(&sys).contains("memory limit: none\n"), "{}", l.report(&sys));
+        // A cgroup that isn't where the mount says: its limit is unknown, not none.
+        let sys = root("gone", &[("/proc/self/cgroup", "0::/a\n"), ("/proc/self/mountinfo", V2_MOUNT), ("/proc/meminfo", MEMINFO)]);
+        let l = limits(&sys);
+        assert!(l.problems.iter().any(|p| p.contains("/sys/fs/cgroup/a is not there")), "{:?}", l.problems);
         // A limit whose use can't be read doesn't count as room.
         let sys = root(
             "no_usage",
