@@ -132,7 +132,7 @@ curl -fsSL -o backend.so "$url" && echo "<sha256>  backend.so" | sha256sum -c -
 brrrlift install --tag "$tag"    # or let brrrlift fetch and check it, then `brrrlift cargo --tag "$tag" ...`
 ```
 
-Pin a tag `-5` or later, never "the newest". Builds `-2` to `-4` can't be replaced either, but lack the x86 patch (0002), so a program that uses
+Pin a tag `-2` or later, for 1.99.1 and 1.100.1 `-5` or later, never "the newest". Their builds `-2` to `-4` can't be replaced either, but lack the x86 patch (0002), so a program that uses
 one of its instructions stops, or gets a wrong `min` or `max` for NaN and zeros; a pin that follows `rustc-<version>` alone gets build 1, which can still be replaced as above.
 
 ### Immutable releases (the owner's step)

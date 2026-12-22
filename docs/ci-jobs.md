@@ -211,7 +211,7 @@ are for x86_64 Linux):
 
 ```yaml
 - run: cargo install --locked brrrlift --version <version>   # or `cargo binstall`, `RELEASING.md`
-- run: brrrlift install --tag <tag>   # `rustc-<version>-5` or later (patch 0002), for the toolchain in rust-toolchain.toml
+- run: brrrlift install --tag <tag>   # for the toolchain in rust-toolchain.toml; 1.99.1 and 1.100.1: `-5` or later (patch 0002)
 - run: brrrlift cargo <the job's cargo command>
 ```
 
