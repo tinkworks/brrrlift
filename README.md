@@ -4,8 +4,8 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
 
 Upstream's backend, [`rustc_codegen_cranelift`](https://github.com/rust-lang/rustc_codegen_cranelift), ships
 only as a nightly rustup component. brrrlift builds it from the exact rust-lang/rust commit your pinned stable
-compiler was built from, links it against that compiler's `rustc-dev`, and loads it into that compiler. No fork,
-no patches: the source is upstream's, at the commit `rustc -vV` names.
+compiler was built from, links it against that compiler's `rustc-dev`, and loads it into that compiler. No fork: the
+source is upstream's, at the commit `rustc -vV` names, plus the few patches in `patches/`.
 
 ## What it buys
 
@@ -20,7 +20,27 @@ target dir each, 2026-12-19; method and every run in tinkworks/mek's `docs/brrrl
 | One-line change, rebuild | 6.9 to 25.4 s | within noise |
 | `cargo check`, clippy | unchanged: no code is generated | |
 
-It pays where much code is generated: cold builds and first test builds. Not the incremental loop.
+It pays where much code is generated: cold builds and first test builds. Not the incremental loop. In CI it did not
+pay: the tests run slower than the build got faster.
+
+## In CI
+
+Which of the slowest CI jobs should run on Cranelift? None. Median of 3 alternating runs of each, a fresh target
+directory each, on a 4 vCPU Xeon VM, x86_64 Linux, 2026-12-20; the commands, every run, the machine and the tests
+compared by name are in [`docs/ci-jobs.md`](docs/ci-jobs.md), and `scripts/measure-job.sh` reproduces a run:
+
+| Job | Build and tests, LLVM | Cranelift | Tests that fail only on Cranelift |
+| --- | --- | --- | --- |
+| simee, Post-merge desktop Linux (x86_64) | 1735 s | 2318 s (+34%): build -52%, tests +121% | none |
+| simee CI, every workspace test | 487 s | 514 s (+6%): build -14%, tests +58% | none |
+| pgmig, nextest | 745 s | 800 s: no gain shown, the runs overlap | none |
+| spectra, Linux nextest | 414 s | 420 s: no gain shown, the runs overlap | 1, a 30 ms deadline that a backtrace overruns |
+| tot, Properties | 606 s | 719 s (+19%): tests +20% | none |
+
+arm64 was not measured (the VM is x86_64): the commands for a hosted arm64 runner are in `docs/ci-jobs.md`. Cranelift
+saves build time only where the profile makes LLVM optimize (simee's desktop dependencies at `opt-level = 2`); with
+`opt-level = 0` throughout, the build is a wash. Its code is slower in every test run. A Cranelift target directory is
+1.2 to 2.4 times an LLVM one.
 
 ## Use
 
@@ -45,7 +65,7 @@ $ readelf -p .comment target/brrrlift/debug/simee | grep cranelift
 | Command | |
 | --- | --- |
 | `brrrlift build [--toolchain T] [--out DIR]` | fetches only `compiler/rustc_codegen_cranelift` at the compiler's commit (about 10 MB, a second), applies `patches/`, adds `rustc-dev` and `llvm-tools`, builds it (with `unwinding` on Linux), compiles and runs a smoke program (which catches a panic where it unwinds), installs it. `--out` also writes the release asset and its `SHA256SUMS` line |
-| `brrrlift install [--toolchain T] [--tag TAG]` | downloads the newest build for the toolchain from this repository's releases (or `TAG`, such as `rustc-1.100.1-2`), checks the SHA-256, installs it |
+| `brrrlift install [--toolchain T] [--tag TAG]` | downloads the newest build for the toolchain from this repository's releases (or `TAG`, such as `rustc-1.100.1-5`), checks the SHA-256, installs it |
 | `brrrlift path [--tag TAG]` | the installed backend for this directory's compiler: the newest build installed, or `TAG` |
 | `brrrlift env [--tag TAG]` | the `NAME=value` environment that makes cargo use it, for CI and other tools |
 | `brrrlift cargo [--tag TAG] ARGS...` | runs cargo with that environment |
@@ -104,7 +124,7 @@ prints the tag and the files, and creates nothing.
 Name the tag, and the SHA-256 of the file for each host, from that release's `SHA256SUMS`:
 
 ```bash
-tag=rustc-1.100.1-2
+tag=rustc-1.100.1-5
 curl -fsSL "https://github.com/tinkworks/brrrlift/releases/download/$tag/SHA256SUMS"
 # <sha256>  librustc_codegen_cranelift-x86_64-unknown-linux-gnu.so
 url=https://github.com/tinkworks/brrrlift/releases/download/$tag/librustc_codegen_cranelift-x86_64-unknown-linux-gnu.so
@@ -112,7 +132,8 @@ curl -fsSL -o backend.so "$url" && echo "<sha256>  backend.so" | sha256sum -c -
 brrrlift install --tag "$tag"    # or let brrrlift fetch and check it, then `brrrlift cargo --tag "$tag" ...`
 ```
 
-Pin a tag `-2` or later, never "the newest": a pin that follows `rustc-<version>` alone gets build 1, which can still be replaced as above.
+Pin a tag `-2` or later, for 1.99.1 and 1.100.1 `-5` or later, never "the newest". Their builds `-2` to `-4` can't be replaced either, but lack the x86 patch (0002), so a program that uses
+one of its instructions stops, or gets a wrong `min` or `max` for NaN and zeros; a pin that follows `rustc-<version>` alone gets build 1, which can still be replaced as above.
 
 ### Immutable releases (the owner's step)
 
@@ -131,9 +152,18 @@ releases need. Releases that exist now were published before the setting, so the
   2026-12-20). With it, simee-core's four panic-catching tests pass. Linux only: on macOS this cg_clif writes a
   `.gcc_except_table` section, a name too long for Mach-O, so the Mac backend still aborts on a caught panic; Windows
   can't unwind under cg_clif at all.
-- brrrlift carries one patch until upstream has it (`patches/`): the 256- and 512-bit `pclmulqdq` intrinsics, without
-  which crc32fast (png, zip) aborted on a host with VPCLMULQDQ. Other `std::arch` intrinsics may still be missing:
-  such code aborts naming the intrinsic.
+- brrrlift carries two patches until upstream has them (`patches/`): the 256- and 512-bit `pclmulqdq` intrinsics,
+  without which crc32fast (png, zip) aborted on a host with VPCLMULQDQ, and 24 more x86 intrinsics (the shifts by a
+  count in a register, `rcp`, `rsqrt` and the 256-bit `min`, `max`, `cvt.ps2dq` and `vcvtps2ph`), without which
+  simee's desktop tests aborted in `_mm_srl_epi32`. The same patch makes upstream's 128-bit `min` and `max` return
+  x86's answer for NaN and ±0 (the second operand), not Cranelift's `fmin`/`fmax`. `patches/checks/x86-intrinsics.rs`
+  compares every lane of each with LLVM's, bit for bit, `min` and `max` with NaN and ±0 in both orders; `rcp` and
+  `rsqrt` return the exact quotient, not the hardware's approximation, and are only held to its error bound on
+  normal inputs (on a subnormal input, and for `rcp` a result too small to be normal, they differ from the hardware).
+  Other `std::arch` intrinsics may still be missing: such code aborts naming the intrinsic, and the abort takes the
+  whole test binary, with every test after it.
+- Tests that time a panic closely can fail: Cranelift's binaries are bigger (2.6 times, for spectra's daemon tests), and the
+  first backtrace of a process reads all of it (spectra's 30 ms deadline, `docs/ci-jobs.md`). `RUST_BACKTRACE=0` is the fix.
 - Inline asm and debuginfo are not tested here. `opt-level` overrides do less: Cranelift's optimizer is not LLVM's.
 - Windows hosts: the names are there, the build has not been run.
 - Keep shipped artifacts on LLVM.
