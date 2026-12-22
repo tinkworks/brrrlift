@@ -27,6 +27,8 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
   that is in the source already is skipped; one that neither applies nor is there fails the build.
 - `patches/checks/x86-intrinsics.rs`: runs each intrinsic a patch adds or changes, built with LLVM and with the backend; `Backends` compares
   the two outputs.
+- `scripts/check-panics.sh`, `patches/checks/panics/`: a program of two crates that catches panics, built with LLVM, the
+  backend and both; `Backends` compares what they print on macOS.
 - `docs/ci-jobs.md`, `scripts/measure-job.sh`: which CI jobs gain from Cranelift, measured, and the script that measures a job
   (`scripts/o0-only-wrapper.sh` is the experiment's wrapper).
 - `tests/cli.rs`: the binary against a fake rustc and cargo, releases from `file://`.

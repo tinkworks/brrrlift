@@ -11,6 +11,10 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     // `rsqrt.ps`, the 256-bit `min`/`max`/`cvt.ps2dq`/`vcvtps2ph`, and `pmul.hr.sw`. It also gives upstream's 128-bit
     // `min.ps`/`max.ps` x86's answer for NaN and ±0. `patches/checks/x86-intrinsics.rs` compares them with LLVM's.
     ("0002-x86-shifts-rcp-rsqrt-avx", include_str!("../patches/0002-x86-shifts-rcp-rsqrt-avx.patch")),
+    // Panics on Apple silicon: the unwind tables in the form Apple's linker takes. ELF's are unchanged. Its hunks have two
+    // lines of context (`git diff -U2`), not three: the third differs between 1.99.1's source and 1.100.1's.
+    // `scripts/check-panics.sh` compares a program that catches panics with LLVM's.
+    ("0004-macos-arm64-unwinding", include_str!("../patches/0004-macos-arm64-unwinding.patch")),
 ];
 
 #[cfg(test)]
@@ -35,6 +39,14 @@ mod tests {
             assert!(!files.is_empty(), "{name} has no diff");
             assert!(files.iter().all(|f| f.starts_with("compiler/rustc_codegen_cranelift/")), "{name} touches {files:?}");
         }
+    }
+
+    /// 1.99.1's source and 1.100.1's name the LSDA's section with different calls. A patch with that line in its context
+    /// applies to one of them only, and the other's build fails.
+    #[test]
+    fn the_unwinding_patch_has_no_context_that_differs_between_the_toolchains() {
+        let patch = PATCHES.iter().find(|(name, _)| name.starts_with("0004")).unwrap().1;
+        assert!(!patch.contains(".gcc_except_table\""), "regenerate the patch with `git diff -U2`");
     }
 
     /// Every LLVM intrinsic name on a line the second patch adds, and the `std::arch` function that lowers to it.
