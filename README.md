@@ -188,7 +188,8 @@ releases need. Releases that exist now were published before the setting, so the
   2026-12-20). With it, simee-core's four panic-catching tests pass. Linux only: on macOS this cg_clif writes a
   `.gcc_except_table` section, a name too long for Mach-O, so the Mac backend still aborts on a caught panic; Windows
   can't unwind under cg_clif at all.
-- brrrlift carries two patches until upstream has them (`patches/`): the 256- and 512-bit `pclmulqdq` intrinsics,
+- brrrlift carries three patches until upstream has them (`patches/`); the third, a call's line in a backtrace, is
+  under "Inline asm, backtraces and debuggers" below. The first two: the 256- and 512-bit `pclmulqdq` intrinsics,
   without which crc32fast (png, zip) aborted on a host with VPCLMULQDQ, and 24 more x86 intrinsics (the shifts by a
   count in a register, `rcp`, `rsqrt` and the 256-bit `min`, `max`, `cvt.ps2dq` and `vcvtps2ph`), without which
   simee's desktop tests aborted in `_mm_srl_epi32`. The same patch makes upstream's 128-bit `min` and `max` return
@@ -200,6 +201,28 @@ releases need. Releases that exist now were published before the setting, so the
   whole test binary, with every test after it.
 - Tests that time a panic closely can fail: Cranelift's binaries are bigger (2.6 times, for spectra's daemon tests), and the
   first backtrace of a process reads all of it (spectra's 30 ms deadline, `docs/ci-jobs.md`). `RUST_BACKTRACE=0` is the fix.
-- Inline asm and debuginfo are not tested here. `opt-level` overrides do less: Cranelift's optimizer is not LLVM's.
+- **Inline asm, backtraces and debuggers**: `Backends` tests them against LLVM for 1.99.1 and 1.100.1 on each host it
+  builds: x86_64 Linux, aarch64 Linux and Apple silicon macOS (first run 2026-12-22). gdb is tested on x86_64 Linux
+  only; lldb is not tested.
+  - `asm!` gives LLVM's results with inputs, outputs, `inout` and `lateout`, fixed and scratch registers,
+    `clobber_abi("C")`, `options(pure, nomem, nostack, preserves_flags, readonly, att_syntax)` (`att_syntax` on x86_64
+    only) and `const` operands, at opt-level 0 and 3, and so do `global_asm!` and naked functions, on all three hosts
+    (`patches/checks/asm.sh`). Two forms don't compile: `sym` operands, which upstream has behind a feature brrrlift
+    doesn't turn on yet ([#37](https://github.com/tinkworks/brrrlift/issues/37)), and `label` blocks (asm goto,
+    [#38](https://github.com/tinkworks/brrrlift/issues/38)).
+  - On Linux, a panic's backtrace, and a captured one, name LLVM's functions, files, lines and columns, through
+    generic functions, closures, a trait object, a `Drop`, a dependency and a chain of calls over several lines, with
+    full debuginfo (all four compared) and with line tables only (files, lines and columns)
+    (`patches/checks/backtrace.sh`). A call's line is patch 0003's: without it the backend named the line a call
+    expression starts on, so `.collect()` at the end of a chain got the chain's first line, and a method call its
+    receiver's column ([#35](https://github.com/tinkworks/brrrlift/issues/35)). Builds up to `-5` of 1.99.1 and
+    1.100.1 lack it.
+  - **On macOS, backtraces of your code are wrong**: with cargo's debuginfo setting there (`split-debuginfo =
+    "unpacked"`) frames name the wrong functions, files and lines, and with a dSYM no file or line
+    ([#39](https://github.com/tinkworks/brrrlift/issues/39)); seen in `Backends` only, not on a Mac by hand.
+  - gdb breaks on a line, steps over and into calls, `finish`es with the returned value and walks the stack as on LLVM
+    (`patches/checks/debugger.sh`). It shows no arguments and no local variables: the backend writes no debuginfo for
+    them ([#36](https://github.com/tinkworks/brrrlift/issues/36)).
+- `opt-level` overrides do less: Cranelift's optimizer is not LLVM's.
 - Windows hosts: the names are there, the build has not been run.
 - Keep shipped artifacts on LLVM.

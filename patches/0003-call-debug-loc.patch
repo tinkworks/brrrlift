@@ -1,0 +1,14 @@
+diff --git a/compiler/rustc_codegen_cranelift/src/abi/mod.rs b/compiler/rustc_codegen_cranelift/src/abi/mod.rs
+--- a/compiler/rustc_codegen_cranelift/src/abi/mod.rs
++++ b/compiler/rustc_codegen_cranelift/src/abi/mod.rs
+@@ -606,6 +606,10 @@ pub(crate) fn codegen_terminator_call<'tcx>(
+         }
+     };
+ 
++    // The call itself is at `fn_span`, the method's name to the end of its arguments, like cg_llvm: a backtrace then
++    // names the line of `.collect()` in a chain of calls over several lines, not the line the chain starts on.
++    fx.set_debug_loc(source_info);
++
+     self::returning::codegen_with_call_return_arg(fx, &fn_abi.ret, ret_place, |fx, return_ptr| {
+         let mut call_args = return_ptr
+             .into_iter()
