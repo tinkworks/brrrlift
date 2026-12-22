@@ -1,0 +1,15 @@
+rok	cache::model::a_damaged_pack_gives_no_wrong_result_and_is_healed	PASS	TIMEOUT	5/5	0/5	differs every time
+rok	fmt::props::any_number_of_threads_gives_the_same_text	TIMEOUT	PASS	5/5	5/5	the same in the reruns
+rok	lower::tests::an_inferred_type_may_be_no_deeper	PASS	SIGABRT	5/5	0/5	differs every time
+rok	query::tests::model_random_edits_give_what_a_cold_build_gives_1	PASS	TIMEOUT	5/5	0/5	differs every time
+rok	query::tests::model_random_edits_give_what_a_cold_build_gives_2	PASS	TIMEOUT	5/5	0/5	differs every time
+rok	query::tests::model_random_edits_give_what_a_cold_build_gives_3	PASS	TIMEOUT	5/5	0/5	differs every time
+rok	query::tests::model_random_edits_give_what_a_cold_build_gives_4	PASS	TIMEOUT	5/5	0/5	differs every time
+rok	query::tests::moves::model_moves_of_names_that_repeat_give_what_a_cold_build_gives_1	PASS	TIMEOUT	5/5	0/5	differs every time
+rok	query::tests::moves::model_moves_of_names_that_repeat_give_what_a_cold_build_gives_2	PASS	TIMEOUT	5/5	0/5	differs every time
+rok	query::tests::moves::model_moves_of_names_that_repeat_give_what_a_cold_build_gives_3	PASS	TIMEOUT	5/5	0/5	differs every time
+rok	query::tests::moves::model_moves_of_names_that_repeat_give_what_a_cold_build_gives_4	PASS	TIMEOUT	5/5	0/5	differs every time
+rok	query::tests::names_nobody_defines_say_the_same_whichever_thread_was_first	PASS	TIMEOUT	5/5	0/5	differs every time
+rok	syntax::props::any_cuts_give_the_tree_of_one_thread	TIMEOUT	PASS	5/5	5/5	the same in the reruns
+rok::cache	a_running_compiler_never_takes_another_builds_identity	PASS	TIMEOUT	5/5	0/5	differs every time
+rok::quick	programs_that_aim_at_trouble_do_the_same_in_the_emulator	PASS	TIMEOUT	5/5	5/5	the same in the reruns

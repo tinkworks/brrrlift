@@ -10,7 +10,7 @@ as such, and none of them counts as a result. The explanation of each difference
 follow when it ends. Per-repository results (summary, each test by name on both sides, the reruns) are in
 [`docs/corpus-results/`](corpus-results/).
 
-### tinkworks repositories: 27 of 32 finished
+### tinkworks repositories: 28 of 32 finished
 
 | Repository | Commit | Toolchain, backend | LLVM | Cranelift | Differing, after 5 reruns each | Unsupported names in test binaries |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -31,6 +31,7 @@ follow when it ends. Per-repository results (summary, each test by name on both 
 | repo-rules | `074bcd7a12ab` | 1.100.1, `rustc-1.100.1-5` | 103 tests: 98 passed, 5 failed | 103 tests: 98 passed, 5 failed | 0 | 0 |
 | repo-upkeep | `5789ae7ec6d7` | 1.100.1, `rustc-1.100.1-5` | 68 tests: 68 passed | 68 tests: 68 passed | 0 | 0 |
 | reseetz | `f1cb39965680` | 1.100.1, `rustc-1.100.1-5` | 466 tests: 465 passed, 1 skipped | 466 tests: 465 passed, 1 skipped | 0 | 0 |
+| rok | `ceb1c3242414` | 1.100.1, `rustc-1.100.1-5` | 941 tests: 893 passed, 45 skipped, 3 timed out | 941 tests: 882 passed, 45 skipped, 13 timed out, 1 killed by a signal | 15: 12 differs every time, 3 the same in the reruns | 0 |
 | rune-a11y-lint | `4d7101d82f27` | 1.100.1, `rustc-1.100.1-5` | 40 tests: 40 passed | 40 tests: 40 passed | 0 | 0 |
 | rune-goldens | `ea5c7f076b25` | 1.100.1, `rustc-1.100.1-5` | 43 tests: 43 passed | 43 tests: 43 passed | 0 | 0 |
 | rune-i18n-lint | `a42cf1f24ebe` | 1.100.1, `rustc-1.100.1-5` | 2 tests: 2 passed | 2 tests: 2 passed | 0 | 0 |
@@ -42,7 +43,7 @@ follow when it ends. Per-repository results (summary, each test by name on both 
 | tlala | `a7be076fedb2` | 1.100.1, `rustc-1.100.1-5` | 30 tests: 30 passed | 30 tests: 30 passed | 0 | 0 |
 | tot | `24f65a0bbbae` | 1.99.1, `rustc-1.99.1-5` | 393 tests: 389 passed, 4 skipped | 393 tests: 389 passed, 4 skipped | 0 | 0 |
 
-Not finished, not run yet: rok, pgmem, mek, waaagh, spectra.
+Not finished, not run yet: pgmem, mek, waaagh, spectra.
 
 ### Widely used crates: 0 of 14 finished
 
