@@ -136,18 +136,138 @@ pub(crate) fn smoke_program(unwinding: bool) -> String {
     format!("fn main() {{\n    {catch}println!(\"brrr {{}}\", 6 * 7);\n}}\n")
 }
 
-/// The rustc arguments a wrapper passes on: the same, plus `-Zcodegen-backend=<backend>`. A version query
-/// is left alone, and so is a command line that already names a backend.
-pub(crate) fn wrap_args(args: &[OsString], backend: &Path) -> Vec<OsString> {
-    let names_backend = args.iter().any(|a| a.as_encoded_bytes().starts_with(b"-Zcodegen-backend"));
+/// Which crates `brrrlift cargo` sends to Cranelift, passed to the wrapper as `BRRRLIFT_ALL_CRANELIFT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// The default: a crate the profile optimizes stays on LLVM, and so does one whose bitcode is wanted (LTO); the
+    /// rest go to Cranelift.
+    Mixed,
+    /// `--all-cranelift`: every crate, as brrrlift did before the default existed. The fastest cold build.
+    AllCranelift,
+}
+
+impl Mode {
+    /// `BRRRLIFT_ALL_CRANELIFT`'s value, read as the `--all-cranelift` flag reads it: `1`, `true`, `yes`, `on` (or
+    /// `t`, `y`), else `0`, `false`, `no`, `off` (`f`, `n`) or empty.
+    pub(crate) fn from_flag(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "t" | "yes" | "y" | "on" => Some(Self::AllCranelift),
+            "0" | "false" | "f" | "no" | "n" | "off" | "" => Some(Self::Mixed),
+            _ => None,
+        }
+    }
+
+    /// The value `brrrlift env` and `cargo` give `BRRRLIFT_ALL_CRANELIFT`.
+    pub(crate) fn flag(self) -> &'static str {
+        match self {
+            Self::Mixed => "0",
+            Self::AllCranelift => "1",
+        }
+    }
+
+    /// What a target directory's `brrrlift-mode` file says.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Mixed => "mixed",
+            Self::AllCranelift => "all-cranelift",
+        }
+    }
+
+    /// The target directory `brrrlift cargo` uses when none is set. cargo doesn't know which back end built a crate,
+    /// so each mode has its own: switching never reuses the other's artifacts. `target/brrrlift` keeps holding what
+    /// it always held, every crate on Cranelift.
+    pub(crate) fn target_dir(self) -> &'static str {
+        match self {
+            Self::Mixed => "target/brrrlift-mixed",
+            Self::AllCranelift => "target/brrrlift",
+        }
+    }
+}
+
+/// The rustc arguments a wrapper passes on: the same, plus `-Zcodegen-backend=<backend>`. A version query is left
+/// alone, and so is a command line that already names a backend; in `Mode::Mixed`, so is one that optimizes or wants
+/// bitcode (`needs_llvm`). The choice reads the command line alone, which cargo's fingerprint covers, with each
+/// `@file` argument read by `argfile` (`None` when it can't be read: rustc then fails on it itself).
+pub(crate) fn wrap_args(args: &[OsString], backend: &Path, mode: Mode, argfile: impl Fn(&Path) -> Option<String>) -> Vec<OsString> {
     let asks_version = args.iter().any(|a| a == "-vV" || a == "-V" || a == "--version");
     let mut out = args.to_vec();
-    if !names_backend && !asks_version {
-        let mut flag = OsString::from("-Zcodegen-backend=");
-        flag.push(backend.as_os_str());
-        out.push(flag);
+    if asks_version {
+        return out;
+    }
+    let seen = expand_argfiles(args, argfile);
+    if names_backend(&seen) || (mode == Mode::Mixed && needs_llvm(&seen)) {
+        return out;
+    }
+    let mut flag = OsString::from("-Zcodegen-backend=");
+    flag.push(backend.as_os_str());
+    out.push(flag);
+    out
+}
+
+/// The arguments as rustc reads them: each `@path` replaced by the file's lines (rustc doesn't expand an `@` inside a
+/// file). Only for reading: what rustc gets is the command line as it was.
+fn expand_argfiles(args: &[OsString], argfile: impl Fn(&Path) -> Option<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for arg in args {
+        let arg = arg.to_string_lossy();
+        match arg.strip_prefix('@') {
+            Some(path) if !path.starts_with("shell:") => {
+                out.extend(argfile(Path::new(path)).unwrap_or_default().lines().map(str::to_owned));
+            }
+            _ => out.push(arg.into_owned()),
+        }
     }
     out
+}
+
+/// `-Zcodegen-backend=...`, `-Z codegen-backend=...`, with `-` or `_`.
+fn names_backend(args: &[String]) -> bool {
+    let is_backend = |opt: &str| opt.replace('_', "-").starts_with("codegen-backend");
+    args.iter().enumerate().any(|(i, a)| match a.strip_prefix("-Z") {
+        Some("") => args.get(i + 1).is_some_and(|next| is_backend(next)),
+        Some(opt) => is_backend(opt),
+        None => false,
+    })
+}
+
+/// The `-C` options in order, as `(name with -, value)`: `-C k=v`, `-Ck=v`, `--codegen k=v`, `--codegen=k=v`, and
+/// `-O`, which is `opt-level=3`. A later one overrides an earlier one, as in rustc.
+fn codegen_options(args: &[String]) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let option = if a == "-O" {
+            Some("opt-level=3")
+        } else if a == "-C" || a == "--codegen" {
+            i += 1;
+            args.get(i).map(String::as_str)
+        } else {
+            a.strip_prefix("--codegen=").or_else(|| a.strip_prefix("-C").filter(|rest| !rest.is_empty()))
+        };
+        if let Some(option) = option {
+            let (name, value) = option.split_once('=').map_or((option, None), |(n, v)| (n, Some(v.to_owned())));
+            out.push((name.replace('_', "-"), value));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Whether a rustc call stays on LLVM in `Mode::Mixed`: its `opt-level` optimizes (1, 2, 3, `s` or `z`),
+/// or its bitcode is wanted, which Cranelift doesn't write: `-C lto`, `-C linker-plugin-lto`, or a compile without
+/// `-C embed-bitcode=no` (cargo leaves that out for a crate that LTO reads as well as links). A `--print` query
+/// without LTO flags compiles nothing, and is answered as before, by Cranelift.
+fn needs_llvm(args: &[String]) -> bool {
+    let options = codegen_options(args);
+    let last = |name: &str| options.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.as_deref());
+    // rustc's yes and no for a flag; a bare flag (`-C lto`) is yes, and `linker-plugin-lto` also takes a path.
+    let on = |value: Option<&str>| !matches!(value, Some("n" | "no" | "off" | "false"));
+    let optimizes = matches!(last("opt-level"), Some(Some("1" | "2" | "3" | "s" | "z")));
+    let lto = last("lto").is_some_and(on) || last("linker-plugin-lto").is_some_and(on);
+    let query = args.iter().any(|a| a.starts_with("--print"));
+    let bitcode = !query && last("embed-bitcode").is_none_or(on);
+    optimizes || lto || bitcode
 }
 
 /// The SHA-256 a `SHA256SUMS` file (`sha256sum`'s format) gives `name`.
@@ -265,16 +385,143 @@ mod tests {
         assert_eq!(win.asset_name(), "rustc_codegen_cranelift-x86_64-pc-windows-msvc.dll");
     }
 
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    /// A compile as cargo starts one outside LTO, plus `extra`.
+    fn compile(extra: &[&str]) -> Vec<OsString> {
+        os(&[&["--crate-name", "x", "src/lib.rs", "-C", "embed-bitcode=no"], extra].concat())
+    }
+
+    fn no_files(_: &Path) -> Option<String> {
+        None
+    }
+
+    /// Whether the call goes to Cranelift in the default mode.
+    fn on_cranelift(args: &[OsString]) -> bool {
+        let wrapped = wrap_args(args, Path::new("/b/lib.so"), Mode::Mixed, no_files);
+        wrapped.len() == args.len() + 1
+    }
+
     #[test]
     fn the_wrapper_adds_the_backend_once_and_not_to_version_queries() {
         let backend = Path::new("/b/lib.so");
-        let args: Vec<OsString> = ["--crate-name", "x", "src/lib.rs"].map(OsString::from).to_vec();
-        let wrapped = wrap_args(&args, backend);
-        assert_eq!(wrapped.last().unwrap(), "-Zcodegen-backend=/b/lib.so");
-        assert_eq!(wrapped.len(), 4);
-        assert_eq!(wrap_args(&wrapped, backend), wrapped);
-        let version = vec![OsString::from("-vV")];
-        assert_eq!(wrap_args(&version, backend), version);
+        for mode in [Mode::Mixed, Mode::AllCranelift] {
+            let args = compile(&[]);
+            let wrapped = wrap_args(&args, backend, mode, no_files);
+            assert_eq!(wrapped.last().unwrap(), "-Zcodegen-backend=/b/lib.so");
+            assert_eq!(wrapped.len(), 6);
+            assert_eq!(wrap_args(&wrapped, backend, mode, no_files), wrapped);
+            let version = os(&["-vV"]);
+            assert_eq!(wrap_args(&version, backend, mode, no_files), version);
+        }
+    }
+
+    #[test]
+    fn a_command_line_that_names_a_backend_stays_as_it_is() {
+        for named in [&["-Zcodegen-backend=llvm"][..], &["-Z", "codegen-backend=llvm"], &["-Zcodegen_backend=/x.so"]] {
+            let args = compile(named);
+            assert_eq!(wrap_args(&args, Path::new("/b/lib.so"), Mode::AllCranelift, no_files), args, "{named:?}");
+        }
+        // Not a backend: another -Z option, and `codegen-backend` as the value of something else.
+        assert!(on_cranelift(&compile(&["-Z", "time-passes", "--cfg", "codegen-backend"])));
+    }
+
+    #[test]
+    fn an_optimizing_opt_level_in_any_form_stays_on_llvm() {
+        for optimizing in [
+            &["-C", "opt-level=2"][..],
+            &["-Copt-level=3"],
+            &["--codegen", "opt-level=1"],
+            &["--codegen=opt-level=s"],
+            &["-C", "opt_level=z"],
+            &["-O"],
+            &["-C", "opt-level=0", "-O"],
+            &["-C", "opt-level=0", "-C", "opt-level=2"],
+        ] {
+            assert!(!on_cranelift(&compile(optimizing)), "{optimizing:?}");
+        }
+        for unoptimizing in [
+            &[][..],
+            &["-C", "opt-level=0"],
+            &["-Copt-level=0"],
+            &["-O", "-C", "opt-level=0"],
+            &["-C", "opt-level=2", "--codegen=opt-level=0"],
+            // `-C` takes the next argument, whatever it looks like; an `opt-level` that isn't one is rustc's error.
+            &["-C", "debuginfo=2", "--cfg", "opt-level=2"],
+            &["-C", "opt-level=4"],
+        ] {
+            assert!(on_cranelift(&compile(unoptimizing)), "{unoptimizing:?}");
+        }
+    }
+
+    #[test]
+    fn with_all_cranelift_opt_level_and_bitcode_change_nothing() {
+        for args in [compile(&["-C", "opt-level=3"]), compile(&["-C", "lto=fat"]), os(&["--crate-name", "x", "src/lib.rs"])] {
+            let wrapped = wrap_args(&args, Path::new("/b/lib.so"), Mode::AllCranelift, no_files);
+            assert_eq!(wrapped.len(), args.len() + 1, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn a_crate_whose_bitcode_is_wanted_stays_on_llvm() {
+        // What cargo passes under `lto = "fat"` or `"thin"`: the final crate `-C lto=...`, a library LTO reads
+        // `-C linker-plugin-lto`, and one it also links neither flag, so rustc embeds bitcode by default.
+        for lto in [
+            os(&["--crate-name", "bin", "src/main.rs", "-C", "lto=fat"]),
+            os(&["--crate-name", "bin", "src/main.rs", "-C", "lto"]),
+            compile(&["-C", "lto=thin"]),
+            os(&["--crate-name", "dep", "src/lib.rs", "-C", "linker-plugin-lto"]),
+            os(&["--crate-name", "dep", "src/lib.rs"]),
+            compile(&["-C", "embed-bitcode=yes"]),
+        ] {
+            assert!(!on_cranelift(&lto), "{lto:?}");
+        }
+        for no_lto in [
+            compile(&["-C", "lto=off"]),
+            compile(&["-C", "lto=no", "-C", "linker-plugin-lto=n"]),
+            compile(&["-C", "lto=fat", "-C", "lto=false"]),
+            // cargo's target query: nothing is compiled.
+            os(&["-", "--crate-name", "___", "--print=file-names", "--crate-type", "bin", "--print=cfg"]),
+        ] {
+            assert!(on_cranelift(&no_lto), "{no_lto:?}");
+        }
+    }
+
+    #[test]
+    fn argument_files_are_read_as_rustc_reads_them() {
+        let files = |path: &Path| match path.to_str()? {
+            "opt" => Some("--crate-name\nx\n-C\nopt-level=2\n".to_owned()),
+            "o0" => Some("-C\r\nopt-level=0\r\n".to_owned()),
+            "backend" => Some("-Z\ncodegen-backend=llvm\n".to_owned()),
+            "nested" => Some("@opt\n".to_owned()),
+            _ => None,
+        };
+        let wrap = |args: &[&str]| {
+            let args = compile(args);
+            wrap_args(&args, Path::new("/b/lib.so"), Mode::Mixed, files).len() == args.len() + 1
+        };
+        assert!(!wrap(&["@opt"]));
+        assert!(wrap(&["@opt", "@o0"]), "the last one counts, also across files");
+        assert!(!wrap(&["@o0", "-O"]));
+        assert!(!wrap(&["@backend"]), "a backend named in a file");
+        assert!(wrap(&["@nested"]), "rustc doesn't expand an @ inside a file");
+        assert!(wrap(&["@missing"]), "rustc fails on it; nothing to read");
+        assert!(wrap(&["@shell:opt"]), "a shell-quoted file is not read");
+    }
+
+    #[test]
+    fn each_mode_has_its_own_target_directory_and_flag() {
+        for m in [Mode::Mixed, Mode::AllCranelift] {
+            assert_eq!(Mode::from_flag(m.flag()), Some(m));
+        }
+        for (value, mode) in [("1", Mode::AllCranelift), ("TRUE", Mode::AllCranelift), ("off", Mode::Mixed), ("", Mode::Mixed)] {
+            assert_eq!(Mode::from_flag(value), Some(mode), "{value}");
+        }
+        assert_eq!(Mode::from_flag("2"), None);
+        assert_ne!(Mode::Mixed.target_dir(), Mode::AllCranelift.target_dir());
+        assert_eq!(Mode::AllCranelift.target_dir(), "target/brrrlift", "what brrrlift always used for every crate on Cranelift");
     }
 
     #[test]

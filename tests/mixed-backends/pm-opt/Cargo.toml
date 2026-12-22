@@ -1,0 +1,9 @@
+[package]
+name = "pm-opt"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+proc-macro = true
+path = "../shared/pm.rs"

@@ -70,6 +70,8 @@ enum Cmd {
         /// The installed release to use (default: the newest build installed).
         #[arg(long)]
         tag: Option<String>,
+        #[command(flatten)]
+        setting: Setting,
     },
     /// Runs cargo with the backend, in its own target directory (`target/brrrlift` unless one is set).
     Cargo {
@@ -78,10 +80,28 @@ enum Cmd {
         /// The installed release to use (default: the newest build installed).
         #[arg(long)]
         tag: Option<String>,
+        #[command(flatten)]
+        setting: Setting,
         /// cargo's arguments.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         args: Vec<OsString>,
     },
+}
+
+/// Which crates go to Cranelift.
+#[derive(clap::Args)]
+struct Setting {
+    /// Every crate on Cranelift: the fastest cold build, for builds whose tests are short or run elsewhere (output in
+    /// target/brrrlift). Without it, a crate goes to Cranelift only where that pays: one the profile optimizes
+    /// (opt-level 1, 2, 3, s or z) stays on LLVM, as does one that LTO reads (output in target/brrrlift-mixed).
+    #[arg(long, env = "BRRRLIFT_ALL_CRANELIFT", value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::SetTrue)]
+    all_cranelift: bool,
+}
+
+impl Setting {
+    fn get(&self) -> plan::Mode {
+        if self.all_cranelift { plan::Mode::AllCranelift } else { plan::Mode::Mixed }
+    }
 }
 
 /// A failure, and the exit code it ends with.
@@ -124,16 +144,18 @@ fn run(cli: Cli) -> Result<(), Fail> {
             println!("{}", installed(toolchain.as_deref(), tag.as_deref())?.1.display());
             Ok(())
         }
-        Cmd::Env { toolchain, tag } => {
-            for (name, value) in cargo_env(toolchain.as_deref(), tag.as_deref())? {
+        Cmd::Env { toolchain, tag, setting } => {
+            for (name, value) in with_setting(cargo_env(toolchain.as_deref(), tag.as_deref())?, setting.get()) {
                 println!("{name}={}", value.to_string_lossy());
             }
             Ok(())
         }
-        Cmd::Cargo { toolchain, tag, args } => {
+        Cmd::Cargo { toolchain, tag, setting, args } => {
+            let vars = with_setting(cargo_env(toolchain.as_deref(), tag.as_deref())?, setting.get());
+            claim_target_dir(&vars, &args, setting.get())?;
             let status = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
                 .args(&args)
-                .envs(cargo_env(toolchain.as_deref(), tag.as_deref())?)
+                .envs(vars)
                 .status()
                 .map_err(|e| format!("can't run cargo: {e}"))?;
             match status.code() {
@@ -146,7 +168,13 @@ fn run(cli: Cli) -> Result<(), Fail> {
 
 /// Runs rustc (or the wrapper that was set before brrrlift's, such as sccache) with the backend.
 fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
-    let args = plan::wrap_args(args, backend);
+    let args = match wrap_args(args, backend) {
+        Ok(args) => args,
+        Err(message) => {
+            eprintln!("brrrlift: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut command = match env::var_os("BRRRLIFT_INNER_WRAPPER").filter(|w| !w.is_empty()) {
         Some(inner) => {
             let mut c = Command::new(inner);
@@ -163,6 +191,91 @@ fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
             eprintln!("brrrlift: can't run {}: {e}", rustc.to_string_lossy());
             ExitCode::FAILURE
         }
+    }
+}
+
+/// `plan::wrap_args` with the mode `brrrlift cargo` passes in `BRRRLIFT_ALL_CRANELIFT`, reading `@file` arguments.
+/// Unset, every crate goes to Cranelift: that is what an older `brrrlift env`'s output, which lacks it, asked for.
+fn wrap_args(args: &[OsString], backend: &Path) -> Result<Vec<OsString>, String> {
+    let mode = match env::var_os("BRRRLIFT_ALL_CRANELIFT") {
+        None => plan::Mode::AllCranelift,
+        Some(value) => value
+            .to_str()
+            .and_then(plan::Mode::from_flag)
+            .ok_or_else(|| format!("BRRRLIFT_ALL_CRANELIFT is {}: 1 or 0", value.display()))?,
+    };
+    Ok(plan::wrap_args(args, backend, mode, |path| fs::read_to_string(path).ok()))
+}
+
+/// `cargo_env`'s variables for the mode: the wrapper is told it, and a target directory brrrlift picks is the mode's
+/// own (`plan::Mode::target_dir`).
+fn with_setting(mut vars: Vec<(&'static str, OsString)>, mode: plan::Mode) -> Vec<(&'static str, OsString)> {
+    for (name, value) in &mut vars {
+        if *name == "CARGO_TARGET_DIR" {
+            *value = mode.target_dir().into();
+        }
+    }
+    vars.push(("BRRRLIFT_ALL_CRANELIFT", mode.flag().into()));
+    vars
+}
+
+/// The name of the file in a target directory that says which mode built it.
+const MODE_FILE: &str = "brrrlift-mode";
+
+/// Marks the target directory cargo will use with the mode, or fails if another mode built there: cargo would take
+/// that build's crates as up to date. brrrlift's own directories differ by mode already; this catches a
+/// `CARGO_TARGET_DIR` or `--target-dir` of your own used with both.
+fn claim_target_dir(vars: &[(&'static str, OsString)], args: &[OsString], mode: plan::Mode) -> Result<(), Fail> {
+    let flag = args.iter().enumerate().find_map(|(i, a)| {
+        if a == "--" {
+            return Some(None);
+        }
+        let a = a.to_str()?;
+        if a == "--target-dir" {
+            return Some(args.get(i + 1).cloned());
+        }
+        a.strip_prefix("--target-dir=").map(|d| Some(d.into()))
+    });
+    let dir = match flag.flatten() {
+        Some(dir) => PathBuf::from(dir),
+        None => match vars.iter().find(|(name, _)| *name == "CARGO_TARGET_DIR") {
+            Some((_, dir)) => PathBuf::from(dir),
+            None => match env::var_os("CARGO_TARGET_DIR") {
+                Some(dir) => PathBuf::from(dir),
+                // cargo's config or its default: no directory of brrrlift's or the caller's to check.
+                None => return Ok(()),
+            },
+        },
+    };
+    let file = dir.join(MODE_FILE);
+    match fs::read_to_string(&file) {
+        Ok(had) if had.trim() == mode.name() => return Ok(()),
+        Ok(had) if had.trim().is_empty() => {
+            return Err(format!("{} is empty: remove it, or give this build another target directory", file.display()).into());
+        }
+        Ok(had) => {
+            return Err(format!(
+                "{} holds a {} build, not {}: give each mode its own target directory, or `cargo clean` it",
+                dir.display(),
+                had.trim(),
+                mode.name()
+            )
+            .into());
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", file.display()).into()),
+        Err(_) => {}
+    }
+    // Written whole beside it, then linked into place: a stop halfway leaves no file that names a mode, and of two
+    // runs at once in different modes, one gets the directory and the other fails above.
+    fs::create_dir_all(&dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    let part = dir.join(format!("{MODE_FILE}.{}", std::process::id()));
+    fs::write(&part, format!("{}\n", mode.name())).map_err(|e| format!("{}: {e}", part.display()))?;
+    let linked = fs::hard_link(&part, &file);
+    let _ = fs::remove_file(&part);
+    match linked {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => claim_target_dir(vars, args, mode),
+        Err(e) => Err(format!("{}: {e}", file.display()).into()),
     }
 }
 
@@ -375,29 +488,14 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
     // rustc-dev to link against rustc_driver, llvm-tools for the libLLVM it links.
     step("rustup", Command::new("rustup").args(["component", "add", "rustc-dev", "llvm-tools", "--toolchain", &toolchain]))?;
 
-    // Only cg_clif's directory, at the compiler's own commit: about 10 MB and a second, not the whole tree.
-    let src = home.join("src").join(&rustc.commit);
-    if !src.join(CG_CLIF).join("Cargo.toml").is_file() {
-        fs::create_dir_all(&src).map_err(|e| format!("can't create {}: {e}", src.display()))?;
-        let git = |args: &[&str]| {
-            let mut c = Command::new("git");
-            c.arg("-C").arg(&src).args(args);
-            c
-        };
-        step("git", &mut git(&["init", "-q"]))?;
-        step("git", &mut git(&["sparse-checkout", "set", "--no-cone", &format!("/{CG_CLIF}/")]))?;
-        step("git", &mut git(&["fetch", "-q", "--depth", "1", "--filter=blob:none", RUST_REPO, &rustc.commit]))?;
-        step("git", &mut git(&["checkout", "-q", "FETCH_HEAD"]))?;
-    }
-
-    for (name, patch) in patches::PATCHES {
-        apply(&src, name, patch)?;
-    }
+    let key = format!("{}-{}", rustc.commit, patches::hash());
+    let src = patched_source(&home.join("src"), &key, &rustc.commit)?;
 
     // cg_clif's own rust-toolchain.toml names a nightly; the toolchain asked for wins. `unwinding` is upstream's
     // experimental panic=unwind support (off upstream only for its compile time, which simee's build didn't show);
-    // without it, code that catches a panic aborts. Linux only (`plan::unwinds`).
-    let target = home.join("target").join(&rustc.commit);
+    // without it, code that catches a panic aborts. Linux only (`plan::unwinds`). One target directory per source,
+    // so two builds at once of different patches never take each other's backend.
+    let target = home.join("target").join(&key);
     let unwinding = plan::unwinds(&rustc.host);
     let mut cargo = Command::new("cargo");
     cargo.args(["build", "--release", "--locked"]);
@@ -418,7 +516,7 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
     let built = target.join("release").join(plan::dylib_name(&rustc.host));
 
     // It must compile and run a program before it is installed.
-    let smoke = target.join("smoke");
+    let smoke = target.join(format!("smoke-{}", std::process::id()));
     fs::create_dir_all(&smoke).map_err(|e| format!("{}: {e}", smoke.display()))?;
     let hello = smoke.join("hello.rs");
     fs::write(&hello, plan::smoke_program(unwinding)).map_err(|e| format!("{}: {e}", hello.display()))?;
@@ -429,7 +527,9 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
         "smoke compile",
         Command::new("rustc").arg(flag).arg(&hello).arg("-o").arg(&exe).env("RUSTUP_TOOLCHAIN", &toolchain).env("RUSTC_BOOTSTRAP", "1"),
     )?;
-    let ran = Command::new(&exe).output().map_err(|e| format!("can't run the smoke program: {e}"))?;
+    let ran = Command::new(&exe).output().map_err(|e| format!("can't run the smoke program: {e}"));
+    let _ = fs::remove_dir_all(&smoke);
+    let ran = ran?;
     if String::from_utf8_lossy(&ran.stdout).trim() != plan::SMOKE_OUTPUT {
         return Err(format!("the smoke program printed {:?}", String::from_utf8_lossy(&ran.stdout)).into());
     }
@@ -437,7 +537,13 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
     let dest = rustc.backend_path(&home);
     let dir = dest.parent().ok_or("backend path has no parent")?;
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    fs::copy(&built, &dest).map_err(|e| format!("can't install {}: {e}", dest.display()))?;
+    // Copied beside it, then renamed over it: a stop halfway never leaves a backend that is only part of one.
+    let part = dir.join(format!(".{}.{}", plan::dylib_name(&rustc.host), std::process::id()));
+    let copied = fs::copy(&built, &part).and_then(|_| fs::rename(&part, &dest));
+    if let Err(e) = copied {
+        let _ = fs::remove_file(&part);
+        return Err(format!("can't install {}: {e}", dest.display()).into());
+    }
     if let Some(out) = out {
         let bytes = fs::read(&built).map_err(|e| format!("{}: {e}", built.display()))?;
         fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -454,8 +560,50 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Applies `patch` to the source at `src`, unless it is there already (a source that has it upstream, or one patched
-/// by an earlier build). A patch that neither applies nor is there fails the build: upstream changed under it.
+/// `cg_clif`'s source at `commit` with `patches/` applied, in `<srcs>/<key>`: the key names the commit and the patches'
+/// hash, so a changed patch is a new directory, fetched again, and never applied over a source an older one patched.
+/// Only `cg_clif`'s directory is fetched: about 10 MB and a second, not the whole tree. It is fetched and patched in a
+/// scratch directory and renamed into place only once complete, so a directory under its key is always a whole one:
+/// a stop halfway (or a full disk) leaves no source that looks right, and of two builds at once, the first rename wins
+/// and the other uses it.
+fn patched_source(srcs: &Path, key: &str, commit: &str) -> Result<PathBuf, Fail> {
+    let src = srcs.join(key);
+    if src.is_dir() {
+        return Ok(src);
+    }
+    let scratch = srcs.join(format!(".{key}.{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    let made = fetch_and_patch(&scratch, commit).and_then(|()| match fs::rename(&scratch, &src) {
+        Ok(()) => Ok(()),
+        Err(_) if src.is_dir() => Ok(()),
+        Err(e) => Err(format!("can't move the source to {}: {e}", src.display()).into()),
+    });
+    let _ = fs::remove_dir_all(&scratch);
+    made.map(|()| src)
+}
+
+fn fetch_and_patch(dir: &Path, commit: &str) -> Result<(), Fail> {
+    fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    let git = |args: &[&str]| {
+        let mut c = Command::new("git");
+        c.arg("-C").arg(dir).args(args);
+        c
+    };
+    step("git", &mut git(&["init", "-q"]))?;
+    step("git", &mut git(&["sparse-checkout", "set", "--no-cone", &format!("/{CG_CLIF}/")]))?;
+    step("git", &mut git(&["fetch", "-q", "--depth", "1", "--filter=blob:none", RUST_REPO, commit]))?;
+    step("git", &mut git(&["checkout", "-q", "FETCH_HEAD"]))?;
+    if !dir.join(CG_CLIF).join("Cargo.toml").is_file() {
+        return Err(format!("the source fetched at {commit} has no {CG_CLIF}/Cargo.toml").into());
+    }
+    for (name, patch) in patches::PATCHES {
+        apply(dir, name, patch)?;
+    }
+    Ok(())
+}
+
+/// Applies `patch` to the freshly fetched source at `src`, unless upstream has it already. A patch that neither
+/// applies nor is there fails the build: upstream changed under it.
 fn apply(src: &Path, name: &str, patch: &str) -> Result<(), Fail> {
     let git = |args: &[&str]| -> Result<bool, Fail> {
         let mut child = Command::new("git")

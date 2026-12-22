@@ -1,0 +1,10 @@
+[package]
+name = "plain"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+build = "../shared/build.rs"
+
+[dependencies]
+pm-plain = { path = "../pm-plain" }
+pm-opt = { path = "../pm-opt" }

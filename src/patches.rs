@@ -13,9 +13,50 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     ("0002-x86-shifts-rcp-rsqrt-avx", include_str!("../patches/0002-x86-shifts-rcp-rsqrt-avx.patch")),
 ];
 
+/// The first 12 hex digits of a SHA-256 of every patch's name and text, in order: what `brrrlift build` keys the
+/// patched source with, so a source is only ever reused with the patches it was patched with.
+pub(crate) fn hash() -> String {
+    hash_of(PATCHES)
+}
+
+fn hash_of(patches: &[(&str, &str)]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let mut h = Sha256::new();
+    for (name, patch) in patches {
+        // Lengths first, so no two lists hash the same text split differently.
+        h.update(name.len().to_le_bytes());
+        h.update(name);
+        h.update(patch.len().to_le_bytes());
+        h.update(patch);
+    }
+    h.finalize().iter().take(6).fold(String::with_capacity(12), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::PATCHES;
+    use super::{PATCHES, hash_of};
+
+    #[test]
+    fn the_hash_changes_with_any_patch_and_only_then() {
+        let base = [("0001-a", "-x\n+y\n"), ("0002-b", "-p\n+q\n")];
+        let h = hash_of(&base);
+        assert_eq!(h.len(), 12);
+        assert_eq!(h, hash_of(&base), "the same patches, the same source");
+        assert_eq!(super::hash(), hash_of(PATCHES));
+        for changed in [
+            [("0001-a", "-x\n+z\n"), base[1]],
+            [("0001-c", "-x\n+y\n"), base[1]],
+            [base[1], base[0]],
+            [("0001-a", "-x\n+y\n-p"), ("0002-b", "\n+q\n")],
+        ] {
+            assert_ne!(hash_of(&changed), h, "{changed:?}");
+        }
+        assert_ne!(hash_of(&base[..1]), h);
+    }
     use std::fs;
     use std::path::Path;
 
