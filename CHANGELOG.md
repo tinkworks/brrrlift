@@ -4,6 +4,13 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+### Added
+
+- Linux: `brrrlift cargo` and `brrrlift env` fit a build to its container's memory: a rustc waits until what that crate
+  took last time fits, and one that the kernel kills for lack of memory runs once more, alone
+  ([#31](https://github.com/tinkworks/brrrlift/issues/31)). `BRRRLIFT_MEMORY_BUDGET=off` turns it off.
+- `brrrlift limits`: prints the memory limits it read and whether rustcs wait.
+
 ### Fixed
 
 - Apple silicon: a program built with the backend catches panics and drops values as they pass, as on Linux
