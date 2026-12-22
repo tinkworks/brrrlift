@@ -1,8 +1,72 @@
+diff --git a/compiler/rustc_codegen_cranelift/src/abi/mod.rs b/compiler/rustc_codegen_cranelift/src/abi/mod.rs
+--- a/compiler/rustc_codegen_cranelift/src/abi/mod.rs
++++ b/compiler/rustc_codegen_cranelift/src/abi/mod.rs
+@@ -635,5 +635,13 @@
+         }
+ 
+-        codegen_call_with_unwind_action(fx, source_info.span, func_ref, unwind, &call_args, None)
++        codegen_call_with_unwind_action(
++            fx,
++            source_info.span,
++            func_ref,
++            unwind,
++            fn_abi.can_unwind,
++            &call_args,
++            None,
++        )
+     });
+ 
+@@ -796,4 +804,5 @@
+                     CallTarget::Indirect(sig, drop_fn),
+                     unwind,
++                    fn_abi.can_unwind,
+                     &[ptr],
+                     Some(ret_block),
+@@ -831,4 +840,5 @@
+                     CallTarget::Direct(func_ref),
+                     unwind,
++                    fn_abi.can_unwind,
+                     &call_args,
+                     Some(ret_block),
+@@ -850,4 +860,5 @@
+     func_ref: CallTarget,
+     mut unwind: UnwindAction,
++    can_unwind: bool,
+     call_args: &[Value],
+     target_block: Option<Block>,
+@@ -862,5 +873,8 @@
+     }
+ 
+-    if cfg!(not(feature = "unwinding")) {
++    // Generic code of a crate built to unwind, such as core, has cleanup for calls that can't unwind with
++    // `panic = "abort"`. LLVM leaves it out for every target.
++    let needless = !can_unwind && UnwindContext::personality_on_demand(fx.tcx, fx.module);
++    if cfg!(not(feature = "unwinding")) || needless {
+         unwind = UnwindAction::Unreachable;
+     }
+diff --git a/compiler/rustc_codegen_cranelift/src/base.rs b/compiler/rustc_codegen_cranelift/src/base.rs
+--- a/compiler/rustc_codegen_cranelift/src/base.rs
++++ b/compiler/rustc_codegen_cranelift/src/base.rs
+@@ -1140,5 +1140,14 @@
+     }
+ 
+-    codegen_call_with_unwind_action(fx, span, CallTarget::Direct(func_ref), unwind, args, None);
++    let can_unwind = fx.tcx.sess.panic_strategy().unwinds();
++    codegen_call_with_unwind_action(
++        fx,
++        span,
++        CallTarget::Direct(func_ref),
++        unwind,
++        can_unwind,
++        args,
++        None,
++    );
+ 
+     fx.bcx.ins().trap(TrapCode::user(1 /* unreachable */).unwrap());
 diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/emit.rs b/compiler/rustc_codegen_cranelift/src/debuginfo/emit.rs
-index 1423568..de4e4a2 100644
 --- a/compiler/rustc_codegen_cranelift/src/debuginfo/emit.rs
 +++ b/compiler/rustc_codegen_cranelift/src/debuginfo/emit.rs
-@@ -198,5 +198,11 @@ fn write_eh_pointer(&mut self, address: Address, eh_pe: gimli::DwEhPe, size: u8)
+@@ -198,5 +198,11 @@
                          name: DebugRelocName::Symbol(symbol),
                          addend,
 -                        kind: object::RelocationKind::Relative,
@@ -16,10 +80,9 @@ index 1423568..de4e4a2 100644
                      });
                      self.write_udata(0, size)
 diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/object.rs b/compiler/rustc_codegen_cranelift/src/debuginfo/object.rs
-index 0af03ff..c8d793d 100644
 --- a/compiler/rustc_codegen_cranelift/src/debuginfo/object.rs
 +++ b/compiler/rustc_codegen_cranelift/src/debuginfo/object.rs
-@@ -81,4 +81,21 @@ fn add_debug_reloc(
+@@ -81,4 +81,21 @@
              }
          };
 +        let flags = if reloc.kind == object::RelocationKind::GotRelative
@@ -41,7 +104,7 @@ index 0af03ff..c8d793d 100644
 +        };
          self.object
              .add_relocation(
-@@ -87,9 +104,5 @@ fn add_debug_reloc(
+@@ -87,9 +104,5 @@
                      offset: u64::from(reloc.offset),
                      symbol,
 -                    flags: RelocationFlags::Generic {
@@ -53,12 +116,26 @@ index 0af03ff..c8d793d 100644
                      addend: i64::try_from(symbol_offset).unwrap() + reloc.addend,
                  },
 diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/unwind.rs b/compiler/rustc_codegen_cranelift/src/debuginfo/unwind.rs
-index ad0a15b..a5792ed 100644
 --- a/compiler/rustc_codegen_cranelift/src/debuginfo/unwind.rs
 +++ b/compiler/rustc_codegen_cranelift/src/debuginfo/unwind.rs
-@@ -25,4 +25,12 @@ pub(crate) struct UnwindContext {
- }
+@@ -4,7 +4,7 @@
+ use cranelift_codegen::ir::Endianness;
+ use cranelift_codegen::isa::unwind::UnwindInfo;
+-use cranelift_module::DataId;
++use cranelift_module::{DataId, FuncOrDataId};
+ use cranelift_object::ObjectProduct;
+-use gimli::write::{Address, CieId, EhFrame, FrameTable, Section};
++use gimli::write::{Address, CieId, CommonInformationEntry, EhFrame, FrameTable, Section};
+ use gimli::{Encoding, Format, RunTimeEndian};
  
+@@ -23,8 +23,56 @@
+     frame_table: FrameTable,
+     cie_id: Option<CieId>,
++    /// With `panic = "abort"` on arm64 Mach-O, for functions without a landing pad: a CIE that names no
++    /// personality function. `cie_id` is then `None` until a function has one.
++    plain_cie_id: Option<CieId>,
++}
++
 +/// Whether objects are Mach-O for arm64. Apple's linker takes the unwind tables only in the form LLVM writes them, which
 +/// differs from ELF's in where the personality function's pointer and the LSDAs are.
 +fn is_macho_aarch64(module: &dyn Module) -> bool {
@@ -67,27 +144,87 @@ index ad0a15b..a5792ed 100644
 +        && matches!(triple.architecture, target_lexicon::Architecture::Aarch64(_))
 +}
 +
- impl UnwindContext {
-     pub(crate) fn new(module: &mut dyn Module, pic_eh_frame: bool) -> Self {
-@@ -87,4 +95,17 @@ pub(crate) fn new(module: &mut dyn Module, pic_eh_frame: bool) -> Self {
-                     .unwrap();
++/// The CIE of arm64 Mach-O functions with an LSDA.
++fn macho_personality_cie(module: &mut dyn Module) -> CommonInformationEntry {
++    let mut cie = module.isa().create_systemv_cie().unwrap();
++    let encoding = gimli::DwEhPe(gimli::DW_EH_PE_pcrel.0 | gimli::DW_EH_PE_sdata4.0);
++    cie.fde_address_encoding = encoding;
++    cie.lsda_encoding = Some(encoding);
++
++    // The program's own stub can have another signature.
++    let personality = if let Some(FuncOrDataId::Func(id)) = module.get_name("rust_eh_personality") {
++        id
++    } else {
++        let int = AbiParam::new(types::I32);
++        let pointer = AbiParam::new(module.target_config().pointer_type());
++        let sig = Signature {
++            params: vec![int, int, AbiParam::new(types::I64), pointer, pointer],
++            returns: vec![int],
++            call_conv: module.target_config().default_call_conv,
++        };
++        module.declare_function("rust_eh_personality", Linkage::Import, &sig).unwrap()
++    };
++    // ld refuses a pointer to data of ours ("CIE reference to personality function not
++    // supported"): the CIE has to refer to the function's GOT entry, in 4 bytes.
++    let got_encoding = gimli::DwEhPe(gimli::DW_EH_PE_indirect.0 | encoding.0);
++    cie.personality = Some((got_encoding, address_for_func(personality)));
++    cie
+ }
  
+ impl UnwindContext {
+-    pub(crate) fn new(module: &mut dyn Module, pic_eh_frame: bool) -> Self {
++    /// Whether only what needs the personality function names it, as from LLVM: a `no_std` program with
++    /// `panic = "abort"` may have none, or an empty stub. ELF's objects always name it.
++    pub(crate) fn personality_on_demand(tcx: TyCtxt<'_>, module: &dyn Module) -> bool {
++        !tcx.sess.panic_strategy().unwinds() && is_macho_aarch64(module)
++    }
++
++    pub(crate) fn new(
++        module: &mut dyn Module,
++        pic_eh_frame: bool,
++        personality_on_demand: bool,
++    ) -> Self {
+         let endian = match module.isa().endianness() {
+             Endianness::Little => RunTimeEndian::Little,
+@@ -44,4 +92,13 @@
+             // FIXME only add personality function and lsda when necessary: https://github.com/rust-lang/rust/blob/1f76d219c906f0112bb1872f33aa977164c53fa6/compiler/rustc_codegen_ssa/src/mir/mod.rs#L200-L204
+             if cfg!(feature = "unwinding") {
 +                if pic_eh_frame && is_macho_aarch64(module) {
-+                    // ld refuses a pointer to data of ours ("CIE reference to personality function not
-+                    // supported"): the CIE has to refer to the function's GOT entry, in 4 bytes.
-+                    let got_encoding = gimli::DwEhPe(
-+                        gimli::DW_EH_PE_indirect.0
-+                            | gimli::DW_EH_PE_pcrel.0
-+                            | gimli::DW_EH_PE_sdata4.0,
-+                    );
-+                    cie.personality = Some((got_encoding, address_for_func(personality)));
-+                    let cie_id = Some(frame_table.add_cie(cie));
-+                    return UnwindContext { endian, frame_table, cie_id };
++                    let (cie_id, plain_cie_id) = if personality_on_demand {
++                        (None, Some(frame_table.add_cie(cie)))
++                    } else {
++                        (Some(frame_table.add_cie(macho_personality_cie(module))), None)
++                    };
++                    return UnwindContext { endian, frame_table, cie_id, plain_cie_id };
 +                }
 +
-                 // Use indirection here to support PIC the case where rust_eh_personality is defined in
-                 // another DSO.
-@@ -203,4 +224,18 @@ pub(crate) fn add_function(
+                 let code_ptr_encoding = if pic_eh_frame {
+                     if module.isa().triple().architecture == target_lexicon::Architecture::X86_64 {
+@@ -112,5 +169,5 @@
+         };
+ 
+-        UnwindContext { endian, frame_table, cie_id }
++        UnwindContext { endian, frame_table, cie_id, plain_cie_id: None }
+     }
+ 
+@@ -142,4 +199,16 @@
+                 // FIXME only add personality function and lsda when necessary: https://github.com/rust-lang/rust/blob/1f76d219c906f0112bb1872f33aa977164c53fa6/compiler/rustc_codegen_ssa/src/mir/mod.rs#L200-L204
+                 if cfg!(feature = "unwinding") {
++                    if let Some(plain_cie_id) = self.plain_cie_id {
++                        let mut call_sites = context.compiled_code().unwrap().buffer.call_sites();
++                        if call_sites.all(|call_site| call_site.exception_handlers.is_empty()) {
++                            self.frame_table.add_fde(plain_cie_id, fde);
++                            return;
++                        }
++                        if self.cie_id.is_none() {
++                            let cie = macho_personality_cie(module);
++                            self.cie_id = Some(self.frame_table.add_cie(cie));
++                        }
++                    }
++
+                     // FIXME use unique symbol name derived from function name
+                     let lsda = module.declare_anonymous_data(false, false).unwrap();
+@@ -203,4 +272,18 @@
                      gcc_except_table_data.write(&mut gcc_except_table, encoding).unwrap();
  
 +                    if is_macho_aarch64(module) {
@@ -106,3 +243,42 @@ index ad0a15b..a5792ed 100644
 +
                      let mut data = DataDescription::new();
                      data.define(gcc_except_table.writer.into_vec().into_boxed_slice());
+diff --git a/compiler/rustc_codegen_cranelift/src/driver/aot.rs b/compiler/rustc_codegen_cranelift/src/driver/aot.rs
+--- a/compiler/rustc_codegen_cranelift/src/driver/aot.rs
++++ b/compiler/rustc_codegen_cranelift/src/driver/aot.rs
+@@ -63,5 +63,5 @@
+     );
+ 
+-    let module = UnwindModule::new(ObjectModule::new(builder), true);
++    let module = UnwindModule::new(tcx, ObjectModule::new(builder), true);
+ 
+     let producer = crate::debuginfo::producer(tcx.sess);
+diff --git a/compiler/rustc_codegen_cranelift/src/driver/jit.rs b/compiler/rustc_codegen_cranelift/src/driver/jit.rs
+--- a/compiler/rustc_codegen_cranelift/src/driver/jit.rs
++++ b/compiler/rustc_codegen_cranelift/src/driver/jit.rs
+@@ -26,5 +26,5 @@
+     crate::compiler_builtins::register_functions_for_jit(&mut jit_builder);
+     jit_builder.symbol_lookup_fn(dep_symbol_lookup_fn(tcx.sess, crate_info.clone()));
+-    let mut jit_module = UnwindModule::new(JITModule::new(jit_builder), false);
++    let mut jit_module = UnwindModule::new(tcx, JITModule::new(jit_builder), false);
+ 
+     let cx = DebugContext::new(tcx, jit_module.isa(), false, "dummy_cgu_name");
+diff --git a/compiler/rustc_codegen_cranelift/src/unwind_module.rs b/compiler/rustc_codegen_cranelift/src/unwind_module.rs
+--- a/compiler/rustc_codegen_cranelift/src/unwind_module.rs
++++ b/compiler/rustc_codegen_cranelift/src/unwind_module.rs
+@@ -8,4 +8,5 @@
+ };
+ use cranelift_object::{ObjectModule, ObjectProduct};
++use rustc_middle::ty::TyCtxt;
+ 
+ use crate::UnwindContext;
+@@ -18,6 +19,7 @@
+ 
+ impl<T: Module> UnwindModule<T> {
+-    pub(crate) fn new(mut module: T, pic_eh_frame: bool) -> Self {
+-        let unwind_context = UnwindContext::new(&mut module, pic_eh_frame);
++    pub(crate) fn new(tcx: TyCtxt<'_>, mut module: T, pic_eh_frame: bool) -> Self {
++        let on_demand = UnwindContext::personality_on_demand(tcx, &module);
++        let unwind_context = UnwindContext::new(&mut module, pic_eh_frame, on_demand);
+         UnwindModule { module, unwind_context }
+     }
