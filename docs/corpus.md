@@ -10,7 +10,7 @@ as such, and none of them counts as a result. The explanation of each difference
 follow when it ends. Per-repository results (summary, each test by name on both sides, the reruns) are in
 [`docs/corpus-results/`](corpus-results/).
 
-### tinkworks repositories: 28 of 32 finished
+### tinkworks repositories: 29 of 32 finished
 
 | Repository | Commit | Toolchain, backend | LLVM | Cranelift | Differing, after 5 reruns each | Unsupported names in test binaries |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -26,6 +26,7 @@ follow when it ends. Per-repository results (summary, each test by name on both 
 | nagz | `a67b69cff719` | 1.100.1, `rustc-1.100.1-5` | 726 tests: 726 passed | 726 tests: 724 passed, 1 timed out, 1 killed by a signal | 2: 1 differs every time, 1 flaky on LLVM too | 0 |
 | one-unit | `6852bc8f4ae9` | 1.100.1, `rustc-1.100.1-5` | 262 tests: 262 passed | 262 tests: 262 passed | 0 | 0 |
 | perf-report | `d521ff5c7c2c` | 1.100.1, `rustc-1.100.1-5` | 102 tests: 100 passed, 2 failed | 102 tests: 100 passed, 2 failed | 0 | 0 |
+| pgmem | `862b4a035af4` | 1.100.1, `rustc-1.100.1-5` | 1566 tests: 1558 passed, 3 skipped, 5 timed out | 1566 tests: 1558 passed, 3 skipped, 5 timed out | 0 | 0 |
 | pgmig | `35bf900e1eae` | 1.100.1, `rustc-1.100.1-5` | 1043 tests: 1042 passed, 1 skipped | 1043 tests: 1042 passed, 1 skipped | 0 | 0 |
 | release-plan | `f4ea0c3e0ff7` | 1.100.1, `rustc-1.100.1-5` | 220 tests: 220 passed | 220 tests: 220 passed | 0 | 0 |
 | repo-rules | `074bcd7a12ab` | 1.100.1, `rustc-1.100.1-5` | 103 tests: 98 passed, 5 failed | 103 tests: 98 passed, 5 failed | 0 | 0 |
@@ -43,7 +44,7 @@ follow when it ends. Per-repository results (summary, each test by name on both 
 | tlala | `a7be076fedb2` | 1.100.1, `rustc-1.100.1-5` | 30 tests: 30 passed | 30 tests: 30 passed | 0 | 0 |
 | tot | `24f65a0bbbae` | 1.99.1, `rustc-1.99.1-5` | 393 tests: 389 passed, 4 skipped | 393 tests: 389 passed, 4 skipped | 0 | 0 |
 
-Not finished, not run yet: pgmem, mek, waaagh, spectra.
+Not finished, not run yet: mek, waaagh, spectra.
 
 ### Widely used crates: 0 of 14 finished
 
@@ -52,6 +53,32 @@ None finished yet.
 Not finished, not run yet: ryu, half, num-bigint, memchr, hashbrown, crc32fast, chacha20, sha2, blake3, crossbeam, regex-automata, wide, safe_arch, glam.
 
 <!-- /results -->
+
+## Each difference, explained
+
+Each is a test whose result differed in 5 reruns on each side, unless it says otherwise. **No wrong answer so far:**
+every differing test that was run without its limit, or with more stack, gives the same answer as on LLVM. There are
+three causes.
+
+- **Packages that a profile optimizes are much slower** ([#15](https://github.com/tinkworks/brrrlift/issues/15), item
+  1). brrrlift compiles them with Cranelift too, whose `opt-level = 3` doesn't vectorize. rok asks for `opt-level = 3`
+  for blake3 (`pure`), sha2 and Cranelift's own crates, and its tests hash their own executables. On 64 MB at
+  `opt-level = 3`, BLAKE3 takes 0.034 s on LLVM and 4.131 s on Cranelift; SHA-256 takes 0.387 s and 1.966 s. 11 rok
+  tests run 2–9 s on LLVM and more than nextest's 30 s on Cranelift; one, run without a limit, passes in 33.9 s against
+  2.0 s.
+- **Cranelift's debug code takes more stack** ([#53](https://github.com/tinkworks/brrrlift/issues/53)): 10–13% more a
+  level in ra_ap_syntax's parser (blocks: 4481 bytes against 4064). nagz sizes its threads against stack costs measured
+  on LLVM, and its nesting test overflows under Cranelift on `#[cfg(all(all(…)))]` 961 levels deep, where LLVM walks
+  all 995 that nagz lets through. rok's `an_inferred_type_may_be_no_deeper` overflows the 2 MiB test thread and passes
+  with 2.5 MiB.
+- **Timing near a limit, depending on the host** ([#47](https://github.com/tinkworks/brrrlift/issues/47)). Outside
+  the optimized packages, Cranelift's code is 1.2–1.6 times slower on these tests, and a test whose LLVM time is close to
+  its limit fails. The first pass, on a slower VM, had four (rune-goldens, tlala, ci-verdict twice); on this one, all
+  four pass on both sides with room to spare.
+
+Not counted: tests that failed or timed out on LLVM too in the reruns ("flaky on LLVM too", "the same in the reruns"):
+nagz's `a_flat_file_is_checked_however_long_it_is` (29.6–30 s on LLVM), and three rok tests that timed out on one side
+in the first run (two on LLVM, one on Cranelift) and passed 5 of 5 on both in the reruns.
 
 ## How
 
