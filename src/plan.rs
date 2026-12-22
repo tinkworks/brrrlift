@@ -163,7 +163,7 @@ pub(crate) fn sum_for<'a>(sums: &'a str, name: &str) -> Option<&'a str> {
 /// rustc that cargo handed to it as `RUSTC_WRAPPER`.
 pub(crate) fn is_own_argument(arg: &OsStr) -> bool {
     let bytes = arg.as_encoded_bytes();
-    bytes.starts_with(b"-") || matches!(bytes, b"build" | b"install" | b"path" | b"env" | b"cargo" | b"help")
+    bytes.starts_with(b"-") || matches!(bytes, b"build" | b"install" | b"path" | b"env" | b"cargo" | b"limits" | b"help")
 }
 
 #[cfg(test)]
@@ -301,6 +301,7 @@ mod tests {
     #[test]
     fn own_arguments_are_told_from_a_rustc_path() {
         assert!(is_own_argument(OsStr::new("cargo")));
+        assert!(is_own_argument(OsStr::new("limits")));
         assert!(is_own_argument(OsStr::new("--version")));
         assert!(!is_own_argument(OsStr::new("/home/u/.rustup/toolchains/1.99.1/bin/rustc")));
         assert!(!is_own_argument(OsStr::new("rustc")));

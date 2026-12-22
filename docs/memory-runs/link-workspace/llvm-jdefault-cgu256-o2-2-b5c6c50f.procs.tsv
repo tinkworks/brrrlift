@@ -1,0 +1,167 @@
+event	pid	role	crate	kind	dep	opt	cgu	debug	start	wall_s	maxrss_kib	status
+start	38955	rustc	unicode_ident	lib	1	2	256	0	1797959181.339			
+start	38960	rustc	build_script_build	bin	1	2	256	0	1797959181.353			
+start	38966	rustc	build_script_build	bin	1	2	256	0	1797959181.382			
+start	38969	rustc	memchr	lib	1	2	256	line-tables-only	1797959181.404			
+end	38955	rustc	unicode_ident	lib	1	2	256	0	1797959181.339	0.360	103484	0
+start	39001	rustc	build_script_build	bin	1	2	256	0	1797959181.954			
+start	39062	link	build_script_build	build_script_build					1797959183.072			
+end	39062	link	build_script_build	build_script_build					1797959183.072	0.179	55804	0
+end	38966	rustc	build_script_build	bin	1	2	256	0	1797959181.382	1.934	128832	0
+start	39098	link	build_script_build	build_script_build					1797959183.590			
+start	39105	rustc	build_script_build	bin	1	2	256	0	1797959183.644			
+end	39098	link	build_script_build	build_script_build					1797959183.590	0.151	55520	0
+end	38960	rustc	build_script_build	bin	1	2	256	0	1797959181.353	2.433	134812	0
+start	39147	link	build_script_build	build_script_build					1797959184.190			
+end	39147	link	build_script_build	build_script_build					1797959184.190	0.126	56448	0
+end	39105	rustc	build_script_build	bin	1	2	256	0	1797959183.644	0.713	111320	0
+start	39168	link	build_script_build	build_script_build					1797959184.397			
+end	39168	link	build_script_build	build_script_build					1797959184.397	0.118	55264	0
+end	39001	rustc	build_script_build	bin	1	2	256	0	1797959181.954	2.605	135736	0
+start	39177	rustc	build_script_build	bin	1	2	256	0	1797959184.590			
+start	39190	rustc	proc_macro2	lib	1	2	256	0	1797959184.822			
+start	39196	rustc	serde_core	lib	1	2	256	line-tables-only	1797959184.867			
+start	39249	link	build_script_build	build_script_build					1797959187.010			
+end	39249	link	build_script_build	build_script_build					1797959187.010	0.200	56948	0
+end	39177	rustc	build_script_build	bin	1	2	256	0	1797959184.590	2.677	134700	0
+end	38969	rustc	memchr	lib	1	2	256	line-tables-only	1797959181.404	5.974	173552	0
+start	39273	rustc	quote	lib	1	2	256	0	1797959187.546			
+start	39276	rustc	ryu	lib	1	2	256	line-tables-only	1797959187.701			
+end	39276	rustc	ryu	lib	1	2	256	line-tables-only	1797959187.701	1.438	117300	0
+start	39339	rustc	syn	lib	1	2	256	0	1797959189.401			
+end	39273	rustc	quote	lib	1	2	256	0	1797959187.546	3.646	142284	0
+start	39376	rustc	itoa	lib	1	2	256	line-tables-only	1797959191.437			
+end	39376	rustc	itoa	lib	1	2	256	line-tables-only	1797959191.437	0.747	122600	0
+start	39389	rustc	build_script_build	bin	1	2	256	0	1797959192.387			
+end	39196	rustc	serde_core	lib	1	2	256	line-tables-only	1797959184.867	9.842	277560	0
+end	39190	rustc	proc_macro2	lib	1	2	256	0	1797959184.822	9.950	175396	0
+start	39483	rustc	serde_json	lib	1	2	256	line-tables-only	1797959194.986			
+start	39486	rustc	build_script_build	bin	1	2	256	0	1797959195.038			
+start	39549	link	build_script_build	build_script_build					1797959197.125			
+end	39549	link	build_script_build	build_script_build					1797959197.125	0.186	56940	0
+end	39486	rustc	build_script_build	bin	1	2	256	0	1797959195.038	2.322	137724	0
+start	39571	link	build_script_build	build_script_build					1797959197.494			
+start	39578	rustc	build_script_build	bin	1	2	256	0	1797959197.592			
+end	39571	link	build_script_build	build_script_build					1797959197.494	0.143	57504	0
+end	39389	rustc	build_script_build	bin	1	2	256	0	1797959192.387	5.311	151436	0
+start	39592	rustc	libc	lib	1	2	256	line-tables-only	1797959198.168			
+start	39692	link	build_script_build	build_script_build					1797959201.473			
+end	39692	link	build_script_build	build_script_build					1797959201.473	0.143	55556	0
+end	39578	rustc	build_script_build	bin	1	2	256	0	1797959197.592	4.074	146336	0
+start	39731	rustc	cfg_if	lib	1	2	256	line-tables-only	1797959201.948			
+end	39731	rustc	cfg_if	lib	1	2	256	line-tables-only	1797959201.948	0.134	58084	0
+end	39592	rustc	libc	lib	1	2	256	line-tables-only	1797959198.168	3.939	226448	0
+start	39750	rustc	getrandom	lib	1	2	256	line-tables-only	1797959202.271			
+start	39754	rustc	zerocopy	lib	1	2	256	line-tables-only	1797959202.316			
+end	39750	rustc	getrandom	lib	1	2	256	line-tables-only	1797959202.271	0.850	143412	0
+start	39785	rustc	rand_core	lib	1	2	256	line-tables-only	1797959203.364			
+end	39785	rustc	rand_core	lib	1	2	256	line-tables-only	1797959203.364	0.766	135528	0
+start	39806	rustc	aho_corasick	lib	1	2	256	line-tables-only	1797959204.356			
+end	39483	rustc	serde_json	lib	1	2	256	line-tables-only	1797959194.986	11.511	206680	0
+start	39848	rustc	regex_syntax	lib	1	2	256	line-tables-only	1797959206.640			
+end	39754	rustc	zerocopy	lib	1	2	256	line-tables-only	1797959202.316	13.093	408932	0
+start	39940	rustc	ppv_lite86	lib	1	2	256	line-tables-only	1797959215.634			
+end	39940	rustc	ppv_lite86	lib	1	2	256	line-tables-only	1797959215.634	1.204	131808	0
+start	39968	rustc	rand_chacha	lib	1	2	256	line-tables-only	1797959217.087			
+end	39968	rustc	rand_chacha	lib	1	2	256	line-tables-only	1797959217.087	2.071	155340	0
+start	39999	rustc	regex_automata	lib	1	2	256	line-tables-only	1797959219.383			
+end	39806	rustc	aho_corasick	lib	1	2	256	line-tables-only	1797959204.356	25.946	234660	0
+start	40106	rustc	regex	lib	1	2	256	line-tables-only	1797959230.541			
+end	40106	rustc	regex	lib	1	2	256	line-tables-only	1797959230.541	7.606	174432	0
+start	40206	rustc	rand	lib	1	2	256	line-tables-only	1797959238.335			
+end	39848	rustc	regex_syntax	lib	1	2	256	line-tables-only	1797959206.640	34.053	302932	0
+end	40206	rustc	rand	lib	1	2	256	line-tables-only	1797959238.335	3.325	187308	0
+end	39339	rustc	syn	lib	1	2	256	0	1797959189.401	56.037	250168	0
+start	40429	rustc	serde_derive	proc-macro	1	2	256	0	1797959245.697			
+end	39999	rustc	regex_automata	lib	1	2	256	line-tables-only	1797959219.383	37.275	324052	0
+start	40707	link	serde_derive	libserde_derive-7b85a903be26df1d.so					1797959270.805			
+end	40707	link	serde_derive	libserde_derive-7b85a903be26df1d.so					1797959270.805	0.352	80528	0
+end	40429	rustc	serde_derive	proc-macro	1	2	256	0	1797959245.697	25.575	284672	0
+start	40716	rustc	serde	lib	1	2	256	line-tables-only	1797959271.585			
+start	40733	rustc	big3	lib	0	0	256	line-tables-only	1797959273.853			
+start	40734	rustc	big4	lib	0	0	256	line-tables-only	1797959273.867			
+start	40735	rustc	big2	lib	0	0	256	line-tables-only	1797959273.888			
+end	40716	rustc	serde	lib	1	2	256	line-tables-only	1797959271.585	2.871	162480	0
+start	40756	rustc	big1	lib	0	0	256	line-tables-only	1797959274.723			
+end	40734	rustc	big4	lib	0	0	256	line-tables-only	1797959273.867	56.613	831620	0
+start	40930	rustc	app	lib	0	0	256	line-tables-only	1797959330.785			
+end	40756	rustc	big1	lib	0	0	256	line-tables-only	1797959274.723	56.359	831704	0
+start	40949	rustc	big2	test	0	0	256	line-tables-only	1797959331.298			
+end	40930	rustc	app	lib	0	0	256	line-tables-only	1797959330.785	0.900	132268	0
+start	40991	rustc	big1	test	0	0	256	line-tables-only	1797959331.905			
+end	40733	rustc	big3	lib	0	0	256	line-tables-only	1797959273.853	60.056	831524	0
+start	41098	rustc	big4	test	0	0	256	line-tables-only	1797959334.178			
+end	40735	rustc	big2	lib	0	0	256	line-tables-only	1797959273.888	61.470	831388	0
+start	41116	rustc	t01	test	0	0	256	line-tables-only	1797959335.527			
+start	41182	link	t01	t01-674da255e218ffac					1797959337.401			
+end	41182	link	t01	t01-674da255e218ffac					1797959337.401	1.204	281720	0
+end	41116	rustc	t01	test	0	0	256	line-tables-only	1797959335.527	3.134	218384	0
+start	41191	rustc	t10	test	0	0	256	line-tables-only	1797959338.914			
+start	41254	link	t10	t10-65e8e21b208acacd					1797959340.721			
+end	41254	link	t10	t10-65e8e21b208acacd					1797959340.721	1.337	282892	0
+end	41191	rustc	t10	test	0	0	256	line-tables-only	1797959338.914	3.205	218776	0
+start	41263	rustc	t14	test	0	0	256	line-tables-only	1797959342.293			
+start	41326	link	t14	t14-c8ebb923c056e4f3					1797959343.859			
+end	41326	link	t14	t14-c8ebb923c056e4f3					1797959343.859	1.198	282120	0
+end	41263	rustc	t14	test	0	0	256	line-tables-only	1797959342.293	2.810	218880	0
+start	41335	rustc	app	test	0	0	256	line-tables-only	1797959345.342			
+start	41348	link	app	app-1f7c210f8e9fea5b					1797959345.700			
+end	41348	link	app	app-1f7c210f8e9fea5b					1797959345.700	0.200	79400	0
+end	41335	rustc	app	test	0	0	256	line-tables-only	1797959345.342	0.607	112192	0
+start	41357	rustc	t08	test	0	0	256	line-tables-only	1797959346.184			
+start	41420	link	t08	t08-df2b411b09d77c94					1797959348.061			
+end	41420	link	t08	t08-df2b411b09d77c94					1797959348.061	1.353	282556	0
+end	41357	rustc	t08	test	0	0	256	line-tables-only	1797959346.184	3.270	218832	0
+start	41429	rustc	t13	test	0	0	256	line-tables-only	1797959349.653			
+start	41492	link	t13	t13-63c0438038575b97					1797959351.534			
+end	41492	link	t13	t13-63c0438038575b97					1797959351.534	1.436	282668	0
+end	41429	rustc	t13	test	0	0	256	line-tables-only	1797959349.653	3.400	218648	0
+start	41501	rustc	t06	test	0	0	256	line-tables-only	1797959353.304			
+start	41565	link	t06	t06-25e8fd3f4d90af0a					1797959355.472			
+end	41565	link	t06	t06-25e8fd3f4d90af0a					1797959355.472	1.269	281748	0
+end	41501	rustc	t06	test	0	0	256	line-tables-only	1797959353.304	3.502	218812	0
+start	41574	rustc	t04	test	0	0	256	line-tables-only	1797959357.034			
+start	41637	link	t04	t04-59133dfc72ea16c9					1797959359.274			
+end	41637	link	t04	t04-59133dfc72ea16c9					1797959359.274	1.467	283104	0
+end	41574	rustc	t04	test	0	0	256	line-tables-only	1797959357.034	3.766	218684	0
+start	41647	rustc	t12	test	0	0	256	line-tables-only	1797959361.000			
+start	41719	link	t12	t12-6c93b1df6d961c0c					1797959363.245			
+start	41745	link	big2	big2-9004da1e89a4acb5					1797959363.893			
+end	41745	link	big2	big2-9004da1e89a4acb5					1797959363.893	0.229	68280	0
+end	40949	rustc	big2	test	0	0	256	line-tables-only	1797959331.298	33.172	564168	0
+end	41719	link	t12	t12-6c93b1df6d961c0c					1797959363.245	1.295	281456	0
+end	41647	rustc	t12	test	0	0	256	line-tables-only	1797959361.000	3.659	218804	0
+start	41759	link	big1	big1-0d6c49fe128d9f25					1797959364.850			
+start	41760	rustc	t02	test	0	0	256	line-tables-only	1797959364.848			
+start	41765	rustc	t11	test	0	0	256	line-tables-only	1797959364.916			
+end	41759	link	big1	big1-0d6c49fe128d9f25					1797959364.850	0.368	66556	0
+end	40991	rustc	big1	test	0	0	256	line-tables-only	1797959331.905	33.464	564820	0
+start	41782	rustc	t09	test	0	0	256	line-tables-only	1797959365.622			
+start	41917	link	t02	t02-de8a518ef32d44fa					1797959367.338			
+start	41933	link	t11	t11-7b2cc06cf95b1286					1797959367.433			
+start	41981	link	t09	t09-2f06a85f58d370d0					1797959368.240			
+end	41933	link	t11	t11-7b2cc06cf95b1286					1797959367.433	1.608	283408	0
+end	41917	link	t02	t02-de8a518ef32d44fa					1797959367.338	1.822	281660	0
+end	41765	rustc	t11	test	0	0	256	line-tables-only	1797959364.916	4.278	218296	0
+end	41760	rustc	t02	test	0	0	256	line-tables-only	1797959364.848	4.417	218552	0
+start	41993	link	big4	big4-8fb343cdcb165f7f					1797959369.266			
+start	42002	rustc	t07	test	0	0	256	line-tables-only	1797959369.585			
+end	41993	link	big4	big4-8fb343cdcb165f7f					1797959369.266	0.356	67480	0
+start	42003	rustc	t05	test	0	0	256	line-tables-only	1797959369.621			
+end	41981	link	t09	t09-2f06a85f58d370d0					1797959368.240	1.539	283020	0
+end	41098	rustc	big4	test	0	0	256	line-tables-only	1797959334.178	35.673	563500	0
+end	41782	rustc	t09	test	0	0	256	line-tables-only	1797959365.622	4.234	218728	0
+start	42016	rustc	t03	test	0	0	256	line-tables-only	1797959370.143			
+start	42017	rustc	big3	test	0	0	256	line-tables-only	1797959370.156			
+start	42162	link	t05	t05-3ecd7d3f6c38804a					1797959371.918			
+start	42184	link	t07	t07-91c477491443eade					1797959372.064			
+start	42212	link	t03	t03-9ed0820544b687cb					1797959372.578			
+end	42162	link	t05	t05-3ecd7d3f6c38804a					1797959371.918	1.253	281888	0
+end	42003	rustc	t05	test	0	0	256	line-tables-only	1797959369.621	3.683	218352	0
+end	42184	link	t07	t07-91c477491443eade					1797959372.064	1.351	281800	0
+end	42002	rustc	t07	test	0	0	256	line-tables-only	1797959369.585	3.904	218796	0
+end	42212	link	t03	t03-9ed0820544b687cb					1797959372.578	1.214	280692	0
+end	42016	rustc	t03	test	0	0	256	line-tables-only	1797959370.143	3.702	218528	0
+start	42233	link	big3	big3-1c6a95c97f503123					1797959397.753			
+end	42233	link	big3	big3-1c6a95c97f503123					1797959397.753	0.245	68108	0
+end	42017	rustc	big3	test	0	0	256	line-tables-only	1797959370.156	28.031	565580	0

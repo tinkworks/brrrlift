@@ -134,6 +134,111 @@ Cranelift's median over LLVM's, runs that passed:
 | default | 256 | profile | clif rustc-1.100.1-5 | cgroup anon | 0.97 | 0.89 | 0.91 | 0.98 | 1.11 |
 | default | 16 | profile | clif rustc-1.100.1-5 | cgroup anon | 0.90 | 0.91 | 0.91 | 0.97 | 1.13 |
 
+## Many test binaries, dependencies at opt-level 2
+
+The shape of the issue's build, which the two workspaces above are not: a cold `cargo test --no-run` with the
+dependencies at `opt-level = 2`, the workspace's own large crates at `opt-level = 0` with line tables, and 14
+integration-test binaries that each link all of them, near the end. The workspace is generated
+(`scripts/gen-link-workspace.py`, defaults: 4 crates of 300 serde-derived structs each, 14 test binaries, serde, serde_json,
+regex and rand from crates.io): 55 rustcs and 28 links.
+
+`cargo test --no-run`, 4 jobs (cargo's default here), memory.max -, rustc 1.100.1-20ddd0171:
+
+| Jobs | codegen-units | Deps opt-level | Back end | Build peak from | Runs: passed, failed | Wall s | Build peak MiB | Build peak, cgroup memory.peak MiB | Largest rustc, ru_maxrss MiB | Largest link, ru_maxrss MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| default | 256 | 2 | llvm | cgroup anon | 3, 0 | 232.0 (218.2–268.9) | 2560 (2514–2617) | 2807 (2779–2852) | 812 (812–813) (big1, big2, big3) | 277 (276–277) (t03, t10, t11) |
+| default | 256 | 2 | clif rustc-1.100.1-5 | cgroup anon | 3, 0 | 169.5 (163.5–179.9) | 2318 (2294–2403) | 2580 (2547–2645) | 728 (728–728) (big1, big2, big3) | 366 (365–366) (t04, t07, t09) |
+
+Cranelift's median over LLVM's: wall 0.73, build peak 0.91, memory.peak 0.92, largest rustc 0.90, largest link
+**1.32**. Each test binary's link takes a third more on Cranelift, and 14 of them link near the end, but the build's peak
+is still lower: the links are small beside the large crates' rustcs (`big1` to `big4`, 728 MiB each on Cranelift),
+which run earlier. So this shape does not reproduce a build killed only on Cranelift either, and **why the issue's
+build was killed only on Cranelift stays unexplained**. One difference that was measured but whose effect was not: a
+cold Cranelift target directory of this workspace was 1444 MiB, an LLVM one 1132 MiB (1.28 times, one build each). On
+disk that is not memory; on a tmpfs (a RAM-backed build or work directory) it would be, and would grow through the
+build. Whether the issue's runners build on tmpfs is not known here.
+
+- 2026-12-22, 16:56 to 17:17 UTC, the same VM resized to 8 GiB: a 4 vCPU Intel Xeon @ 2.40GHz, x86_64 Linux 6.1,
+  7.85 GiB of memory, no swap; every build in a cgroup whose ancestor had `memory.max` 7.45 GiB and `memory.high` 7.06
+  GiB, which no build reached. Load (1-minute) at each start 1.5 to 3.7, mostly the build before it; one test run of
+  this repository (its build and a 14 s test run) ran beside the first LLVM build, outside its cgroup.
+- Records: [`memory-runs/link-workspace/`](memory-runs/link-workspace/). Reproduce:
+
+```bash
+python3 scripts/gen-link-workspace.py /tmp/linkws && cd /tmp/linkws && cargo generate-lockfile
+MEASURE_JOBS=default MEASURE_CGUS=256 MEASURE_DEPS_OPT=2 python3 <brrrlift>/scripts/measure-memory.py matrix 'cargo test --no-run'
+```
+
+### Under a memory limit, with and without brrrlift's waits
+
+The same workspace, cold, on Cranelift, each build in its own cgroup with `memory.max` 1600M and no swap:
+`systemd-run --scope -q -p MemoryMax=1600M -p MemorySwapMax=0 env CARGO_TARGET_DIR=<fresh> CARGO_INCREMENTAL=0
+<brrrlift> cargo test --no-run`, 17:56 to 18:37 UTC, load 0.0 to 2.4 at each start (one short test run of this
+repository overlapped the last build). Records: `memory-runs/link-workspace/limited-1600M.tsv`. The brrrlift with waits
+was an earlier version: it took 1 GiB, not 0.5, for a crate without a record, and set the job count from the memory too.
+
+| brrrlift | Jobs | Runs | Result | Wall s |
+| --- | --- | --- | --- | --- |
+| 0.1.1 (no limits) | cargo's default, 4 | 1 | killed: the kernel's memory-cgroup OOM killer took 3 rustcs, cargo exit 101 | 83.1 |
+| with waits | 1, that version's own pick from the memory | 3 | 3 passed | 368.1, 400.6, 384.4 |
+| with waits | 4 (`CARGO_BUILD_JOBS=4`), as cargo would by itself | 3 | 3 passed | 289.3, 417.8, 290.5 |
+
+The waits alone did better than the job count from the memory (median 291 against 384 s), so brrrlift no longer sets one.
+The records don't count the waits or the kills in the runs that passed. CI's `scripts/check-memory-limit.py` does, on
+small generated builds in an 800 MiB scope: the waits alone keep three rustcs of 500 MiB each inside it, and a rustc the
+kernel kills after its metadata is written runs again (README, "Memory").
+
+And with memory to spare (the 7.45 GiB limit above, no limit of its own), 5 cold builds each, alternating, 17:25 to
+17:50 UTC, load 0.8 to 3.8: brrrlift 0.1.1 144.2 s median (122.4 to 155.2), with waits 143.6 s (135.4 to 157.3), and
+no line from brrrlift in any (records: `memory-runs/link-workspace/limits-timing.tsv`). The target directory was 1444 MiB on
+both; an LLVM build of it, once, 1132 MiB.
+
+### What a crate without a record needs
+
+A rustc waits until what its crate needed last time fits (README, "Memory"). On a first build nothing has a record, so
+one number stands in for each crate: `FIRST_NEED` in `src/limits.rs`. `scripts/simulate-waits.py` replays the first
+Cranelift and the first LLVM build of each workspace above (4 jobs, codegen-units 256) through that rule, for several
+numbers. It is a model, not a measurement: its docstring says what it assumes. As recorded, its "uses at most" is 1.00 to
+1.09 times those builds' measured peaks; its waits cost more than real ones (at 1 GiB with 1.6 GiB available, 3.3 times
+the seconds, where the runs above took 2.0 times). As printed, 2026-12-22:
+
+The least available memory, GiB, at which a first build never waits; 4 CPUs, as recorded:
+
+| Build | It uses at most | 256 MiB | 384 MiB | 512 MiB | 640 MiB | 768 MiB | 1024 MiB | 2048 MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| link-workspace, llvm | 2.7 | 3.2 | 3.2 | 3.2 | 3.2 | 3.2 | 4.2 | 8.6 |
+| link-workspace, clif | 2.3 | 2.3 | 2.5 | 2.6 | 2.8 | 3.1 | 4.2 | 8.6 |
+| ripgrep, llvm | 0.5 | 0.9 | 1.4 | 1.9 | 2.5 | 3.1 | 4.2 | 8.6 |
+| ripgrep, clif | 0.4 | 0.9 | 1.4 | 1.9 | 2.5 | 3.1 | 4.2 | 8.6 |
+| rust-analyzer, llvm | 1.7 | 1.6 | 2.0 | 2.4 | 2.8 | 3.2 | 4.2 | 8.6 |
+| rust-analyzer, clif | 1.6 | 1.6 | 1.8 | 2.2 | 2.6 | 3.1 | 4.2 | 8.6 |
+
+The least available memory, GiB, at which a first build never waits; 16 CPUs, all at once:
+
+| Build | It uses at most | 256 MiB | 384 MiB | 512 MiB | 640 MiB | 768 MiB | 1024 MiB | 2048 MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| link-workspace, llvm | 3.1 | 3.6 | 5.2 | 7.4 | 9.7 | 11.9 | 16.4 | 34.1 |
+| link-workspace, clif | 3.0 | 3.3 | 5.2 | 7.4 | 9.7 | 11.9 | 16.4 | 34.1 |
+| ripgrep, llvm | 0.9 | 3.0 | 5.2 | 7.4 | 9.7 | 11.9 | 16.4 | 34.1 |
+| ripgrep, clif | 0.8 | 3.0 | 5.2 | 7.4 | 9.7 | 11.9 | 16.4 | 34.1 |
+| rust-analyzer, llvm | 3.5 | 3.2 | 5.2 | 7.4 | 9.7 | 11.9 | 16.4 | 34.1 |
+| rust-analyzer, clif | 3.8 | 3.3 | 5.2 | 7.4 | 9.7 | 11.9 | 16.4 | 34.1 |
+
+So at 1 GiB each, a machine with 4 CPUs and less than 4.2 GiB available waits for builds that use 0.4 to 2.7, and one
+with 16 CPUs needs 16.4 GiB for builds that use at most 3.8. **512 MiB is the choice**: on Cranelift the largest build of
+the three never waits from 2.6 GiB on, which is what it uses plus the tenth kept back. With less it finishes sooner than
+at 1 GiB, but can go over the limit, and then depends on the retry after an out-of-memory kill; no real run has tried
+512 MiB on these workspaces under a limit yet. For that build with 1.6 GiB available, seconds against no limit, and the most memory in use
+against what is available:
+
+| Build, 4 CPUs as recorded | Available | 256 MiB | 384 MiB | 512 MiB | 640 MiB | 768 MiB | 1024 MiB | 2048 MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| link-workspace, llvm | 1.6 GiB | 1.31, 172% | 1.31, 172% | 1.36, 131% | 1.79, 86% | 3.14, 45% | 3.14, 45% | 3.23, 45% |
+| link-workspace, clif | 1.6 GiB | 1.22, 150% | 1.22, 150% | 1.48, 115% | 1.75, 75% | 2.85, 57% | 3.32, 40% | 3.35, 40% |
+
+640 MiB would stay inside those 1.6 GiB, but holds back builds that fit: rust-analyzer on Cranelift with 2.0 GiB
+available takes 1.20 times as long, where at 512 MiB it takes 1.01.
+
 ## Jobs, or one rustc's threads?
 
 With `CARGO_BUILD_JOBS=1`, cargo's jobserver has one token, and a rustc gets no token beyond its own: its codegen runs
@@ -175,16 +280,16 @@ one](ci-jobs.md)). No patch: the largest rustcs and the whole build take no more
   maps. So the link's 11 to 14% is not shown to be memory that a build can't give back. The build peak is sampled every 0.1 s, so
   a shorter spike can be missed.
 - A Python process stays beside each rustc and each link, on both back ends, and counts in the build's peak.
-- Two workspaces. A workspace whose largest rustcs are larger, or that links many large test binaries at once, scales
-  the same way only if its crates behave like these.
+- Two real workspaces and one generated. A workspace whose largest rustcs are larger, or whose test binaries' links
+  are larger beside its rustcs than the generated one's, scales the same way only if its crates behave like these.
 
 ## Not measured
 
 Nothing that was tried failed to fit. Not tried, so not estimated:
 
-- Dependencies at `opt-level = 2` (the issue's setting) and codegen-units 1: left out to finish in an afternoon.
-- `cargo test --no-run`, which links a test binary per test target: the links, where Cranelift takes 11 to 14% more,
-  would run side by side there.
+- Dependencies at `opt-level = 2` (the issue's setting) on the two real workspaces, and codegen-units 1: left out to
+  finish in an afternoon. The generated workspace has both `opt-level = 2` dependencies and many test binaries.
+- `cargo test --no-run` on the two real workspaces.
 - The issue's workspace, and the backend build the issue used (`rustc-1.99.1-2`). The script measures any
   checkout with one command (its usage text), on a larger machine.
 - The records of the earlier, longer run of this measurement were lost with the VM that held them; every number here

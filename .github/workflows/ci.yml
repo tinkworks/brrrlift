@@ -99,6 +99,11 @@ jobs:
           # rustc's own warnings fail here, so that this doesn't hang on clippy.
           CARGO_BUILD_WARNINGS: deny
           TEST: ${{ inputs.test }}
+      # The waits and the retry in a real cgroup limit, with real out-of-memory kills. It needs the sudo and
+      # the systemd of a hosted runner.
+      - if: ${{ !inputs.test }}
+        timeout-minutes: 4
+        run: python3 scripts/check-memory-limit.py target/ci/brrrlift
       # Main saves for everyone, after the tests passed.
       - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
