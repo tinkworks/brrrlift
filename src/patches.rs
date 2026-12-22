@@ -11,6 +11,10 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     // `rsqrt.ps`, the 256-bit `min`/`max`/`cvt.ps2dq`/`vcvtps2ph`, and `pmul.hr.sw`. It also gives upstream's 128-bit
     // `min.ps`/`max.ps` x86's answer for NaN and ±0. `patches/checks/x86-intrinsics.rs` compares them with LLVM's.
     ("0002-x86-shifts-rcp-rsqrt-avx", include_str!("../patches/0002-x86-shifts-rcp-rsqrt-avx.patch")),
+    // A call's debug location is its `fn_span`, as cg_llvm's is: without it a backtrace names the line a call
+    // expression starts on, so `.collect()` at the end of a chain over several lines got the chain's first line, and a
+    // method call the receiver's column (#35). `patches/checks/backtrace.sh` compares every frame's with LLVM's.
+    ("0003-call-debug-loc", include_str!("../patches/0003-call-debug-loc.patch")),
     // Panics on Apple silicon: the unwind tables in the form Apple's linker takes. ELF's are unchanged. Its hunks have two
     // lines of context (`git diff -U2`), not three: the third differs between 1.99.1's source and 1.100.1's.
     // `scripts/check-panics.sh` compares a program that catches panics with LLVM's.

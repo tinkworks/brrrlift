@@ -110,6 +110,24 @@ jobs:
           set -euo pipefail
           backend=$(target/release/brrrlift path --toolchain "$TOOLCHAIN")
           scripts/check-panics.sh "$TOOLCHAIN" "$backend" "$RUNNER_TEMP/panics"
+      # Each kind of `asm!` stable Rust has (x86_64 and aarch64), `global_asm!` and a naked function give LLVM's
+      # output at opt-level 0 and 3, and the two the backend refuses (`sym` operands, `label` blocks) still fail with
+      # their own error (patches/checks/asm.sh).
+      - name: Inline asm matches LLVM
+        run: patches/checks/asm.sh "$TOOLCHAIN" "$(target/release/brrrlift path --toolchain "$TOOLCHAIN")" "$RUNNER_TEMP/asm"
+      # A panic's backtrace and captured ones, through generics, closures, a trait object, a Drop and a dependency,
+      # name LLVM's functions, files and lines, with full debuginfo and with line tables only; on macOS, where they are
+      # wrong (#39), that they still differ from LLVM's (patches/checks/backtrace.sh).
+      - name: Backtraces match LLVM
+        run: patches/checks/backtrace.sh "$TOOLCHAIN" "$(target/release/brrrlift path --toolchain "$TOOLCHAIN")" "$RUNNER_TEMP/backtrace"
+      # gdb breaks on a line, steps and walks the stack as on LLVM, and still shows no locals or arguments on the
+      # backend (patches/checks/debugger.sh; x86_64 Linux only, a few seconds).
+      - name: gdb on the backend
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: |
+          set -euo pipefail
+          command -v gdb >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q gdb; }
+          patches/checks/debugger.sh "$TOOLCHAIN" "$(target/release/brrrlift path --toolchain "$TOOLCHAIN")" "$RUNNER_TEMP/gdb"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: backend-${{ matrix.toolchain }}-${{ env.HOST }}
