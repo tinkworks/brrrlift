@@ -1,0 +1,164 @@
+"""Compares what a debugger shows of locals.rs's variables on LLVM's build and on the Cranelift backend's: locals.sh
+runs it on their transcripts. A value the backend's build shows must be one LLVM's shows at the same place, or the
+debugger must say that there is none.
+
+  locals.py stops <locals.rs> <llvm transcript> <clif transcript>   also what the comments in locals.rs ask for
+  locals.py steps <locals.rs> <llvm transcript> <clif transcript>   lines stepped through, where both stop at them
+"""
+
+import difflib
+import re
+import sys
+
+# gdb's words first, then lldb's.
+NONE = ("<optimized out>", "<variable not available>", "<no location", "<register ")
+FRAME = re.compile(r"^(?:frame )?#\d+:? +(?:0x\w+ (?:in )?)?(?:\S+`)?(.*?)(?: ?\(.*\))? at (?:\S*/)?(\w+\.rs):(\d+)")
+# lldb's `(type) name = value` or gdb's `name = value`. More lines of the value follow it.
+VARIABLE = re.compile(r"^(?:(\(.*?\)) )?([a-z_]\w*) = (.*)")
+NO_NAME = re.compile(r"^\(.*?\)  = ")
+
+
+def read(path):
+    """The stops in a transcript, as `(function, line, {(name, type, which of that name): value})`."""
+    stops, place, values = [], None, None
+    with open(path, errors="replace") as transcript:
+        for line in transcript:
+            line = line.rstrip("\n")
+            if line.startswith("warning: This version of LLDB has no plugin"):
+                continue  # Xcode's lldb says so once, at a moment of its own.
+            frame = FRAME.match(line.strip())
+            if frame:
+                place = (last_name(frame[1]), int(frame[3])) if frame[2] == "locals.rs" else None
+                values = None
+            elif line == "==variables" or line.startswith("(lldb) frame variable"):
+                values = []
+                if place:
+                    stops.append((*place, values))
+                place = None  # The next stop names its own: after the program's end there is none.
+            elif line == "==end" or line.startswith("(lldb)") or values is None:
+                values = None
+            elif variable := VARIABLE.match(line):
+                values.append([variable[2], variable[1], variable[3]])
+            elif NO_NAME.match(line) or line in ("No locals.", "No arguments."):
+                continue
+            elif values and line:
+                values[-1][2] += "\n" + line
+    return [(function, line, numbered(values)) for function, line, values in stops]
+
+
+def last_name(function):
+    """`add` of `locals::Counter::add`. gdb has `locals::{impl#2}::add` for it on the backend's build, whose debug info
+    names the impl block and not its type."""
+    while (shorter := re.sub(r"<[^<>]*>", "", function)) != function:
+        function = shorter
+    return function.rstrip(":").rpartition("::")[2]
+
+
+def numbered(values):
+    found = {}
+    for name, kind, value in values:
+        which = sum(1 for other in found if other[:2] == (name, kind))
+        # Addresses differ between the builds.
+        found[name, kind, which] = re.sub(r"0x[0-9a-f]{5,}", "0x_", value)
+    return found
+
+
+class Comparison:
+    def __init__(self):
+        self.same = self.none = self.alone = 0
+        self.errors = []
+
+    def error(self, function, line, text):
+        self.errors.append(f"{function}, line {line}: {text}")
+
+    def compare(self, function, line, llvm, clif):
+        """`llvm` has the values of each stop at this place."""
+        for key, value in clif.items():
+            name = key[0]
+            theirs = [stop[key] for stop in llvm if key in stop]
+            if value.startswith(NONE):
+                self.none += 1
+            elif value in theirs:
+                self.same += 1
+            elif theirs and all(other.startswith(NONE) for other in theirs):
+                self.alone += 1
+                print(f"only on the backend: {function}, line {line}: {name} = {value.splitlines()[0]}")
+            elif any(re.search(r"\{closure_env#", f"{k[1]} {v}") for stop in llvm for k, v in stop.items() if k[0] == name):
+                continue  # A closure is bytes on the backend: it has no type for one.
+            else:
+                self.error(function, line, f"{name} is {value} on the backend, {theirs} on LLVM")
+
+
+def stops(source, llvm, clif, result):
+    lines = open(source).read().splitlines()
+    asked = 0
+    # LLVM's debug info has frames for calls that rustc inlined, so a caller may be further out there. Every place
+    # that asks for something must be on both.
+    places = [[stop[:2] for stop in build] for build in (llvm, clif)]
+    matcher = difflib.SequenceMatcher(None, *places, autojunk=False)
+    for kind, i, j, k, m in matcher.get_opcodes():
+        for build, (function, line) in [("LLVM", at) for at in places[0][i:j]] + [("the backend", at) for at in places[1][k:m]]:
+            if kind != "equal" and "//" in lines[line - 1]:
+                result.error(function, line, f"only {build} stops here")
+            elif kind != "equal":
+                print(f"only on {build}: a frame of {function}, line {line}")
+    pairs = [(llvm[i + n], clif[k + n]) for i, k, length in matcher.get_matching_blocks() for n in range(length)]
+    for (function, line, theirs), (_, _, ours) in pairs:
+        result.compare(function, line, [theirs], ours)
+        if sorted(key[0] for key in theirs) != sorted(key[0] for key in ours):
+            result.error(function, line, f"variables {sorted(ours)} on the backend, {sorted(theirs)} on LLVM")
+        for name in lines[line - 1].partition("//")[2].split():
+            asked += 1
+            values = [value for key, value in ours.items() if key[0] == name.lstrip("!")]
+            shown = [value for value in values if not value.startswith(NONE)]
+            if not values or bool(shown) == name.startswith("!"):
+                result.error(function, line, f"`{name}` is asked for, the backend's is {values}")
+    for line, text in enumerate(lines, 1):
+        if re.search(r"\bstop\(\)[;,] // ", text) and not any(stop[1] == line for stop in clif):
+            result.errors.append(f"line {line}: never stopped there")
+    return asked
+
+
+def steps(llvm, clif, result):
+    def lines(stops):
+        joined = []
+        for function, line, values in stops:
+            if joined and joined[-1][0] == (function, line):
+                joined[-1][1].append(values)
+            else:
+                joined.append(((function, line), [values]))
+        return joined
+
+    # LLVM's code goes back to some lines the backend's doesn't.
+    llvm, clif = lines(llvm), lines(clif)
+    matcher = difflib.SequenceMatcher(None, [at for at, _ in llvm], [at for at, _ in clif], autojunk=False)
+    both = 0
+    for theirs, ours, length in matcher.get_matching_blocks():
+        for (at, values), (_, stops_here) in zip(llvm[theirs : theirs + length], clif[ours : ours + length]):
+            both += 1
+            for stop in stops_here:
+                result.compare(*at, values, stop)
+    return both
+
+
+def main():
+    mode, source, llvm, clif = sys.argv[1:]
+    llvm, clif = read(llvm), read(clif)
+    result = Comparison()
+    if mode == "stops":
+        count, least, what = stops(source, llvm, clif, result), 100, "variables asked for by name"
+    else:
+        count, least, what = steps(llvm, clif, result), 200, "lines both step through"
+    for error in result.errors:
+        print(f"::error::{error}")
+    # A comparison of nothing is no success.
+    if count < least or result.same < 100:
+        sys.exit(f"::error::only {count} {what}, {result.same} values compared")
+    print(
+        f"{mode}: {count} {what}; {result.same} values the same, {result.none} times none on the backend, "
+        f"{result.alone} times only there, {len(result.errors)} errors"
+    )
+    sys.exit(bool(result.errors))
+
+
+main()

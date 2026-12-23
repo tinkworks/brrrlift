@@ -51,6 +51,9 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
 - `patches/checks/debug-types.sh`, `debug-types.rs`: 67 statics, covering every kind of type patch 0006 describes, printed in
   gdb and lldb on LLVM's build and the backend's, and `llvm-dwarfdump --verify` on the backend's objects. Must not break:
   a type the backend can't describe shows as its bytes, never as a wrong value.
+- `patches/checks/locals.sh`, `locals.rs`, `locals.py`: arguments and local variables, stopped at calls and stepped
+  through, in gdb and lldb on LLVM's build and the backend's. Must not break: a variable shows its value or that it has
+  none, never bytes that aren't its value; and debug info doesn't grow with the square of a function's `let`s.
 - `docs/ci-jobs.md`, `scripts/measure-job.sh`: which CI jobs and modes gain from Cranelift, measured, and the script
   that measures a job (`scripts/o0-only-wrapper.sh` is the mixed experiment's wrapper).
 - `tests/cli.rs`: the binary against a fake rustc and cargo, releases from `file://`; real cargo for switching modes.

@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# Builds locals.rs with `-g`, with LLVM and with the Cranelift backend, and prints the arguments and local variables of
+# its functions in gdb on Linux and in lldb on macOS: at each of its calls of `stop`, in the three functions around it,
+# and then step by step through the whole program. locals.py compares the two builds: every value the backend's shows must be one LLVM's shows there, and
+# each variable that locals.rs asks for must have its value (or none, where the backend must not show one). Then:
+# `llvm-dwarfdump --verify` finds no errors in the backend's objects, `debug = 1` has no variables, and the object of a
+# function with many variables isn't much larger than LLVM's.
+#
+#   locals.sh <toolchain> <backend> <empty work directory>
+set -euo pipefail
+
+[[ $# -eq 3 ]] || { echo "usage: $0 <toolchain> <backend> <work directory>" >&2; exit 2; }
+toolchain=$1
+backend=$2
+work=$3
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=patches/checks/limited.sh
+source "$here/limited.sh"
+
+dwarfdump=()
+if [[ $(uname) == Darwin ]]; then
+  debugger=lldb
+  xcrun --find lldb >/dev/null || { echo "::error::lldb is not installed"; exit 1; }
+  dwarfdump=(xcrun dwarfdump)
+else
+  debugger=gdb
+  command -v gdb >/dev/null || { echo "::error::gdb is not installed"; exit 1; }
+  for d in llvm-dwarfdump $(compgen -c llvm-dwarfdump- | sort -t- -k3 -n -r); do
+    if command -v "$d" >/dev/null; then dwarfdump=("$d"); break; fi
+  done
+fi
+[[ ${#dwarfdump[@]} -gt 0 ]] || { echo "::error::llvm-dwarfdump is not installed"; exit 1; }
+command -v python3 >/dev/null || { echo "::error::python3 is not installed"; exit 1; }
+
+mkdir -p "$work"
+cp "$here/locals.rs" "$work/"
+cd "$work"
+sysroot=$(rustup run "$toolchain" rustc --print sysroot)
+
+compile() { # <output> <flags...>
+  local out=$1
+  shift
+  RUSTC_BOOTSTRAP=1 rustup run "$toolchain" rustc --edition 2021 "$@" locals.rs -o "$out"
+}
+
+# More rounds than either build needs: the ones after the program's end print nothing locals.py reads.
+gdb_session() { # <stops or steps> <program>
+  local args=(-ex 'set pagination off' -ex 'set debuginfod enabled off' -ex 'set print frame-arguments none'
+    -ex 'set print elements 20' -ex 'set print symbol off') show=(-ex 'echo ==variables\n' -ex 'info args' -ex 'info locals' -ex 'echo ==end\n')
+  if [[ $1 == stops ]]; then
+    args+=(-ex 'break locals::stop' -ex run)
+    for ((i = 0; i < 70; i++)); do
+      for f in 1 2 3; do args+=(-ex "frame $f" "${show[@]}"); done
+      args+=(-ex continue)
+    done
+  else
+    args+=(-ex 'skip -rfu ^(std|core|alloc)::' -ex 'break locals::main' -ex run)
+    for ((i = 0; i < 420; i++)); do args+=(-ex 'frame 0' "${show[@]}" -ex step); done
+  fi
+  limited 280 rustup run "$toolchain" rust-gdb -q -nx -batch "${args[@]}" "$2"
+}
+
+lldb_session() { # <stops or steps> <program>
+  # What rust-lldb does: load rustc's formatters first.
+  local args=(--no-lldbinit --batch --one-line-before-file "command script import \"$sysroot/lib/rustlib/etc/lldb_lookup.py\"")
+  if [[ $1 == stops ]]; then
+    args+=(-o 'breakpoint set --name locals::stop' -o run)
+    for ((i = 0; i < 70; i++)); do
+      for f in 1 2 3; do args+=(-o "frame select $f" -o 'frame variable'); done
+      args+=(-o continue)
+    done
+  else
+    args+=(-o 'settings set target.process.thread.step-avoid-regexp ^(std|core|alloc|<alloc|<core|<std|<&|<bool|<.. as core)'
+      -o 'breakpoint set --name locals::main' -o run)
+    for ((i = 0; i < 420; i++)); do args+=(-o 'frame select 0' -o 'frame variable' -o 'thread step-in'); done
+  fi
+  limited 280 xcrun lldb "${args[@]}" "$2"
+}
+
+fail=0
+compile llvm -g
+compile clif -g -Zcodegen-backend="$backend"
+for mode in stops steps; do
+  for b in llvm clif; do
+    code=0
+    "${debugger}_session" "$mode" "./$b" >"$b.$mode" 2>&1 || code=$?
+    # Commands after the program's end fail, and so may the debugger then.
+    [[ $code -ne 124 ]] || { tail -50 "$b.$mode"; echo "::error::$debugger on $b took over 280 seconds"; fail=1; }
+  done
+  python3 -I "$here/locals.py" "$mode" locals.rs "llvm.$mode" "clif.$mode" || fail=1
+done
+
+mkdir objects limited
+compile objects/clif -g -Zcodegen-backend="$backend" -C save-temps -C codegen-units=1
+compile limited/clif -C debuginfo=1 -Zcodegen-backend="$backend" -C save-temps -C codegen-units=1
+for d in objects limited; do
+  objects=("$d"/*.rcgu.o)
+  [[ -e ${objects[0]} ]] || { echo "::error::rustc left no objects in $d"; exit 1; }
+  "${dwarfdump[@]}" --debug-info "${objects[@]}" >"$d.txt"
+done
+for o in objects/*.rcgu.o; do
+  "${dwarfdump[@]}" --verify "$o" >"$o.verify" 2>&1 || { cat "$o.verify"; echo "::error::$o has errors in its debug info"; fail=1; }
+done
+arguments=$(grep -c DW_TAG_formal_parameter objects.txt || true)
+variables=$(grep -c DW_TAG_variable objects.txt || true)
+if [[ $arguments -lt 60 || $variables -lt 60 ]]; then
+  echo "::error::only $arguments arguments and $variables variables in the backend's debug info"
+  fail=1
+elif ! grep -q DW_TAG_subprogram limited.txt || grep -qE 'DW_TAG_(variable|formal_parameter|lexical_block)' limited.txt; then
+  echo "::error::debug = 1 has no functions in its debug info, or variables"
+  fail=1
+else
+  echo "DWARF: $arguments arguments and $variables variables, no errors; debug = 1 has functions and no variables"
+fi
+
+# Each `let` is a scope in the one before it, and each has code to drop its string: written out for every scope, that
+# grows with the square of their number (23.7 MB for 1,000 of them, where LLVM's object has 0.3 MB).
+lets() { # <how many>
+  echo "#![allow(unused_variables)] pub fn many() {"
+  for ((i = 0; i < $1; i++)); do echo "    let s$i = String::from(\"a\");"; done
+  echo '}'
+}
+lets 1000 >many.rs
+lets 12000 >deep.rs
+object() { # <llvm or clif> <program>
+  local flags=()
+  if [[ $1 == clif ]]; then flags=(-Zcodegen-backend="$backend"); fi
+  RUSTC_BOOTSTRAP=1 rustup run "$toolchain" rustc --edition 2021 --crate-type lib --emit obj -g -C codegen-units=1 \
+    ${flags[@]+"${flags[@]}"} "$2.rs" -o "$2-$1.o"
+}
+object llvm many
+object clif many
+theirs=$(wc -c <many-llvm.o)
+ours=$(wc -c <many-clif.o)
+if [[ $ours -gt $((theirs * 3)) ]]; then
+  echo "::error::1,000 variables are an object of $((ours / 1024)) KB, and $((theirs / 1024)) KB on LLVM"
+  fail=1
+else
+  echo "1,000 variables: an object of $((ours / 1024)) KB, and $((theirs / 1024)) KB on LLVM"
+fi
+if object clif deep; then
+  echo "12,000 variables: an object of $(($(wc -c <deep-clif.o) / 1024)) KB"
+else
+  echo "::error::a function with 12,000 variables doesn't compile"
+  fail=1
+fi
+exit "$fail"

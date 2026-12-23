@@ -1,0 +1,1789 @@
+diff --git a/compiler/rustc_codegen_cranelift/src/base.rs b/compiler/rustc_codegen_cranelift/src/base.rs
+--- a/compiler/rustc_codegen_cranelift/src/base.rs
++++ b/compiler/rustc_codegen_cranelift/src/base.rs
+@@ -93,4 +93,9 @@ pub(crate) fn codegen_fn<'tcx>(
+     };
+ 
++    let mut func_debug_cx = func_debug_cx;
++    if let Some(func_debug_cx) = &mut func_debug_cx {
++        func_debug_cx.track_variables(tcx, mir);
++    }
++
+     let exception_slot = bcx.declare_var(pointer_type);
+ 
+@@ -122,4 +127,5 @@ pub(crate) fn codegen_fn<'tcx>(
+ 
+     tcx.prof.generic_activity("codegen clif ir").run(|| codegen_fn_body(&mut fx, start_block));
++    crate::debuginfo::describe_variables(&mut fx, type_dbg);
+     fx.bcx.seal_all_blocks();
+     fx.bcx.finalize(fx.module.target_config());
+@@ -128,9 +134,15 @@ pub(crate) fn codegen_fn<'tcx>(
+     let symbol_name = fx.symbol_name;
+     let clif_comments = fx.clif_comments;
+-    let func_debug_cx = fx.func_debug_cx;
++    let mut func_debug_cx = fx.func_debug_cx;
+     let inline_asm = fx.inline_asm;
+ 
+     fx.constants_cx.finalize(fx.tcx, &mut *fx.module);
+ 
++    if let Some(func_debug_cx) = &mut func_debug_cx {
++        tcx.prof
++            .generic_activity("locate variables")
++            .run(|| func_debug_cx.locate_variables(mir, &mut func));
++    }
++
+     if crate::pretty_clif::should_write_ir(tcx.sess) {
+         crate::pretty_clif::write_clif_file(
+@@ -257,4 +269,5 @@ pub(crate) fn compile_fn(
+                 codegened_func.func_id,
+                 context,
++                module.isa(),
+             );
+         }
+@@ -323,5 +336,6 @@ fn codegen_fn_body(fx: &mut FunctionCx<'_, '_, '_>, start_block: Block) {
+ 
+         fx.bcx.ins().nop();
+-        for stmt in &bb_data.statements {
++        for (index, stmt) in bb_data.statements.iter().enumerate() {
++            fx.set_debug_point(bb, index);
+             fx.set_debug_loc(stmt.source_info);
+             codegen_stmt(fx, block, stmt);
+@@ -338,4 +352,5 @@ fn codegen_fn_body(fx: &mut FunctionCx<'_, '_, '_>, start_block: Block) {
+ 
+         let source_info = bb_data.terminator().source_info;
++        fx.set_debug_point(bb, bb_data.statements.len());
+         fx.set_debug_loc(source_info);
+ 
+diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/line_info.rs b/compiler/rustc_codegen_cranelift/src/debuginfo/line_info.rs
+--- a/compiler/rustc_codegen_cranelift/src/debuginfo/line_info.rs
++++ b/compiler/rustc_codegen_cranelift/src/debuginfo/line_info.rs
+@@ -14,4 +14,5 @@
+ use crate::debuginfo::FunctionDebugContext;
+ use crate::debuginfo::emit::address_for_func;
++use crate::debuginfo::variables::StartsLine;
+ use crate::prelude::*;
+ 
+@@ -143,4 +144,7 @@ pub(crate) fn add_source_file(&mut self, tcx: TyCtxt<'_>, source_file: &SourceFi
+ impl FunctionDebugContext {
+     pub(crate) fn add_dbg_loc(&mut self, file_id: FileId, line: u64, column: u64) -> SourceLoc {
++        if let Some(variables) = &mut self.variables {
++            return variables.add_source_loc((file_id, line, column));
++        }
+         let (index, _) = self.source_loc_set.insert_full((file_id, line, column));
+         SourceLoc::new(u32::try_from(index).unwrap())
+@@ -166,7 +170,29 @@ pub(super) fn create_debug_lines(
+ 
+         let mut func_end = 0;
++        let mut last_row = None;
+ 
+         let mcr = context.compiled_code().unwrap();
+         for &MachSrcLoc { start, end, loc } in mcr.buffer.get_srclocs_sorted() {
++            func_end = end;
++            if let Some(variables) = &self.variables
++                && !loc.is_default()
++            {
++                // These locations also tell statements apart. One row for all of a line in a block, as
++                // without them.
++                let (source_loc, block, starts) = variables.position(loc);
++                let same = last_row == Some((start, block, source_loc));
++                let goes_on = last_row.is_some_and(|(last_end, _, last)| {
++                    last_end == start && (last.0, last.1) == (source_loc.0, source_loc.1)
++                });
++                last_row = Some((end, block, source_loc));
++                if !same {
++                    debug_context.dwarf.unit.line_program.row().address_offset = u64::from(start);
++                    debug_context.dwarf.unit.line_program.row().is_statement =
++                        starts == StartsLine::Yes || starts == StartsLine::AfterAnother && !goes_on;
++                    create_row_for_span(debug_context, source_loc);
++                    debug_context.dwarf.unit.line_program.row().is_statement = true;
++                }
++                continue;
++            }
+             debug_context.dwarf.unit.line_program.row().address_offset = u64::from(start);
+             if !loc.is_default() {
+@@ -176,5 +202,4 @@ pub(super) fn create_debug_lines(
+                 create_row_for_span(debug_context, self.function_source_loc);
+             }
+-            func_end = end;
+         }
+ 
+diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs b/compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs
+--- a/compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs
++++ b/compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs
+@@ -8,4 +8,5 @@
+ mod types;
+ mod unwind;
++mod variables;
+ 
+ use cranelift_codegen::ir::Endianness;
+@@ -31,4 +32,5 @@
+ pub(crate) use self::types::TypeDebugContext;
+ pub(crate) use self::unwind::{EXCEPTION_HANDLER_CATCH, EXCEPTION_HANDLER_CLEANUP, UnwindContext};
++pub(crate) use self::variables::describe_variables;
+ use crate::debuginfo::emit::{address_for_data, address_for_func};
+ use crate::prelude::*;
+@@ -57,4 +59,6 @@ pub(crate) struct FunctionDebugContext {
+     function_source_loc: (FileId, u64, u64),
+     source_loc_set: IndexSet<(FileId, u64, u64)>,
++    /// The function's arguments and local variables, with full debuginfo.
++    variables: Option<Box<variables::Tracker>>,
+ }
+ 
+@@ -235,4 +239,5 @@ pub(crate) fn define_function<'tcx>(
+                 function_source_loc: (file_id, line, column),
+                 source_loc_set: IndexSet::new(),
++                variables: None,
+             };
+         }
+@@ -309,4 +314,5 @@ pub(crate) fn define_function<'tcx>(
+             function_source_loc: (file_id, line, column),
+             source_loc_set: IndexSet::new(),
++            variables: None,
+         }
+     }
+@@ -381,4 +387,5 @@ pub(crate) fn finalize(
+         func_id: FuncId,
+         context: &Context,
++        isa: &dyn TargetIsa,
+     ) {
+         let end = self.create_debug_lines(debug_context, func_id, context);
+@@ -395,4 +402,9 @@ pub(crate) fn finalize(
+             // Using Udata for DW_AT_high_pc requires at least DWARF4
+             entry.set(gimli::DW_AT_high_pc, AttributeValue::Udata(u64::from(end)));
++
++            if let Some(variables) = self.variables.take() {
++                let compiled = context.compiled_code().unwrap();
++                variables.emit(debug_context, isa, func_id, entry_id, compiled);
++            }
+         }
+     }
+diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs b/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs
+new file mode 100644
+--- /dev/null
++++ b/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs
+@@ -0,0 +1,1533 @@
++//! Debuginfo for arguments and local variables: `DW_TAG_formal_parameter` and `DW_TAG_variable` in
++//! their lexical scopes, with full debuginfo only, as from the LLVM backend.
++//!
++//! The rule: a debugger shows a variable's value or says that it has none, and never shows bytes that
++//! aren't the variable's. LLVM's debug builds keep each variable in memory for the whole function, and
++//! show what is there before it is initialized and after it was moved out of. Here a variable has a place
++//! only where all of this is known to hold:
++//!
++//! - MIR: it is initialized on every path to the statement, and not moved out of or dropped
++//!   ([`Tracker::find_spans`]).
++//! - Its place: a stack slot, the memory a pointer argument points to, or an SSA value. Of an SSA
++//!   variable it is known which value it holds there ([`Tracker::held_by_variable`]), and Cranelift says
++//!   where that value is, by a label on each *value* ([`LiveValue`]). A label on each variable, which is
++//!   what the labels are made for, would be wrong: Cranelift lets it run from the instruction that
++//!   computes a value to the next labeled one in the order of the code, whatever the control flow.
++//!
++//! None of it changes the code: labels and source locations are all that differ. An SSA value nothing
++//! needs any more is gone, though, and with it the variable, until it is assigned again.
++//!
++//! Statements are told apart by their *point*, a number for each statement and terminator in the order of
++//! the MIR. Every instruction's source location names a [`Run`], which has the point.
++//!
++//! With optimizations variables have no place: Cranelift then moves instructions between statements.
++
++use cranelift_codegen::flowgraph::ControlFlowGraph;
++use cranelift_codegen::ir::{
++    InstructionData, Opcode, RelSourceLoc, StackSlot, ValueDef, ValueLabel, ValueLabelAssignments,
++    ValueLabelStart,
++};
++use cranelift_codegen::isa::TargetIsa;
++use cranelift_codegen::{CompiledCode, LabelValueLoc};
++use cranelift_frontend::Variable as ClifVariable;
++use gimli::Register;
++use gimli::write::{
++    AttributeValue, Expression, FileId, LocationList, Range, RangeList, StringId, UnitEntryId,
++};
++use rustc_data_structures::fx::FxHashSet;
++use rustc_index::IndexVec;
++use rustc_index::bit_set::DenseBitSet;
++use rustc_middle::mir::Location;
++use rustc_middle::mir::interpret::Scalar as ConstScalar;
++use rustc_middle::mir::visit::Visitor;
++use rustc_session::config::{DebugInfo, OptLevel};
++use rustc_target::spec::Arch;
++use smallvec::{SmallVec, smallvec};
++
++use super::emit::address_for_func;
++use super::{DebugContext, FunctionDebugContext, TypeDebugContext};
++use crate::pointer::PointerBase;
++use crate::prelude::*;
++use crate::value_and_place::DebugPlace;
++
++/// A file, line and column, as in [`FunctionDebugContext::add_dbg_loc`].
++pub(super) type SourcePosition = (FileId, u64, u64);
++
++const NO_POINT: u32 = u32::MAX;
++const NO_BLOCK: u32 = u32::MAX;
++
++/// What one function may cost: steps through blocks and points for variables that hold several values.
++/// Past it a variable has no place. Only generated functions with thousands of variables get there.
++const WORK_LIMIT: usize = 20_000_000;
++
++/// The same for pieces of code in which a variable has its value, of all variables of a function.
++const PIECES_LIMIT: usize = 2_000_000;
++
++/// How deep scopes may be nested: each `let` is one in the scope before it, and gimli writes them by
++/// recursion. A function with deeper ones has no variables, as one without full debuginfo.
++const DEPTH_LIMIT: u32 = 2_000;
++
++/// The instructions of one block of one statement.
++struct Run {
++    position: SourcePosition,
++    /// `NO_POINT` for code of no statement.
++    point: u32,
++    scope: SourceScope,
++    block: u32,
++    cold: bool,
++    returns: bool,
++    /// Whether code of another line comes here by a jump.
++    entered: bool,
++    /// Whether it is nothing but a jump, and all of its block.
++    jump: bool,
++}
++
++/// An SSA variable was assigned `value`, or read and found to hold it.
++struct Event {
++    variable: ClifVariable,
++    value: Value,
++    assigned: bool,
++    block: u32,
++    point: u32,
++}
++
++#[derive(Copy, Clone, PartialEq)]
++enum Effect {
++    Assigned,
++    /// Moved out of, dropped or out of storage.
++    Gone,
++    /// The destination of a call: overwritten during the call, assigned when it returns.
++    Returned,
++}
++
++/// Where a variable's bytes come from.
++#[derive(Clone)]
++enum Source {
++    Variable(ClifVariable),
++    Value(Value),
++}
++
++enum Place {
++    Unknown,
++    Const(Box<[u8]>),
++    /// The address is `base` plus the first offset; each further offset is from the pointer found there.
++    Memory {
++        base: Base,
++        offsets: SmallVec<[u64; 2]>,
++    },
++    /// The bytes at each `(offset, size)` are the variable's source of the same index.
++    Values(SmallVec<[(u64, u64); 2]>),
++}
++
++#[derive(Copy, Clone)]
++enum Base {
++    /// For a type without bytes any address is as good.
++    Anywhere,
++    Slot(StackSlot),
++    /// The variable's only source.
++    Source,
++}
++
++/// What an SSA value is, if it doesn't take a register to know.
++#[derive(Clone, PartialEq)]
++enum Held {
++    Unknown,
++    Const(Box<[u8]>),
++    SlotAddress(StackSlot, i64),
++    /// Cranelift knows where it is, under this label.
++    Labeled(u32),
++}
++
++/// A variable has its value before each of the points `from..to`.
++struct Span {
++    from: u32,
++    to: u32,
++    /// The call at the last point takes the value away.
++    cut: bool,
++    held: SmallVec<[Held; 2]>,
++}
++
++struct Variable {
++    name: StringId,
++    ty: UnitEntryId,
++    size: u64,
++    file: FileId,
++    line: u64,
++    argument: Option<u16>,
++    scope: SourceScope,
++    local: Option<Local>,
++    place: Place,
++    sources: SmallVec<[Source; 2]>,
++    spans: Vec<Span>,
++}
++
++pub(super) struct Tracker {
++    /// Whether variables get a place.
++    placed: bool,
++    tracked: DenseBitSet<Local>,
++    first_points: IndexVec<BasicBlock, u32>,
++    point: u32,
++    scope: SourceScope,
++    point_blocks: Vec<u32>,
++    source_locs: Vec<(SourcePosition, u32, SourceScope)>,
++    events: Vec<Event>,
++    effects: Vec<(u32, Local, Effect)>,
++    variables: Vec<Variable>,
++    scope_parents: IndexVec<SourceScope, Option<SourceScope>>,
++    runs: Vec<Run>,
++    /// The number of the first run.
++    first_run: u32,
++}
++
++impl FunctionDebugContext {
++    /// Call before any code is written for the function.
++    pub(crate) fn track_variables<'tcx>(&mut self, tcx: TyCtxt<'tcx>, mir: &Body<'tcx>) {
++        if tcx.sess.opts.debuginfo != DebugInfo::Full || mir.var_debug_info.is_empty() {
++            return;
++        }
++        let mut depths: IndexVec<SourceScope, u32> = IndexVec::new();
++        for scope in &mir.source_scopes {
++            let depth = scope.parent_scope.map_or(0, |parent| depths[parent] + 1);
++            if depth > DEPTH_LIMIT {
++                return;
++            }
++            depths.push(depth);
++        }
++        let mut tracked = DenseBitSet::new_empty(mir.local_decls.len());
++        for var in &mir.var_debug_info {
++            if let VarDebugInfoContents::Place(place) = var.value {
++                tracked.insert(place.local);
++            }
++        }
++        let mut points = 0;
++        let first_points = mir
++            .basic_blocks
++            .iter()
++            .map(|bb| {
++                let first = points;
++                points += u32::try_from(bb.statements.len()).unwrap() + 1;
++                first
++            })
++            .collect();
++        self.variables = Some(Box::new(Tracker {
++            placed: tcx.sess.opts.optimize == OptLevel::No
++                && matches!(tcx.sess.target.arch, Arch::X86_64 | Arch::AArch64)
++                && tcx.data_layout.endian == rustc_abi::Endian::Little,
++            tracked,
++            first_points,
++            point: NO_POINT,
++            scope: OUTERMOST_SOURCE_SCOPE,
++            point_blocks: vec![NO_BLOCK; points as usize],
++            source_locs: vec![],
++            events: vec![],
++            effects: vec![],
++            variables: vec![],
++            scope_parents: mir.source_scopes.iter().map(|scope| scope.parent_scope).collect(),
++            runs: vec![],
++            first_run: 0,
++        }));
++    }
++}
++
++impl FunctionDebugContext {
++    /// The rest of the work before the function is compiled. Call it on the finalized function.
++    pub(crate) fn locate_variables(&mut self, mir: &Body<'_>, func: &mut Function) {
++        if let Some(tracker) = &mut self.variables {
++            tracker.locate(mir, func);
++        }
++    }
++}
++
++impl<'tcx> FunctionCx<'_, '_, 'tcx> {
++    /// Call before the code for a statement, or for the terminator, whose index is the number of
++    /// statements.
++    pub(crate) fn set_debug_point(&mut self, bb: BasicBlock, statement: usize) {
++        if let Some(tracker) = self.func_debug_cx.as_mut().and_then(|cx| cx.variables.as_mut()) {
++            tracker.point = tracker.first_points[bb] + u32::try_from(statement).unwrap();
++            tracker.scope =
++                self.mir.source_info(Location { block: bb, statement_index: statement }).scope;
++            tracker.point_blocks[tracker.point as usize] =
++                self.bcx.current_block().unwrap().as_u32();
++        }
++    }
++
++    /// Call when an SSA variable is assigned a value, or read.
++    pub(crate) fn debug_variable_value(
++        &mut self,
++        local: Local,
++        variable: ClifVariable,
++        value: Value,
++        assigned: bool,
++    ) {
++        if let Some(tracker) = self.func_debug_cx.as_mut().and_then(|cx| cx.variables.as_mut())
++            && tracker.placed
++            && tracker.tracked.contains(local)
++        {
++            tracker.events.push(Event {
++                variable,
++                value,
++                assigned,
++                block: self.bcx.current_block().unwrap().as_u32(),
++                point: tracker.point,
++            });
++        }
++    }
++}
++
++/// Names, types and places of the function's variables. Call when the code is written, but the
++/// function builder not yet finalized.
++pub(crate) fn describe_variables<'tcx>(
++    fx: &mut FunctionCx<'_, '_, 'tcx>,
++    type_dbg: &mut TypeDebugContext<'tcx>,
++) {
++    let Some(mut tracker) = fx.func_debug_cx.as_mut().and_then(|cx| cx.variables.take()) else {
++        return;
++    };
++    let mir = fx.mir;
++    for var in &mir.var_debug_info {
++        // The variables of a function that MIR inlining put into this one would need an entry for that
++        // function (`DW_TAG_inlined_subroutine`): without it they would look like this function's. A
++        // variable in several pieces also comes from MIR optimizations only.
++        let scope = &mir.source_scopes[var.source_info.scope];
++        if scope.inlined.is_some()
++            || scope.inlined_parent_scope.is_some()
++            || var.composite.is_some()
++        {
++            continue;
++        }
++        let (ty, local, place, sources, whole) = match var.value {
++            VarDebugInfoContents::Place(place) => {
++                let ty = fx.monomorphize(place.ty(&mir.local_decls, fx.tcx).ty);
++                let (at, sources) = if tracker.placed {
++                    place_of(fx, place)
++                } else {
++                    (Place::Unknown, smallvec![])
++                };
++                (ty, Some(place.local), at, sources, place.projection.is_empty())
++            }
++            VarDebugInfoContents::Const(constant) => {
++                let ty = fx.monomorphize(constant.ty());
++                let (value, _) = crate::constant::eval_mir_constant(fx, &constant);
++                let place = match value {
++                    ConstValue::Scalar(ConstScalar::Int(int)) if tracker.placed => {
++                        let bytes = int.to_bits(int.size()).to_le_bytes();
++                        Place::Const(bytes[..int.size().bytes_usize()].into())
++                    }
++                    ConstValue::ZeroSized if tracker.placed => {
++                        Place::Memory { base: Base::Anywhere, offsets: smallvec![0] }
++                    }
++                    _ => Place::Unknown,
++                };
++                (ty, None, place, smallvec![], false)
++            }
++        };
++        let size = fx.layout_of(ty).size.bytes();
++        let place = match place {
++            Place::Const(bytes) if bytes.len() as u64 != size => Place::Unknown,
++            place => place,
++        };
++        let debug_context = fx.debug_context.as_mut().unwrap();
++        let (file, line, _) = debug_context.get_span_loc(fx.tcx, mir.span, var.source_info.span);
++        tracker.variables.push(Variable {
++            name: debug_context.dwarf.strings.add(var.name.as_str()),
++            ty: debug_context.debug_type(fx.tcx, type_dbg, ty),
++            size,
++            file,
++            line,
++            argument: if whole { var.argument_index } else { None },
++            scope: var.source_info.scope,
++            local,
++            place,
++            sources,
++            spans: vec![],
++        });
++    }
++    if tracker.placed {
++        let mut find = FindEffects { fx, tracker: &mut tracker, point: 0 };
++        for (bb, data) in mir.basic_blocks.iter_enumerated() {
++            find.visit_basic_block_data(bb, data);
++        }
++        // By point; what a statement does to a local stays in order.
++        tracker.effects.sort_by_key(|&(point, ..)| point);
++    }
++    fx.func_debug_cx.as_mut().unwrap().variables = Some(tracker);
++}
++
++/// Where `place` is. Unknown for what needs more than fields and pointers to sized types: the variables
++/// an `async` block keeps in its state are only there in some states.
++fn place_of<'tcx>(
++    fx: &FunctionCx<'_, '_, 'tcx>,
++    place: mir::Place<'tcx>,
++) -> (Place, SmallVec<[Source; 2]>) {
++    let unknown = (Place::Unknown, smallvec![]);
++    let Some(&cplace) = fx.local_map.get(place.local) else { return unknown };
++    let mut layout = cplace.layout();
++    let mut sources: SmallVec<[Source; 2]> = smallvec![];
++    let mut at = match cplace.debug_place() {
++        DebugPlace::Unsized => return unknown,
++        DebugPlace::Variable(variable) => {
++            sources.push(Source::Variable(variable));
++            Place::Values(smallvec![(0, layout.size.bytes())])
++        }
++        DebugPlace::Pair(first, second) => {
++            let BackendRepr::ScalarPair { a, b, b_offset } = layout.backend_repr else {
++                return unknown;
++            };
++            sources.extend([Source::Variable(first), Source::Variable(second)]);
++            Place::Values(smallvec![
++                (0, a.size(&fx.tcx.data_layout).bytes()),
++                (b_offset.bytes(), b.size(&fx.tcx.data_layout).bytes()),
++            ])
++        }
++        DebugPlace::Memory(base, offset) => {
++            let Ok(offset) = u64::try_from(offset) else { return unknown };
++            let base = match base {
++                PointerBase::Dangling(_) => Base::Anywhere,
++                PointerBase::Stack(slot) => Base::Slot(slot),
++                PointerBase::Addr(value) => {
++                    sources.push(Source::Value(value));
++                    Base::Source
++                }
++            };
++            Place::Memory { base, offsets: smallvec![offset] }
++        }
++    };
++    for elem in place.projection {
++        match elem {
++            PlaceElem::Field(field, _) => {
++                let offset = layout.fields.offset(field.index()).bytes();
++                layout = layout.field(fx, field.index());
++                if !layout.is_sized() {
++                    return unknown;
++                }
++                match &mut at {
++                    Place::Memory { offsets, .. } => *offsets.last_mut().unwrap() += offset,
++                    Place::Values(parts) => {
++                        let field = offset..offset + layout.size.bytes();
++                        let kept: SmallVec<[usize; 2]> = (0..parts.len())
++                            .filter(|&i| {
++                                field.start <= parts[i].0 && parts[i].0 + parts[i].1 <= field.end
++                            })
++                            .collect();
++                        sources = kept.iter().map(|&i| sources[i].clone()).collect();
++                        *parts = kept.iter().map(|&i| (parts[i].0 - offset, parts[i].1)).collect();
++                    }
++                    Place::Unknown | Place::Const(_) => unreachable!(),
++                }
++            }
++            PlaceElem::Deref => {
++                let Some(pointee) = layout.ty.builtin_deref(true) else { return unknown };
++                layout = fx.layout_of(pointee);
++                if !layout.is_sized() {
++                    return unknown;
++                }
++                match &mut at {
++                    Place::Memory { offsets, .. } => offsets.push(0),
++                    Place::Values(parts) if parts.len() == 1 => {
++                        at = Place::Memory { base: Base::Source, offsets: smallvec![0] };
++                    }
++                    _ => return unknown,
++                }
++            }
++            _ => return unknown,
++        }
++    }
++    if layout.is_zst() {
++        return (Place::Memory { base: Base::Anywhere, offsets: smallvec![0] }, smallvec![]);
++    }
++    if matches!(&at, Place::Values(parts) if parts.is_empty()) { unknown } else { (at, sources) }
++}
++
++/// Fills `Tracker::effects`.
++struct FindEffects<'a, 'm, 'clif, 'tcx> {
++    fx: &'a FunctionCx<'m, 'clif, 'tcx>,
++    tracker: &'a mut Tracker,
++    point: u32,
++}
++
++impl<'tcx> FindEffects<'_, '_, '_, 'tcx> {
++    fn add(&mut self, local: Local, effect: Effect) {
++        if self.tracker.tracked.contains(local) {
++            self.tracker.effects.push((self.point, local, effect));
++        }
++    }
++
++    /// Whether a drop of the field `place` is the first half of an assignment to it.
++    fn assigned_next(
++        &self,
++        place: mir::Place<'tcx>,
++        target: BasicBlock,
++        unwind: UnwindAction,
++    ) -> bool {
++        // At the start of the block, after the drop flags are set.
++        let assigns = |bb: BasicBlock| {
++            let mut statements = self.fx.mir.basic_blocks[bb].statements.iter();
++            statements
++                .any(|statement| statement.kind.as_assign().is_some_and(|(to, _)| *to == place))
++        };
++        place.as_local().is_none()
++            && assigns(target)
++            && !matches!(unwind, UnwindAction::Cleanup(cleanup) if !assigns(cleanup))
++    }
++}
++
++impl<'tcx> Visitor<'tcx> for FindEffects<'_, '_, '_, 'tcx> {
++    fn visit_statement(&mut self, statement: &Statement<'tcx>, location: Location) {
++        self.point = self.tracker.first_points[location.block] + location.statement_index as u32;
++        match &statement.kind {
++            StatementKind::Assign(assign) => {
++                self.visit_rvalue(&assign.1, location);
++                if let Some(local) = assign.0.as_local() {
++                    self.add(local, Effect::Assigned);
++                }
++            }
++            StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
++                self.add(*local, Effect::Gone)
++            }
++            _ => self.super_statement(statement, location),
++        }
++    }
++
++    fn visit_terminator(&mut self, terminator: &Terminator<'tcx>, location: Location) {
++        self.point = self.tracker.first_points[location.block] + location.statement_index as u32;
++        self.super_terminator(terminator, location);
++        match &terminator.kind {
++            // What is behind a pointer isn't the variable's, and an assigned field has its new value next.
++            TerminatorKind::Drop { place, target, unwind, .. }
++                if !place.is_indirect() && !self.assigned_next(*place, *target, *unwind) =>
++            {
++                self.add(place.local, Effect::Gone)
++            }
++            TerminatorKind::Call { destination, .. } => {
++                if let Some(local) = destination.as_local() {
++                    self.add(local, Effect::Returned);
++                }
++            }
++            TerminatorKind::InlineAsm { operands, .. } => {
++                for operand in operands {
++                    if let InlineAsmOperand::Out { place: Some(place), .. }
++                    | InlineAsmOperand::InOut { out_place: Some(place), .. } = operand
++                        && let Some(local) = place.as_local()
++                    {
++                        self.add(local, Effect::Returned);
++                    }
++                }
++            }
++            _ => {}
++        }
++    }
++
++    fn visit_operand(&mut self, operand: &Operand<'tcx>, _: Location) {
++        let (Operand::Copy(place) | Operand::Move(place)) = operand else { return };
++        if !self.tracker.tracked.contains(place.local) {
++            return;
++        }
++        // MIR's copy propagation makes a move of what isn't used again a copy. It is a move by its type.
++        // Not so behind a pointer: `(*self).field += 1` copies the `&mut` in `field`, and `self` stays.
++        let moved = matches!(operand, Operand::Move(_))
++            || !place.is_indirect() && {
++                let ty = self.fx.monomorphize(place.ty(&self.fx.mir.local_decls, self.fx.tcx).ty);
++                !self.fx.tcx.type_is_copy_modulo_regions(ty::TypingEnv::fully_monomorphized(), ty)
++            };
++        if moved {
++            self.add(place.local, Effect::Gone);
++        }
++    }
++}
++
++/// Which variables are initialized on every path here. That also ends what one held in an earlier round of a
++/// loop: the path to its first round comes to the same place without a value.
++type State = DenseBitSet<usize>;
++
++impl Tracker {
++    fn locate(&mut self, mir: &Body<'_>, func: &mut Function) {
++        self.number_runs(func);
++        if !self.placed {
++            return;
++        }
++        self.find_spans(mir);
++        self.find_values(func);
++
++        let values_labels = func.dfg.values_labels.as_mut().unwrap();
++        for held in self.variables.iter().flat_map(|var| &var.spans).flat_map(|span| &span.held) {
++            if let &Held::Labeled(value) = held {
++                let start = ValueLabelStart {
++                    from: RelSourceLoc::default(),
++                    label: ValueLabel::from_u32(value),
++                };
++                values_labels
++                    .insert(Value::from_u32(value), ValueLabelAssignments::Starts(vec![start]));
++            }
++        }
++    }
++
++    /// Makes each instruction's source location the number of its [`Run`].
++    fn number_runs(&mut self, func: &mut Function) {
++        // Cranelift keeps locations relative to the function's first one, and takes the number before that
++        // one for no location.
++        self.first_run = func.params.base_srcloc().bits();
++        let mut block_runs = vec![0..0; func.dfg.num_blocks()];
++        let blocks: Vec<Block> = func.layout.blocks().collect();
++        for &block in &blocks {
++            let first = self.runs.len();
++            let insts: Vec<_> = func.layout.block_insts(block).collect();
++            let mut last = None;
++            for inst in insts {
++                let loc = func.srcloc(inst);
++                if loc.is_default() {
++                    last = None;
++                    continue;
++                }
++                if last != Some(loc) {
++                    last = Some(loc);
++                    let (position, point, scope) = self.source_locs[loc.bits() as usize];
++                    self.runs.push(Run {
++                        position,
++                        point,
++                        scope,
++                        block: block.as_u32(),
++                        cold: func.layout.is_cold(block),
++                        returns: false,
++                        entered: false,
++                        jump: func.dfg.insts[inst].opcode() == Opcode::Jump
++                            && func.layout.first_inst(block) == Some(inst),
++                    });
++                }
++                let run = self.runs.len() - 1;
++                self.runs[run].returns |= func.dfg.insts[inst].opcode().is_return();
++                let number = self.first_run + u32::try_from(run).unwrap();
++                func.set_srcloc(inst, SourceLoc::new(number));
++            }
++            block_runs[block.as_u32() as usize] = first..self.runs.len();
++        }
++
++        for block in blocks {
++            let Some(last) = block_runs[block.as_u32() as usize].clone().last() else { continue };
++            let (file, line, _) = self.runs[last].position;
++            let Some(jump) = func.layout.last_inst(block) else { continue };
++            let targets = func.dfg.insts[jump]
++                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
++            for target in targets {
++                let target = target.block(&func.dfg.value_lists).as_u32() as usize;
++                if let Some(run) = self.runs[block_runs[target].clone()].first_mut() {
++                    run.entered |= (run.position.0, run.position.1) != (file, line);
++                }
++            }
++        }
++    }
++
++    /// The code with this location.
++    fn run(&self, loc: SourceLoc) -> Option<&Run> {
++        self.runs.get(loc.bits().checked_sub(self.first_run)? as usize)
++    }
++
++    /// Fills each variable's `spans`, by data flow over the MIR.
++    fn find_spans(&mut self, mir: &Body<'_>) {
++        let count = self.variables.len();
++        // The states of all blocks, 64 MB at most.
++        if mir.basic_blocks.len().saturating_mul(count) > 1 << 28 {
++            self.variables.iter_mut().for_each(|var| var.place = Place::Unknown);
++            return;
++        }
++        let mut by_local: IndexVec<Local, SmallVec<[usize; 1]>> =
++            mir.local_decls.iter().map(|_| smallvec![]).collect();
++        for (index, var) in self.variables.iter().enumerate() {
++            if let Some(local) = var.local {
++                by_local[local].push(index);
++            }
++        }
++
++        let mut entry: State = DenseBitSet::new_empty(count);
++        for (index, var) in self.variables.iter().enumerate() {
++            if var.local.is_none_or(|local| local != RETURN_PLACE && local.index() <= mir.arg_count)
++            {
++                entry.insert(index);
++            }
++        }
++        let mut states: IndexVec<BasicBlock, Option<State>> =
++            IndexVec::from_elem(None, &mir.basic_blocks);
++        states[START_BLOCK] = Some(entry);
++
++        let order: Vec<BasicBlock> = traversal::reverse_postorder(mir).map(|(bb, _)| bb).collect();
++        let mut stale: DenseBitSet<BasicBlock> = DenseBitSet::new_empty(mir.basic_blocks.len());
++        stale.insert(START_BLOCK);
++        while !stale.is_empty() {
++            for &bb in &order {
++                if !stale.remove(bb) {
++                    continue;
++                }
++                let mut state = states[bb].clone().unwrap();
++                self.step(mir, bb, &by_local, &mut state, |_| {});
++
++                let terminator = mir.basic_blocks[bb].terminator();
++                let cleanup = match terminator.unwind() {
++                    Some(&UnwindAction::Cleanup(cleanup)) => Some(cleanup),
++                    _ => None,
++                };
++                let mut join = |target: BasicBlock, state: &State| {
++                    let changed = match &mut states[target] {
++                        None => {
++                            states[target] = Some(state.clone());
++                            true
++                        }
++                        Some(old) => old.intersect(state),
++                    };
++                    if changed {
++                        stale.insert(target);
++                    }
++                };
++                if let Some(cleanup) = cleanup {
++                    join(cleanup, &state);
++                }
++                let point = self.first_points[bb] + mir.basic_blocks[bb].statements.len() as u32;
++                for &(_, local, effect) in self.effects_at(point) {
++                    if effect == Effect::Returned {
++                        for &var in &by_local[local] {
++                            state.insert(var);
++                        }
++                    }
++                }
++                for target in terminator.successors().filter(|&target| Some(target) != cleanup) {
++                    join(target, &state);
++                }
++            }
++        }
++
++        // The same steps once more, on the states found, to write down where each value starts and ends.
++        let mut open: Vec<Option<u32>> = vec![None; count];
++        let mut spans: Vec<(usize, Span)> = vec![];
++        let mut here = DenseBitSet::new_empty(count);
++        let mut last_point = 0;
++        let mut change = |changed: Change| match changed {
++            Change::Start(var, point) => open[var] = Some(point),
++            Change::End(var, to, cut) => {
++                if let Some(from) = open[var].take()
++                    && from < to
++                {
++                    spans.push((var, Span { from, to, cut, held: smallvec![] }));
++                }
++            }
++        };
++        for (bb, state) in states.iter_enumerated() {
++            let point = self.first_points[bb];
++            let mut state = state.clone().unwrap_or_else(|| DenseBitSet::new_empty(count));
++            let mut ended = here.clone();
++            ended.subtract(&state);
++            ended.iter().for_each(|var| change(Change::End(var, point, false)));
++            let mut started = state.clone();
++            started.subtract(&here);
++            started.iter().for_each(|var| change(Change::Start(var, point)));
++            self.step(mir, bb, &by_local, &mut state, &mut change);
++            here = state;
++            last_point = point + mir.basic_blocks[bb].statements.len() as u32 + 1;
++        }
++        here.iter().for_each(|var| change(Change::End(var, last_point, false)));
++        for (var, span) in spans {
++            self.variables[var].spans.push(span);
++        }
++    }
++
++    fn effects_at(&self, point: u32) -> &[(u32, Local, Effect)] {
++        let from = self.effects.partition_point(|&(p, ..)| p < point);
++        let len = self.effects[from..].partition_point(|&(p, ..)| p == point);
++        &self.effects[from..from + len]
++    }
++
++    /// Takes `state` from before the block to after its terminator, on the way out if that unwinds: what
++    /// a call returns isn't assigned yet.
++    fn step(
++        &self,
++        mir: &Body<'_>,
++        bb: BasicBlock,
++        by_local: &IndexVec<Local, SmallVec<[usize; 1]>>,
++        state: &mut State,
++        mut change: impl FnMut(Change),
++    ) {
++        let data = &mir.basic_blocks[bb];
++        let first = self.first_points[bb];
++        let last = first + data.statements.len() as u32;
++        let mut effects =
++            self.effects[self.effects.partition_point(|&(p, ..)| p < first)..].iter().peekable();
++        for point in first..=last {
++            while let Some(&(_, local, effect)) = effects.next_if(|&&(p, ..)| p == point) {
++                for &var in &by_local[local] {
++                    if effect == Effect::Assigned {
++                        if state.insert(var) {
++                            change(Change::Start(var, point + 1));
++                        }
++                    } else {
++                        if state.remove(var) {
++                            change(Change::End(var, point + 1, point == last));
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    /// Fills `Span::held`, splitting spans where the variable's value changes.
++    fn find_values(&mut self, func: &Function) {
++        let mut events: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
++        for (index, event) in self.events.iter_mut().enumerate() {
++            event.value = func.dfg.resolve_aliases(event.value);
++            events.entry(event.variable.as_u32()).or_default().push(index);
++        }
++        let mut cfg = None;
++        let mut work = 0;
++        let mut variables = std::mem::take(&mut self.variables);
++        for var in &mut variables {
++            for source in &var.sources {
++                let values = match source {
++                    &Source::Value(value) => Ok(func.dfg.resolve_aliases(value)),
++                    Source::Variable(variable) => {
++                        let events =
++                            events.get(&variable.as_u32()).map_or(&[][..], |events| events);
++                        let mut assigned =
++                            events.iter().map(|&i| &self.events[i]).filter(|event| event.assigned);
++                        match assigned.next() {
++                            None => Err(None),
++                            Some(first) if assigned.all(|event| event.value == first.value) => {
++                                Ok(first.value)
++                            }
++                            Some(_) => {
++                                let cfg = cfg
++                                    .get_or_insert_with(|| ControlFlowGraph::with_function(func));
++                                Err(self.held_by_variable(func, cfg, events, &mut work))
++                            }
++                        }
++                    }
++                };
++                match values {
++                    Ok(value) => {
++                        let held = Held::new(func, Some(value));
++                        var.spans.iter_mut().for_each(|span| span.held.push(held.clone()));
++                    }
++                    Err(None) => {
++                        var.spans.iter_mut().for_each(|span| span.held.push(Held::Unknown));
++                    }
++                    Err(Some(values)) => {
++                        let mut split = vec![];
++                        for span in std::mem::take(&mut var.spans) {
++                            work += (span.to - span.from) as usize;
++                            let mut from = span.from;
++                            while from < span.to {
++                                let value = values.before(&self.point_blocks, from);
++                                let mut to = from + 1;
++                                while to < span.to && values.before(&self.point_blocks, to) == value
++                                {
++                                    to += 1;
++                                }
++                                let mut held = span.held.clone();
++                                held.push(Held::new(func, value));
++                                split.push(Span { from, to, cut: span.cut && to == span.to, held });
++                                from = to;
++                            }
++                        }
++                        var.spans = split;
++                    }
++                }
++            }
++        }
++        self.variables = variables;
++    }
++
++    /// The value an SSA variable with several holds in each block, by data flow over Cranelift's blocks.
++    /// Where the paths into a block bring different ones, `cranelift_frontend` has made a parameter of the
++    /// block for it if something reads the variable later, and such a read says which.
++    fn held_by_variable(
++        &self,
++        func: &Function,
++        cfg: &ControlFlowGraph,
++        events: &[usize],
++        work: &mut usize,
++    ) -> Option<HeldByVariable> {
++        #[derive(Copy, Clone, PartialEq)]
++        enum Entry {
++            Unvisited,
++            Holds(Value),
++            Differs,
++        }
++
++        let blocks = func.dfg.num_blocks();
++        *work += blocks + events.len();
++        if *work > WORK_LIMIT {
++            return None;
++        }
++        let events = || events.iter().map(|&i| &self.events[i]);
++        let mut known: Vec<Option<Value>> = vec![None; blocks];
++        let mut last: Vec<Option<Value>> = vec![None; blocks];
++        for event in events() {
++            let block = event.block as usize;
++            if event.assigned {
++                last[block] = Some(event.value);
++            } else if last[block].is_none() {
++                known[block] = Some(event.value);
++            }
++        }
++        let assigned_values: FxHashSet<Value> =
++            events().filter(|event| event.assigned).map(|event| event.value).collect();
++        for event in events().filter(|event| !event.assigned) {
++            // A parameter that was made for this variable, not assigned to it, is its value in the
++            // parameter's block.
++            if let ValueDef::Param(block, _) = func.dfg.value_def(event.value)
++                && !assigned_values.contains(&event.value)
++            {
++                known[block.as_u32() as usize] = Some(event.value);
++            }
++        }
++
++        // First without the block parameters: Cranelift removes those that all paths bring the same value
++        // to, and then only that value has a place. The second time they are the values of their blocks.
++        let mut entry = vec![Entry::Differs; blocks];
++        for parameters in [false, true] {
++            let fixed: Vec<Option<Value>> = (0..blocks)
++                .map(|block| known[block].filter(|_| parameters && entry[block] == Entry::Differs))
++                .collect();
++            entry = fixed
++                .iter()
++                .map(|value| value.map_or(Entry::Unvisited, |value| Entry::Holds(value)))
++                .collect();
++            let mut changed = true;
++            while changed {
++                *work += blocks;
++                if *work > WORK_LIMIT {
++                    return None;
++                }
++                changed = false;
++                for block in func.layout.blocks() {
++                    let index = block.as_u32() as usize;
++                    if entry[index] == Entry::Differs || fixed[index].is_some() {
++                        continue;
++                    }
++                    let mut joined = if Some(block) == func.layout.entry_block() {
++                        Entry::Differs
++                    } else {
++                        entry[index]
++                    };
++                    for pred in cfg.pred_iter(block) {
++                        let pred = pred.block.as_u32() as usize;
++                        let out = last[pred].map_or(entry[pred], |value| Entry::Holds(value));
++                        joined = match (joined, out) {
++                            (Entry::Unvisited, other) | (other, Entry::Unvisited) => other,
++                            (a, b) if a == b => a,
++                            _ => Entry::Differs,
++                        };
++                    }
++                    if joined != entry[index] {
++                        entry[index] = joined;
++                        changed = true;
++                    }
++                }
++            }
++        }
++
++        let mut assigned: Vec<(u32, u32, Value)> = vec![];
++        for event in events().filter(|event| event.assigned && event.point != NO_POINT) {
++            assigned.push((event.block, event.point, event.value));
++        }
++        // Stable: of two assignments in one statement the later one counts.
++        assigned.sort_by_key(|&(block, point, _)| (block, point));
++        let entry = entry
++            .into_iter()
++            .map(|entry| match entry {
++                Entry::Holds(value) => Some(value),
++                Entry::Unvisited | Entry::Differs => None,
++            })
++            .collect();
++        Some(HeldByVariable { entry, assigned })
++    }
++}
++
++/// Whether code is where its line starts. A breakpoint on a line is set at each such place in a scope.
++#[derive(PartialEq)]
++pub(super) enum StartsLine {
++    /// Code of another line comes here by a jump.
++    Yes,
++    /// If the code before it is of another line.
++    AfterAnother,
++    /// It only jumps on from the same line, as to the code that a panic runs.
++    No,
++}
++
++enum Change {
++    Start(usize, u32),
++    End(usize, u32, bool),
++}
++
++struct HeldByVariable {
++    entry: Vec<Option<Value>>,
++    /// Sorted by block and point.
++    assigned: Vec<(u32, u32, Value)>,
++}
++
++impl HeldByVariable {
++    fn before(&self, point_blocks: &[u32], point: u32) -> Option<Value> {
++        let block = point_blocks[point as usize];
++        if block == NO_BLOCK {
++            return None;
++        }
++        let next = self.assigned.partition_point(|&(b, p, _)| (b, p) < (block, point));
++        match next.checked_sub(1).map(|last| self.assigned[last]) {
++            Some((b, _, value)) if b == block => Some(value),
++            _ => self.entry[block as usize],
++        }
++    }
++}
++
++impl Held {
++    fn new(func: &Function, value: Option<Value>) -> Self {
++        let Some(value) = value else { return Held::Unknown };
++        let size = func.dfg.value_type(value).bytes() as usize;
++        if let ValueDef::Result(inst, 0) = func.dfg.value_def(value) {
++            match func.dfg.insts[inst] {
++                InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } if size <= 8 => {
++                    return Held::Const(imm.bits().to_le_bytes()[..size].into());
++                }
++                InstructionData::UnaryIeee32 { opcode: Opcode::F32const, imm } => {
++                    return Held::Const(imm.bits().to_le_bytes().into());
++                }
++                InstructionData::UnaryIeee64 { opcode: Opcode::F64const, imm } => {
++                    return Held::Const(imm.bits().to_le_bytes().into());
++                }
++                InstructionData::StackAddr { opcode: Opcode::StackAddr, stack_slot, offset } => {
++                    return Held::SlotAddress(stack_slot, offset.into());
++                }
++                _ => {}
++            }
++        }
++        Held::Labeled(value.as_u32())
++    }
++}
++
++/// The registers debuginfo needs to know about, by their DWARF numbers.
++struct Registers {
++    frame_pointer: Register,
++    /// Those a call leaves as they are, and unwinding restores.
++    callee_saved: fn(u16) -> bool,
++}
++
++impl Registers {
++    fn new(isa: &dyn TargetIsa) -> Option<Self> {
++        match isa.triple().architecture {
++            target_lexicon::Architecture::Aarch64(_) => Some(Registers {
++                frame_pointer: gimli::AArch64::X29,
++                callee_saved: |register| matches!(register, 19..=28),
++            }),
++            target_lexicon::Architecture::X86_64 | target_lexicon::Architecture::X86_64h => {
++                Some(Registers {
++                    frame_pointer: gimli::X86_64::RBP,
++                    callee_saved: |register| matches!(register, 3 | 12..=15),
++                })
++            }
++            _ => None,
++        }
++    }
++}
++
++/// How many bytes of the code of a `return`, from its start, still have this function's frame pointer,
++/// if the code ends as Cranelift's epilogues do.
++fn bytes_with_frame(isa: &dyn TargetIsa, code: &[u8]) -> Option<u32> {
++    let after = match isa.triple().architecture {
++        // `ldp x29, x30, [sp], #16` and `ret`
++        target_lexicon::Architecture::Aarch64(_)
++            if code.ends_with(&[0xfd, 0x7b, 0xc1, 0xa8, 0xc0, 0x03, 0x5f, 0xd6]) =>
++        {
++            4
++        }
++        // `pop %rbp` and `ret`
++        target_lexicon::Architecture::X86_64 | target_lexicon::Architecture::X86_64h
++            if code.ends_with(&[0x5d, 0xc3]) =>
++        {
++            1
++        }
++        _ => return None,
++    };
++    Some(code.len() as u32 - after)
++}
++
++/// A piece of code that belongs to a statement.
++#[derive(Copy, Clone)]
++struct Code {
++    point: u32,
++    start: u32,
++    end: u32,
++    cold: bool,
++    returns: bool,
++}
++
++/// Where an SSA value is while `start..end` runs.
++#[derive(Copy, Clone)]
++struct LiveValue {
++    start: u32,
++    end: u32,
++    at: ValueAt,
++}
++
++#[derive(Copy, Clone, PartialEq)]
++enum ValueAt {
++    Register(Register),
++    /// At this offset from the frame pointer.
++    Frame(i64),
++}
++
++/// Where a variable's sources are while `start..end` runs.
++struct Found<'a> {
++    start: u32,
++    end: u32,
++    held: &'a [Held],
++    at: SmallVec<[Option<ValueAt>; 2]>,
++}
++
++impl Found<'_> {
++    fn same_place(&self, other: &Self) -> bool {
++        self.at == other.at
++            && self.held.iter().zip(other.held).zip(&self.at).all(|((held, other), at)| {
++                // Of a labeled value only its place counts.
++                at.is_some() || held == other
++            })
++    }
++}
++
++/// Everything about the compiled function that its variables' places depend on.
++struct Compiled<'a> {
++    registers: Registers,
++    compiled: &'a CompiledCode,
++    /// By point. What has no known frame is left out.
++    code: Vec<Code>,
++    /// The end of the unbroken code that starts at `code[i]`: an index into `code`. Code of no statement
++    /// doesn't break it.
++    unbroken: Vec<usize>,
++    /// Return addresses, sorted.
++    calls: Vec<u32>,
++}
++
++impl<'a> Compiled<'a> {
++    fn new(
++        isa: &dyn TargetIsa,
++        compiled: &'a CompiledCode,
++        tracker: &Tracker,
++        gap: impl Fn(u32, u32) -> bool,
++    ) -> Option<Self> {
++        let registers = Registers::new(isa)?;
++        let mut code = vec![];
++        for loc in compiled.buffer.get_srclocs_sorted() {
++            let Some(run) = tracker.run(loc.loc) else { continue };
++            let mut end = loc.end;
++            if run.returns {
++                match bytes_with_frame(
++                    isa,
++                    &compiled.buffer.data()[loc.start as usize..loc.end as usize],
++                ) {
++                    Some(bytes) => end = loc.start + bytes,
++                    None => continue,
++                }
++            }
++            if run.point != NO_POINT {
++                let Run { point, cold, returns, .. } = *run;
++                code.push(Code { point, start: loc.start, end, cold, returns });
++            }
++        }
++        code.sort_unstable_by_key(|code| (code.point, code.start));
++        let mut unbroken = vec![code.len(); code.len()];
++        for index in (0..code.len().saturating_sub(1)).rev() {
++            let (this, next) = (code[index], code[index + 1]);
++            let on = this.end <= next.start
++                && this.cold == next.cold
++                && !next.returns
++                && gap(this.end, next.start);
++            unbroken[index] = if on { unbroken[index + 1] } else { index + 1 };
++        }
++        let mut calls: Vec<u32> = compiled.buffer.call_sites().map(|call| call.ret_addr).collect();
++        calls.sort_unstable();
++        Some(Compiled { registers, compiled, code, unbroken, calls })
++    }
++
++    /// The code before whose instructions the variable has its value.
++    fn code_of(&self, span: &Span, pieces: &mut usize) -> Vec<Code> {
++        let mut found = vec![];
++        let mut index = self.code.partition_point(|code| code.point < span.from);
++        let uncut = if span.cut { span.to - 1 } else { span.to };
++        let to = index + self.code[index..].partition_point(|code| code.point < uncut);
++        while index < to {
++            let next = self.unbroken[index].min(to);
++            found.push(Code { end: self.code[next - 1].end, ..self.code[index] });
++            index = next;
++            *pieces += 1;
++        }
++        if span.cut {
++            // A caller's frame is looked up at the byte before the return address. The call's own
++            // instruction still starts with the variable intact.
++            let len = self.code[index..].partition_point(|code| code.point < span.to);
++            let last = &self.code[index..index + len];
++            let called = last.iter().filter_map(|code| self.call_in(code.start, code.end)).min();
++            for &code in last {
++                let end = called.map_or(code.end, |call| code.end.min(call - 1));
++                if code.start < end {
++                    found.push(Code { end, ..code });
++                }
++            }
++        }
++        found
++    }
++
++    /// The first call in `start..end`, by its return address.
++    fn call_in(&self, start: u32, end: u32) -> Option<u32> {
++        let index = self.calls.partition_point(|&call| call <= start);
++        self.calls.get(index).copied().filter(|&call| call <= end)
++    }
++
++    fn live_values(&self, isa: &dyn TargetIsa, value: u32) -> Vec<LiveValue> {
++        let ranges = self.compiled.value_labels_ranges.get(&ValueLabel::from_u32(value));
++        let mut live = vec![];
++        for range in ranges.map_or(&[][..], |ranges| ranges) {
++            let mut end = range.end;
++            let at = match range.loc {
++                LabelValueLoc::Reg(reg) => {
++                    let Ok(register) = isa.map_regalloc_reg_to_dwarf(reg) else { continue };
++                    // No value survives a call in a register that calls don't preserve. One the call
++                    // takes would still be listed up to the next instruction, and a debugger would read
++                    // it from the caller's frame while the call runs.
++                    if !(self.registers.callee_saved)(register)
++                        && let Some(call) = self.call_in(range.start, range.end)
++                    {
++                        end = call - 1;
++                    }
++                    ValueAt::Register(Register(register))
++                }
++                // The canonical frame address is above the saved frame pointer and return address.
++                LabelValueLoc::CFAOffset(offset) => ValueAt::Frame(offset + 16),
++            };
++            if range.start < end {
++                live.push(LiveValue { start: range.start, end, at });
++            }
++        }
++        live.sort_unstable_by_key(|live| live.start);
++        live
++    }
++
++    fn slot_offset(&self, slot: StackSlot) -> i64 {
++        let frame = self.compiled.buffer.frame_layout().unwrap();
++        i64::from(frame.stackslots[slot].offset) - i64::from(frame.frame_to_fp_offset)
++    }
++}
++
++impl Tracker {
++    pub(super) fn add_source_loc(&mut self, position: SourcePosition) -> SourceLoc {
++        let new = (position, self.point, self.scope);
++        if self.source_locs.last() != Some(&new) {
++            self.source_locs.push(new);
++        }
++        SourceLoc::new(u32::try_from(self.source_locs.len() - 1).unwrap())
++    }
++
++    /// The source position of code with this location, its block, and whether a debugger stops there for
++    /// its line.
++    pub(super) fn position(&self, loc: SourceLoc) -> (SourcePosition, u32, StartsLine) {
++        let run = self.run(loc).unwrap();
++        let starts = match run {
++            Run { entered: true, .. } => StartsLine::Yes,
++            Run { jump: true, .. } => StartsLine::No,
++            _ => StartsLine::AfterAnother,
++        };
++        (run.position, run.block, starts)
++    }
++
++    /// Writes the entries for the function's variables and their scopes, as children of `function`.
++    pub(super) fn emit(
++        self,
++        debug_context: &mut DebugContext,
++        isa: &dyn TargetIsa,
++        func_id: FuncId,
++        function: UnitEntryId,
++        compiled: &CompiledCode,
++    ) {
++        let mut scope_code: IndexVec<SourceScope, Vec<(u32, u32)>> =
++            self.scope_parents.iter().map(|_| vec![]).collect();
++        for loc in compiled.buffer.get_srclocs_sorted() {
++            if let Some(run) = self.run(loc.loc) {
++                scope_code[run.scope].push((loc.start, loc.end));
++            }
++        }
++        let mut located: Vec<(u32, u32)> = scope_code.iter().flatten().copied().collect();
++        located.sort_unstable();
++        // Whether none of `from..to` belongs to a statement. A scope's code goes on over such a gap: written
++        // out, the gaps in the code that drops each variable of a function would be in every scope around
++        // it.
++        let gap = |from: u32, to: u32| {
++            from >= to || {
++                let next = located.partition_point(|&(_, end)| end <= from);
++                located.get(next).is_none_or(|&(start, _)| start >= to)
++            }
++        };
++        for scope in self.scope_parents.indices().rev() {
++            let mut code = std::mem::take(&mut scope_code[scope]);
++            code.sort_unstable();
++            code.dedup_by(|next, last| {
++                let joins = gap(last.1, next.0);
++                if joins {
++                    last.1 = last.1.max(next.1);
++                }
++                joins
++            });
++            if let Some(parent) = self.scope_parents[scope] {
++                scope_code[parent].extend_from_slice(&code);
++            }
++            scope_code[scope] = code;
++        }
++
++        let base = address_for_func(func_id);
++        let compiled = if self.placed { Compiled::new(isa, compiled, &self, gap) } else { None };
++        let mut live_values = FxHashMap::default();
++        let mut pieces = 0;
++        let mut entries: IndexVec<SourceScope, Option<UnitEntryId>> =
++            IndexVec::from_elem(None, &self.scope_parents);
++        let mut order: Vec<&Variable> = self.variables.iter().collect();
++        // Parameters first and in order, then scopes from the outside in.
++        order.sort_by_key(|var| match var.argument {
++            Some(index) => (0, u32::from(index)),
++            None => (1, var.scope.as_u32()),
++        });
++        for var in order {
++            let scope = if var.argument.is_some() {
++                function
++            } else if let Some(entry) = entries[var.scope] {
++                entry
++            } else {
++                // A scope no code belongs to can't be stopped in.
++                if scope_code[var.scope].is_empty() {
++                    continue;
++                }
++                let mut parent = self.scope_parents[var.scope];
++                while let Some(scope) = parent
++                    && entries[scope].is_none()
++                {
++                    parent = self.scope_parents[scope];
++                }
++                let parent = parent.map_or(function, |scope| entries[scope].unwrap());
++                let unit = &mut debug_context.dwarf.unit;
++                let entry = unit.add(parent, gimli::DW_TAG_lexical_block);
++                let pairs = &scope_code[var.scope];
++                if let &[(start, end)] = &pairs[..] {
++                    let gimli::write::Address::Symbol { symbol, addend } = base else {
++                        unreachable!()
++                    };
++                    let low =
++                        gimli::write::Address::Symbol { symbol, addend: addend + i64::from(start) };
++                    let block = unit.get_mut(entry);
++                    block.set(gimli::DW_AT_low_pc, AttributeValue::Address(low));
++                    block.set(gimli::DW_AT_high_pc, AttributeValue::Udata(u64::from(end - start)));
++                } else {
++                    let mut list = vec![Range::BaseAddress { address: base }];
++                    list.extend(pairs.iter().map(|&(start, end)| Range::OffsetPair {
++                        begin: u64::from(start),
++                        end: u64::from(end),
++                    }));
++                    let ranges = unit.ranges.add(RangeList(list));
++                    unit.get_mut(entry)
++                        .set(gimli::DW_AT_ranges, AttributeValue::RangeListRef(ranges));
++                }
++                entries[var.scope] = Some(entry);
++                entry
++            };
++
++            let mut found = vec![];
++            if let Some(compiled) = &compiled
++                && pieces < PIECES_LIMIT
++            {
++                for span in &var.spans {
++                    var.find(isa, compiled, span, &mut live_values, &mut pieces, &mut found);
++                }
++            }
++            let tag = match var.argument {
++                Some(_) => gimli::DW_TAG_formal_parameter,
++                None => gimli::DW_TAG_variable,
++            };
++            // A gap may have something else in the variable's register.
++            let in_memory = matches!(
++                var.place,
++                Place::Const(_) | Place::Memory { base: Base::Anywhere | Base::Slot(_), .. }
++            );
++            let covered = |from, to| from >= to || in_memory && gap(from, to);
++            found.sort_by_key(|found| found.start);
++            found.dedup_by(|next, last| {
++                let joins = covered(last.end, next.start) && next.same_place(last);
++                if joins {
++                    last.end = next.end;
++                }
++                joins
++            });
++            let unit = &mut debug_context.dwarf.unit;
++            let location = if found.is_empty() {
++                None
++            } else if var.argument.is_none()
++                && found.iter().all(|other| other.same_place(&found[0]))
++                && scope_code[var.scope].iter().all(|&(start, end)| {
++                    let first = found.partition_point(|found| found.end <= start);
++                    let mut at = start;
++                    for found in &found[first..] {
++                        if at >= end || !covered(at, found.start.min(end)) {
++                            break;
++                        }
++                        at = found.end;
++                    }
++                    covered(at, end)
++                })
++            {
++                // One place in all of its scope: no list needed.
++                Some(AttributeValue::Exprloc(var.expression(compiled.as_ref().unwrap(), &found[0])))
++            } else {
++                let mut list = vec![gimli::write::Location::BaseAddress { address: base }];
++                list.extend(found.iter().map(|found| gimli::write::Location::OffsetPair {
++                    begin: u64::from(found.start),
++                    end: u64::from(found.end),
++                    data: var.expression(compiled.as_ref().unwrap(), found),
++                }));
++                Some(AttributeValue::LocationListRef(unit.locations.add(LocationList(list))))
++            };
++            let entry = unit.add(scope, tag);
++            let entry = unit.get_mut(entry);
++            if let Some(location) = location {
++                entry.set(gimli::DW_AT_location, location);
++            }
++            entry.set(gimli::DW_AT_name, AttributeValue::StringRef(var.name));
++            entry.set(gimli::DW_AT_decl_file, AttributeValue::FileIndex(Some(var.file)));
++            entry.set(gimli::DW_AT_decl_line, AttributeValue::Udata(var.line));
++            entry.set(gimli::DW_AT_type, AttributeValue::UnitRef(var.ty));
++        }
++    }
++}
++
++impl Variable {
++    /// Adds the places of the variable in the code of `span`.
++    fn find<'a>(
++        &self,
++        isa: &dyn TargetIsa,
++        compiled: &Compiled<'_>,
++        span: &'a Span,
++        live_values: &mut FxHashMap<u32, Vec<LiveValue>>,
++        pieces: &mut usize,
++        found: &mut Vec<Found<'a>>,
++    ) {
++        if matches!(self.place, Place::Unknown) || span.held.contains(&Held::Unknown) {
++            return;
++        }
++        // The code, and there where each of the labeled values is.
++        let mut parts: Vec<(Code, SmallVec<[Option<ValueAt>; 2]>)> =
++            compiled.code_of(span, pieces).into_iter().map(|code| (code, smallvec![])).collect();
++        for held in &span.held {
++            let &Held::Labeled(value) = held else {
++                parts.iter_mut().for_each(|(_, at)| at.push(None));
++                continue;
++            };
++            let live = live_values.entry(value).or_insert_with(|| compiled.live_values(isa, value));
++            let mut next = vec![];
++            for (code, at) in parts {
++                // Cranelift lists no places for cold code.
++                if code.cold {
++                    continue;
++                }
++                for value in &live[live.partition_point(|value| value.end <= code.start)..] {
++                    if value.start >= code.end {
++                        break;
++                    }
++                    let start = value.start.max(code.start);
++                    let mut end = value.end.min(code.end);
++                    // Leaving the function restores these registers before it returns.
++                    if let ValueAt::Register(register) = value.at
++                        && code.returns
++                        && (compiled.registers.callee_saved)(register.0)
++                    {
++                        end = end.min(code.start + 1);
++                    }
++                    if start < end {
++                        let mut at = at.clone();
++                        at.push(Some(value.at));
++                        next.push((Code { start, end, ..code }, at));
++                    }
++                    *pieces += 1;
++                }
++            }
++            parts = next;
++        }
++        for (code, at) in parts {
++            found.push(Found { start: code.start, end: code.end, held: &span.held, at });
++        }
++    }
++
++    fn expression(&self, compiled: &Compiled<'_>, found: &Found<'_>) -> Expression {
++        let Found { held, at, .. } = found;
++        let frame_pointer = compiled.registers.frame_pointer;
++        let mut expression = Expression::new();
++        match &self.place {
++            Place::Unknown => unreachable!(),
++            Place::Const(bytes) => expression.op_implicit_value(bytes.clone()),
++            Place::Memory { base, offsets } => {
++                let mut offsets = offsets.iter().copied();
++                let first = offsets.next().unwrap();
++                match base {
++                    Base::Anywhere => expression.op_breg(frame_pointer, 0),
++                    &Base::Slot(slot) => {
++                        expression.op_breg(frame_pointer, compiled.slot_offset(slot) + first as i64)
++                    }
++                    Base::Source => match (&held[0], at[0]) {
++                        (_, Some(ValueAt::Register(register))) => {
++                            expression.op_breg(register, first as i64)
++                        }
++                        (_, Some(ValueAt::Frame(offset))) => {
++                            expression.op_breg(frame_pointer, offset);
++                            expression.op_deref();
++                            if first != 0 {
++                                expression.op_plus_uconst(first);
++                            }
++                        }
++                        (&Held::SlotAddress(slot, offset), None) => expression.op_breg(
++                            frame_pointer,
++                            compiled.slot_offset(slot) + offset + first as i64,
++                        ),
++                        (Held::Const(bytes), None) => {
++                            let mut address = [0; 8];
++                            address[..bytes.len()].copy_from_slice(bytes);
++                            expression.op_constu(u64::from_le_bytes(address).wrapping_add(first));
++                        }
++                        (Held::Unknown | Held::Labeled(_), None) => unreachable!(),
++                    },
++                }
++                for offset in offsets {
++                    expression.op_deref();
++                    if offset != 0 {
++                        expression.op_plus_uconst(offset);
++                    }
++                }
++            }
++            Place::Values(parts) => {
++                let whole = matches!(parts[..], [(0, size)] if size == self.size);
++                let mut end = 0;
++                for ((&(offset, size), held), at) in parts.iter().zip(*held).zip(at) {
++                    if offset > end {
++                        expression.op_piece(offset - end);
++                    }
++                    match (held, at) {
++                        (_, &Some(ValueAt::Register(register))) => expression.op_reg(register),
++                        (_, &Some(ValueAt::Frame(offset))) => {
++                            expression.op_breg(frame_pointer, offset)
++                        }
++                        (&Held::SlotAddress(slot, offset), None) => {
++                            expression.op_breg(frame_pointer, compiled.slot_offset(slot) + offset);
++                            expression.op(gimli::DW_OP_stack_value);
++                        }
++                        (Held::Const(bytes), None) => expression.op_implicit_value(bytes.clone()),
++                        (Held::Unknown | Held::Labeled(_), None) => unreachable!(),
++                    }
++                    if !whole {
++                        expression.op_piece(size);
++                    }
++                    end = offset + size;
++                }
++                if end < self.size {
++                    expression.op_piece(self.size - end);
++                }
++            }
++        }
++        expression
++    }
++}
+diff --git a/compiler/rustc_codegen_cranelift/src/value_and_place.rs b/compiler/rustc_codegen_cranelift/src/value_and_place.rs
+--- a/compiler/rustc_codegen_cranelift/src/value_and_place.rs
++++ b/compiler/rustc_codegen_cranelift/src/value_and_place.rs
+@@ -361,4 +361,11 @@ enum CPlaceInner {
+ }
+ 
++pub(crate) enum DebugPlace {
++    Variable(Variable),
++    Pair(Variable, Variable),
++    Memory(crate::pointer::PointerBase, i64),
++    Unsized,
++}
++
+ impl<'tcx> CPlace<'tcx> {
+     pub(crate) fn layout(&self) -> TyAndLayout<'tcx> {
+@@ -426,14 +433,14 @@ pub(crate) fn to_cvalue(self, fx: &mut FunctionCx<'_, '_, 'tcx>) -> CValue<'tcx>
+         let layout = self.layout();
+         match self.inner {
+-            CPlaceInner::Var(_local, var) => {
++            CPlaceInner::Var(local, var) => {
+                 let val = fx.bcx.use_var(var);
+-                //fx.bcx.set_val_label(val, cranelift_codegen::ir::ValueLabel::new(var.index()));
++                fx.debug_variable_value(local, var, val, false);
+                 CValue::by_val(val, layout)
+             }
+-            CPlaceInner::VarPair(_local, var1, var2) => {
++            CPlaceInner::VarPair(local, var1, var2) => {
+                 let val1 = fx.bcx.use_var(var1);
+-                //fx.bcx.set_val_label(val1, cranelift_codegen::ir::ValueLabel::new(var1.index()));
++                fx.debug_variable_value(local, var1, val1, false);
+                 let val2 = fx.bcx.use_var(var2);
+-                //fx.bcx.set_val_label(val2, cranelift_codegen::ir::ValueLabel::new(var2.index()));
++                fx.debug_variable_value(local, var2, val2, false);
+                 CValue::by_val_pair(val1, val2, layout)
+             }
+@@ -448,4 +455,17 @@ pub(crate) fn to_cvalue(self, fx: &mut FunctionCx<'_, '_, 'tcx>) -> CValue<'tcx>
+     }
+ 
++    /// Where the place is, for debuginfo.
++    pub(crate) fn debug_place(self) -> DebugPlace {
++        match self.inner {
++            CPlaceInner::Var(_, var) => DebugPlace::Variable(var),
++            CPlaceInner::VarPair(_, var1, var2) => DebugPlace::Pair(var1, var2),
++            CPlaceInner::Addr(ptr, None) => {
++                let (base, offset) = ptr.debug_base_and_offset();
++                DebugPlace::Memory(base, offset.into())
++            }
++            CPlaceInner::Addr(_, Some(_)) => DebugPlace::Unsized,
++        }
++    }
++
+     pub(crate) fn debug_comment(self) -> (&'static str, String) {
+         match self.inner {
+@@ -523,4 +543,5 @@ fn write_cvalue_maybe_transmute(
+         fn transmute_scalar<'tcx>(
+             fx: &mut FunctionCx<'_, '_, 'tcx>,
++            local: Local,
+             var: Variable,
+             data: Value,
+@@ -536,5 +557,5 @@ fn transmute_scalar<'tcx>(
+             );
+             let data = if src_ty == dst_ty { data } else { codegen_bitcast(fx, dst_ty, data) };
+-            //fx.bcx.set_val_label(data, cranelift_codegen::ir::ValueLabel::new(var.index()));
++            fx.debug_variable_value(local, var, data, true);
+             fx.bcx.def_var(var, data);
+         }
+@@ -559,5 +580,5 @@ fn transmute_scalar<'tcx>(
+         let dst_layout = self.layout();
+         match self.inner {
+-            CPlaceInner::Var(_local, var) => {
++            CPlaceInner::Var(local, var) => {
+                 let data = match from.1.backend_repr {
+                     BackendRepr::Scalar(_) => CValue(from.0, dst_layout).load_scalar(fx),
+@@ -569,7 +590,7 @@ fn transmute_scalar<'tcx>(
+                 };
+                 let dst_ty = fx.clif_type(self.layout().ty).unwrap();
+-                transmute_scalar(fx, var, data, dst_ty);
++                transmute_scalar(fx, local, var, data, dst_ty);
+             }
+-            CPlaceInner::VarPair(_local, var1, var2) => {
++            CPlaceInner::VarPair(local, var1, var2) => {
+                 let (data1, data2) = match from.1.backend_repr {
+                     BackendRepr::ScalarPair { .. } => {
+@@ -583,6 +604,6 @@ fn transmute_scalar<'tcx>(
+                 };
+                 let (dst_ty1, dst_ty2) = fx.clif_pair_type(self.layout().ty).unwrap();
+-                transmute_scalar(fx, var1, data1, dst_ty1);
+-                transmute_scalar(fx, var2, data2, dst_ty2);
++                transmute_scalar(fx, local, var1, data1, dst_ty1);
++                transmute_scalar(fx, local, var2, data2, dst_ty2);
+             }
+             CPlaceInner::Addr(_, Some(_)) => bug!("Can't write value to unsized place {:?}", self),

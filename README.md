@@ -270,11 +270,12 @@ releases need. Releases that exist now were published before the setting, so the
 - `scripts/check-panics.sh` compares a program that catches panics in some 30 ways with LLVM's, builds a
   `no_std` crate with `panic = "abort"` as a program, a staticlib in a C program and a library in a std program, and runs
   for each backend before it is published. A panic can't start in or cross inline assembly (upstream's limit).
-- brrrlift carries seven patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
+- brrrlift carries eight patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
   form Apple's linker takes (0004); it also makes objects built with `panic = "abort"`, there and on Linux, name
   `rust_eh_personality` only where LLVM's do.
-  Three, a call's line in a backtrace (0003), debug info on macOS (0005) and debug info types (0006), are under "Inline
-  asm, backtraces and debuggers" below. Three are for x86: the 256- and 512-bit `pclmulqdq` intrinsics,
+  Four, a call's line in a backtrace (0003), debug info on macOS (0005), debug info types (0006) and arguments and
+  local variables (0008), are under "Inline asm, backtraces and debuggers" below. Three are for x86: the 256- and
+  512-bit `pclmulqdq` intrinsics,
   without which crc32fast (png, zip) aborted on a host with VPCLMULQDQ, and 24 more x86 intrinsics (the shifts by a
   count in a register, `rcp`, `rsqrt` and the 256-bit `min`, `max`, `cvt.ps2dq` and `vcvtps2ph`), without which
   a desktop app's tests aborted in `_mm_srl_epi32`. The latter (0002) makes upstream's 128-bit `min` and `max` return
@@ -328,8 +329,21 @@ releases need. Releases that exist now were published before the setting, so the
     with `"unpacked"` and `"packed"` (`patches/checks/lldb.sh`). Stepping past a function's closing brace can take one
     `next` more than on LLVM.
   - gdb breaks on a line, steps over and into calls, `finish`es with the returned value and walks the stack as on LLVM
-    (`patches/checks/debugger.sh`). Neither debugger shows arguments or local variables: the backend writes no
-    debuginfo for them ([#36](https://github.com/tinkworks/brrrlift/issues/36)).
+    (`patches/checks/debugger.sh`). It calls a type's method `{impl#2}::add` where LLVM's build has `Counter::add`.
+  - With patch 0008 both debuggers show a function's arguments and local variables, in their scopes, in a build with full
+    debuginfo and without optimizations. A variable has its value or none (gdb: `<optimized out>`, lldb: `<variable not
+    available>`): none before it is assigned, after it or a part of it is moved, after it is dropped, and, for a
+    number, pointer or pair kept in a register, once the code no longer needs it. LLVM's debug builds keep every
+    variable to the end of the function, so they show more, and also what is in memory before a variable is assigned
+    and after it is moved. Without a value yet: an `i128` or `u128` that isn't in memory, a `str`, slice or `dyn` that a
+    closure captured, variables an `async` block or other coroutine keeps, and all of them in an optimized build, where
+    only names and types are there. A function with scopes nested more than 2,000 deep (each `let` is one) has no
+    variables. `patches/checks/locals.sh` stops a program 63 times and steps through all of it, and fails if the backend's
+    build shows another value than LLVM's; where LLVM's has none, it prints the backend's. The code is the same as
+    without the patch. nagz's test build (`cargo test --workspace --no-run`, `debug = "full"`, not incremental, nagz at
+    `0141d80`, 1.100.1, 2 cores of a 16-core Mac in use by other builds, 2026-12-22, median of 3) takes 20.9 s, 19.8 s
+    without the patch and 27.2 s on LLVM; its objects and rlibs are 436 MB, 373 MB and 521 MB. Builds before the patch have
+    no variables at all ([#36](https://github.com/tinkworks/brrrlift/issues/36)).
   - With patch 0006 both debuggers print a static of these types as on LLVM: structs, tuple structs, generic and
     packed ones, enums (fieldless, with fields, with negative tags, niche-encoded like `Option<&T>` and
     `Option<Option<bool>>`), unions, references, raw pointers, `Box`, `&str`, slices, trait objects, function

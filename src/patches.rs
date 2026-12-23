@@ -38,6 +38,11 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     // 0002 gives the `ps` forms; and `rdtscp`, which safe_arch compiles in. `patches/checks/x86-intrinsics.rs` compares
     // every `min` and `max` with the instruction itself.
     ("0007-x86-min-max-pd-rdtscp", include_str!("../patches/0007-x86-min-max-pd-rdtscp.patch")),
+    // Arguments and local variables in debug info, in their scopes, each with a place only in the code where it surely
+    // has its value: before it is assigned, after a move or drop, and once nothing needs a value kept in a register, the
+    // debugger says there is none (#36). The backend wrote none at all. The code stays the same byte for byte.
+    // `git diff -U2`, without `index` lines. `patches/checks/locals.sh` compares gdb's and lldb's view with LLVM's.
+    ("0008-debug-locals", include_str!("../patches/0008-debug-locals.patch")),
 ];
 
 /// The first 12 hex digits of a SHA-256 of every patch's name and text, in order: what `brrrlift build` keys the
