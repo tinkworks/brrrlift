@@ -74,9 +74,9 @@ aborted, wasn't built, or ran out of time. One of rok's 11 timeouts was run with
 were not, so their answers are not known. 21 tests fail or time out on both back ends (`results.tsv`); only the status is
 compared, so they show nothing about Cranelift. There are five causes.
 
-- **A missing instruction aborts the program** ([#56](https://github.com/tinkworks/brrrlift/issues/56)). The backend
-  lacks `_mm_min_pd` and `_mm_max_pd` (`llvm.x86.sse2.min.pd`, `max.pd`), which `wide`'s `f64x2` uses with SSE2 alone,
-  so on every x86_64 host: 19 of its 211 tests abort, every time. A program of three lines that calls either aborts.
+- **A missing instruction aborts the program** ([#56](https://github.com/tinkworks/brrrlift/issues/56)). Build 5
+  lacked `_mm_min_pd` and `_mm_max_pd` (`llvm.x86.sse2.min.pd`, `max.pd`), which `wide`'s `f64x2` uses with SSE2 alone,
+  so on every x86_64 host: 19 of its 211 tests aborted, every time. Patch 0007 adds both; with it all 211 pass.
 - **`cfg(target_feature)` is only the SSE2 baseline** ([#57](https://github.com/tinkworks/brrrlift/issues/57)). Given
   rustc directly, the backend reports `fxsr`, `sse`, `sse2` and `x87`, whatever `-Ctarget-cpu` or `-Ctarget-feature`
   says (LLVM: 32 with `-Ctarget-cpu=native`). safe_arch builds with `-Ctarget-cpu=native` and puts its tests behind
@@ -124,7 +124,7 @@ together. Each repository's seconds are in its `summary.txt`.
 
 The backend compiles a trap, and the text `llvm.<name> is not yet supported.`, in place of each intrinsic it lacks, and
 the program aborts only if it gets there. In every test binary and every crate's `.rlib` of the Cranelift builds
-(`scripts/corpus.sh intrinsics`), there are three such names:
+(`scripts/corpus.sh intrinsics`), there were three such names in build 5, all added since by patch 0007:
 
 | Name | Where | Reached by a test |
 | --- | --- | --- |
