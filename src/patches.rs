@@ -32,6 +32,11 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     // lines. `patches/checks/debug-types.sh` compares gdb's and lldb's view of every kind of static with LLVM's. No line
     // that patch 0005 adds may change here: a source that has both would then fail the next build.
     ("0006-debug-types", include_str!("../patches/0006-debug-types.patch")),
+    // The rest of `min` and `max`: the 128- and 256-bit `pd` forms (`_mm_min_pd`; wide's `f64x2` calls it with SSE2
+    // alone, and 19 of its tests aborted, #56) and the scalar `ss` and `sd` forms, with x86's answer for NaN and ±0 as
+    // 0002 gives the `ps` forms; and `rdtscp`, which safe_arch compiles in. `patches/checks/x86-intrinsics.rs` compares
+    // every `min` and `max` with the instruction itself.
+    ("0007-x86-min-max-pd-rdtscp", include_str!("../patches/0007-x86-min-max-pd-rdtscp.patch")),
 ];
 
 #[cfg(test)]
@@ -131,6 +136,62 @@ mod tests {
         assert_eq!(new, 24, "the patch adds a different number of intrinsics than src/patches.rs and the README say");
         for (llvm, rust) in PATCH_0002_INTRINSICS {
             assert!(check.contains(rust), "the check never calls {rust}, which lowers to {llvm}");
+        }
+    }
+
+    /// Every LLVM intrinsic name on a line the seventh patch adds, and the `std::arch` function that lowers to it.
+    const PATCH_0007_INTRINSICS: &[(&str, &str)] = &[
+        ("llvm.x86.sse2.min.pd", "_mm_min_pd"),
+        ("llvm.x86.sse2.max.pd", "_mm_max_pd"),
+        ("llvm.x86.avx.min.pd.256", "_mm256_min_pd"),
+        ("llvm.x86.avx.max.pd.256", "_mm256_max_pd"),
+        ("llvm.x86.sse.min.ss", "_mm_min_ss"),
+        ("llvm.x86.sse.max.ss", "_mm_max_ss"),
+        ("llvm.x86.sse2.min.sd", "_mm_min_sd"),
+        ("llvm.x86.sse2.max.sd", "_mm_max_sd"),
+        ("llvm.x86.rdtscp", "__rdtscp"),
+    ];
+
+    #[test]
+    fn the_x86_intrinsics_check_calls_every_intrinsic_the_seventh_patch_adds() {
+        let patch = PATCHES.iter().find(|(name, _)| name.starts_with("0007")).unwrap().1;
+        let check = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("patches/checks/x86-intrinsics.rs")).unwrap();
+        let mut listed: Vec<&str> = PATCH_0007_INTRINSICS.iter().map(|(llvm, _)| *llvm).collect();
+        listed.sort_unstable();
+        assert_eq!(llvm_names(patch, '+'), listed, "the patch's added lines and PATCH_0007_INTRINSICS name different intrinsics");
+        assert!(llvm_names(patch, '-').is_empty(), "0007 only adds: it changes no line an earlier patch or upstream has");
+        for (llvm, rust) in PATCH_0007_INTRINSICS {
+            assert!(check.contains(rust), "the check never calls {rust}, which lowers to {llvm}");
+        }
+    }
+
+    /// A build reuses its patched source, and skips a patch only if it reverse-applies. A later patch that removes or
+    /// changes a line an earlier one adds to the same file leaves the earlier one neither applicable nor reversible, and
+    /// the next build of that source fails. Lines of a few characters (`} else {`) are too common to tell.
+    #[test]
+    fn no_patch_changes_a_line_an_earlier_patch_adds() {
+        let lines = |patch: &str, sign: char| -> Vec<(String, String)> {
+            let mut file = String::new();
+            let mut out = Vec::new();
+            for l in patch.lines() {
+                if let Some(f) = l.strip_prefix("diff --git a/") {
+                    file = f.split(' ').next().unwrap_or_default().to_owned();
+                } else if l.starts_with(sign) && !l.starts_with("+++") && !l.starts_with("---") && l[1..].trim().len() > 10 {
+                    out.push((file.clone(), l[1..].trim().to_owned()));
+                }
+            }
+            out
+        };
+        for (i, (earlier, earlier_patch)) in PATCHES.iter().enumerate() {
+            let added = lines(earlier_patch, '+');
+            for (later, later_patch) in &PATCHES[i + 1..] {
+                for (file, removed) in lines(later_patch, '-') {
+                    assert!(
+                        !added.contains(&(file.clone(), removed.clone())),
+                        "{later} removes `{removed}` in {file}, which {earlier} adds: add new lines instead"
+                    );
+                }
+            }
         }
     }
 }

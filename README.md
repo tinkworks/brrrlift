@@ -247,10 +247,10 @@ releases need. Releases that exist now were published before the setting, so the
 - On Apple silicon `scripts/check-panics.sh` compares a program that catches panics in some 30 ways with LLVM's, builds a
   `no_std` crate with `panic = "abort"` as a program, a staticlib in a C program and a library in a std program, and runs
   for each Mac backend before it is published. A panic can't start in or cross inline assembly (upstream's limit).
-- brrrlift carries six patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
+- brrrlift carries seven patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
   form Apple's linker takes, which with `panic = "abort"` name `rust_eh_personality` only where LLVM's objects do (0004).
   Three, a call's line in a backtrace (0003), debug info on macOS (0005) and debug info types (0006), are under "Inline
-  asm, backtraces and debuggers" below. Two are for x86: the 256- and 512-bit `pclmulqdq` intrinsics,
+  asm, backtraces and debuggers" below. Three are for x86: the 256- and 512-bit `pclmulqdq` intrinsics,
   without which crc32fast (png, zip) aborted on a host with VPCLMULQDQ, and 24 more x86 intrinsics (the shifts by a
   count in a register, `rcp`, `rsqrt` and the 256-bit `min`, `max`, `cvt.ps2dq` and `vcvtps2ph`), without which
   a desktop app's tests aborted in `_mm_srl_epi32`. The latter (0002) makes upstream's 128-bit `min` and `max` return
@@ -258,6 +258,14 @@ releases need. Releases that exist now were published before the setting, so the
   compares every lane of each with LLVM's, bit for bit, `min` and `max` with NaN and ±0 in both orders; `rcp` and
   `rsqrt` return the exact quotient, not the hardware's approximation, and are only held to its error bound on
   normal inputs (on a subnormal input, and for `rcp` a result too small to be normal, they differ from the hardware).
+  The third (0007) adds the rest of `min` and `max`, the 128- and 256-bit `pd` forms and the scalar `ss` and `sd` forms,
+  with the same answer for NaN and ±0, and `__rdtscp`. Without it `_mm_min_pd` and `_mm_max_pd` aborted, and with
+  them 19 of wide's tests, which use them with SSE2 alone
+  ([#56](https://github.com/tinkworks/brrrlift/issues/56)). The check compares each `min` and `max` form, the `ps`
+  ones too, with the instruction itself, run through `asm!` in the same program, on pairs of 16 special values
+  (NaNs with payloads, signaling NaNs, ±0, ±1, the infinities, subnormals, the extremes; every pair for the 256-bit and
+  scalar forms, half of them for the 128-bit packed ones) and on random bits; and
+  `__rdtscp` with the instruction's counter and IA32_TSC_AUX. The AVX-512 `min` and `max` forms are still missing.
   Other `std::arch` intrinsics may still be missing: such code aborts naming the intrinsic, and the abort takes the
   whole test binary, with every test after it. [`docs/corpus.md`](docs/corpus.md) compares every tinkworks
   repository's tests, and those of 14 widely used crates, test by test between LLVM and Cranelift: no wrong answer seen
