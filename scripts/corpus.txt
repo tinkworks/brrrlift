@@ -1,0 +1,35 @@
+# The repositories scripts/corpus.sh runs, smallest first: NAME GIT-URL COMMIT TOOLCHAIN [NEXTEST ARGS...].
+# Every public tinkworks repository with a Cargo workspace at its root, at the commit it was run at. `pin` is the
+# repository's own rust-toolchain.toml. A new toolchain line in toolchains.txt: move the commits, run again.
+lorz              https://github.com/tinkworks/lorz 1b54428d37aecce28dd198bc47171bd5402f5fbc pin
+runz              https://github.com/tinkworks/runz 3c7e94f9ac619928ec19f089ae19965d089e2829 pin
+tenz              https://github.com/tinkworks/tenz d714159c953cb8eac2b97d9306a1df74c4115032 pin
+rune-i18n-lint    https://github.com/tinkworks/rune-i18n-lint a42cf1f24ebe7ad34dcb4f5fa0df0698bd0741b2 pin
+rune-render-lint  https://github.com/tinkworks/rune-render-lint a5b5cbcf3bf428423a3868bc862af2d847abf00a pin
+rune-goldens      https://github.com/tinkworks/rune-goldens ea5c7f076b25fba3a1b0f93db3d9a9912fd58247 pin
+kae-spectra-proc  https://github.com/tinkworks/kae-spectra-proc 10c75995abcb3dd56559024acdc99023578760ce pin
+rune-a11y-lint    https://github.com/tinkworks/rune-a11y-lint 4d7101d82f278bdcc481389963e52c66b3a45746 pin
+kae-spectra-sys   https://github.com/tinkworks/kae-spectra-sys add07df424c925a8c9f45996a507ba2d25bd5b26 pin
+rune-web-build    https://github.com/tinkworks/rune-web-build 1241e586130592e2241e99aab483837f787042c2 pin
+repo-upkeep       https://github.com/tinkworks/repo-upkeep 5789ae7ec6d7e27021bb2de5d1f90fcfc4275a30 pin
+kae-spectra-host  https://github.com/tinkworks/kae-spectra-host b1e26cc5d322e01f408c5f66720a71d353582880 pin
+perf-report       https://github.com/tinkworks/perf-report d521ff5c7c2c412c9042fd2652f4b1a596e72041 pin
+tlala             https://github.com/tinkworks/tlala a7be076fedb288b796a4e6ae70da4f550e821e18 pin
+brrrlift          https://github.com/tinkworks/brrrlift 49383352796783a32946df4a1a41bcce32a02e8a pin
+lock-rules        https://github.com/tinkworks/lock-rules 3ed6093256264025a4df9f67fce22a2502692926 pin
+repo-rules        https://github.com/tinkworks/repo-rules 074bcd7a12abeabeab7db5211ea95e9baf43c721 pin
+ci-verdict        https://github.com/tinkworks/ci-verdict 61561f374973c37969b19da6d76c029b1455477a pin
+ci-setup          https://github.com/tinkworks/ci-setup 56ec38ffd04b47a3dcd88717974c3d80e1438f33 pin
+release-plan      https://github.com/tinkworks/release-plan f4ea0c3e0ff7c23858cda0ef853ef06e0091e9d0 pin
+one-unit          https://github.com/tinkworks/one-unit 6852bc8f4ae98bfef43f4d782d2504fb2d7b576b pin
+reseetz           https://github.com/tinkworks/reseetz f1cb39965680e7fe850e2a67b958bad8c7c57da3 pin
+tot               https://github.com/tinkworks/tot 24f65a0bbbae4a4cebf9e51ec67c5a6097d34cb2 pin
+pgmig             https://github.com/tinkworks/pgmig 35bf900e1eae75cafc57910e0eed3d089e199329 pin
+erk               https://github.com/tinkworks/erk 3c229206c37c660ff80e24dbdf37b9dfc764338f pin
+rust-build        https://github.com/tinkworks/rust-build 6a72b5cc6664a47b6e00a541dba5e4f0c2605f7e pin
+nagz              https://github.com/tinkworks/nagz a67b69cff719997a325bc5c1ba75a0eddb765cd3 pin
+rok               https://github.com/tinkworks/rok ceb1c324241480eb65ebe84c16766662178921be pin
+pgmem             https://github.com/tinkworks/pgmem 862b4a035af4915c8bf8de46eac57744e8b88053 pin
+mek               https://github.com/tinkworks/mek dbf4f542ac6dd13b7ebce49f26eea9140c3319d9 pin
+waaagh            https://github.com/tinkworks/waaagh 57227a18edb17efad0df44b7727c9813bd53fbc6 pin
+spectra           https://github.com/tinkworks/spectra 26da687c955c4c0b6796439262fd5a02eef7ac4b pin

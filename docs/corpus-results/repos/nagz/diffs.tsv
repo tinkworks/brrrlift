@@ -1,0 +1,2 @@
+nagz	nesting::tests::no_nesting_overflows_the_stack_and_what_is_refused_is_said	PASS	SIGABRT
+nagz::roots	a_flat_file_is_checked_however_long_it_is	PASS	TIMEOUT

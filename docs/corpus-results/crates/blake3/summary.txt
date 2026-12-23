@@ -1,0 +1,12 @@
+name	blake3
+url	https://github.com/BLAKE3-team/BLAKE3
+commit	3d2992d47ca48a023da9f20dd458d1dadc3ab895
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	-p blake3 --features pure
+llvm	49 tests: 49 passed; build 13 s, tests 1 s, target 228 MB, nextest exit 0
+clif	49 tests: 49 passed; build 13 s, tests 2 s, target 237 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

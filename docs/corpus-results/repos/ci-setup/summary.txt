@@ -1,0 +1,12 @@
+name	ci-setup
+url	https://github.com/tinkworks/ci-setup
+commit	56ec38ffd04b47a3dcd88717974c3d80e1438f33
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	237 tests: 235 passed, 2 failed; build 18 s, tests 20 s, target 198 MB, nextest exit 100
+clif	237 tests: 235 passed, 2 failed; build 17 s, tests 22 s, target 232 MB, nextest exit 100
+differences	0
+unsupported in test binaries	0

@@ -1,0 +1,12 @@
+name	repo-upkeep
+url	https://github.com/tinkworks/repo-upkeep
+commit	5789ae7ec6d7e27021bb2de5d1f90fcfc4275a30
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	68 tests: 68 passed; build 7 s, tests 1 s, target 68 MB, nextest exit 0
+clif	68 tests: 68 passed; build 7 s, tests 1 s, target 75 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

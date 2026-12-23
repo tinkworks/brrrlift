@@ -1,0 +1,23 @@
+# The second corpus: widely used crates where wrong code would show, each at a release tag, its own tests, on 1.100.1.
+# Run with CORPUS_LIST=scripts/corpus-crates.txt. NAME GIT-URL COMMIT TOOLCHAIN [NEXTEST ARGS...]; a crate
+# without a Cargo.lock gets one at run time (kept in its results as Cargo.lock.generated).
+# Floats: printing, f16 conversion.
+ryu              https://github.com/dtolnay/ryu f0b52bb194befe6fd242154f2182fafd43a819b8 1.100.1
+half             https://github.com/starkat99/half-rs 8cc891f3e4aad956eca7fa79b1f42f87ecd141ae 1.100.1
+# 128-bit numbers.
+num-bigint       https://github.com/rust-num/num-bigint 65330056d6c00def4c6cda78c87453f4c2a76913 1.100.1
+# Vectors: SSE2 and AVX2 searchers, SSE2 hash table groups, CLMUL, ChaCha20 (SSE2, AVX2), SHA-2, BLAKE3's Rust intrinsics.
+memchr           https://github.com/BurntSushi/memchr 9a179612d1a534ccd33546b9b21b44cc4ab3dfa6 1.100.1
+hashbrown        https://github.com/rust-lang/hashbrown 838464314d0fac9e797c9dc1da99e5a4c07c54ae 1.100.1
+crc32fast        https://github.com/srijs/rust-crc32fast 1cc840080a9f59b95018683890a0bf870fb64526 1.100.1
+chacha20         https://github.com/RustCrypto/stream-ciphers 6b236b758a0279f64d777797514813b2cb572c8b 1.100.1 -p chacha20
+sha2             https://github.com/RustCrypto/hashes 9efc7ca3478f4618751e7ad3391f86e774d753f1 1.100.1 -p sha2
+blake3           https://github.com/BLAKE3-team/BLAKE3 3d2992d47ca48a023da9f20dd458d1dadc3ab895 1.100.1 -p blake3 --features pure
+# Atomics, and panics caught across threads.
+crossbeam        https://github.com/crossbeam-rs/crossbeam 2920c984290229ab4e0ca0452ef09e48a82063f3 1.100.1 -p crossbeam-utils -p crossbeam-epoch
+# Larger: regex engines.
+regex-automata   https://github.com/rust-lang/regex e6ad938198e68339a593f85d228f2d44cb54718f 1.100.1 -p regex-automata
+# Vectors at the default target's SSE2 only, with no runtime detection: what most SIMD math code compiles to.
+wide             https://github.com/Lokathor/wide af1f0e869cbd7873695a5ce91ad4f136c412c108 1.100.1
+safe_arch        https://github.com/Lokathor/safe_arch d45ee8c53c38fdddee2eade0a5ddef1a3c677b4c 1.100.1
+glam             https://github.com/bitshifter/glam-rs d902673a966c181f5422b6e9b8ee3acf4f722fef 1.100.1

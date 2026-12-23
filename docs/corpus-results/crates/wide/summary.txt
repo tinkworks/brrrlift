@@ -1,0 +1,12 @@
+name	wide
+url	https://github.com/Lokathor/wide
+commit	af1f0e869cbd7873695a5ce91ad4f136c412c108
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	211 tests: 211 passed; build 45 s, tests 5 s, target 320 MB, nextest exit 0
+clif	211 tests: 192 passed, 19 killed by a signal; build 43 s, tests 9 s, target 335 MB, nextest exit 100
+differences	19: 19 differs every time
+unsupported in test binaries	2

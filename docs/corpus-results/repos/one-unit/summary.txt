@@ -1,0 +1,12 @@
+name	one-unit
+url	https://github.com/tinkworks/one-unit
+commit	6852bc8f4ae98bfef43f4d782d2504fb2d7b576b
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	262 tests: 262 passed; build 16 s, tests 64 s, target 1851 MB, nextest exit 0
+clif	262 tests: 262 passed; build 14 s, tests 67 s, target 1869 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

@@ -1,0 +1,12 @@
+name	spectra
+url	https://github.com/tinkworks/spectra
+commit	26da687c955c4c0b6796439262fd5a02eef7ac4b
+toolchain	1.99.1 (58cf8f9c35b355199727627d07ae34a4e2846d67)
+backend	rustc-1.99.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	4956 tests: 4950 passed, 1 failed, 4 skipped, 1 other; build 239 s, tests 119 s, target 8049 MB, nextest exit 100
+clif	4956 tests: 4949 passed, 2 failed, 4 skipped, 1 other; build 217 s, tests 87 s, target 11577 MB, nextest exit 100
+differences	1: 1 the same in the reruns
+unsupported in test binaries	0

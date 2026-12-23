@@ -1,0 +1,12 @@
+name	pgmem
+url	https://github.com/tinkworks/pgmem
+commit	862b4a035af4915c8bf8de46eac57744e8b88053
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	1566 tests: 1558 passed, 3 skipped, 5 timed out; build 66 s, tests 141 s, target 889 MB, nextest exit 100
+clif	1566 tests: 1558 passed, 3 skipped, 5 timed out; build 66 s, tests 130 s, target 1112 MB, nextest exit 100
+differences	0
+unsupported in test binaries	0
