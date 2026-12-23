@@ -12,6 +12,9 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
 - A new dependency needs a reason: `default-features = false`, only the features used, one version
   of every crate (`deny.toml`).
 - No `unsafe`.
+- **2026-12-22 — brrrlift is never slower than LLVM by default.** The default sends a crate to Cranelift only where
+  that pays; the fastest cold build (every crate on Cranelift, `--all-cranelift`) is a mode you ask for, and the
+  fastest rebuild after an edit is later work.
 - Unit tests live in the module. `tests/cli.rs` runs the built binary. Tests write only under
   `CARGO_TARGET_TMPDIR`.
 - A number in the README names the machine, the date and the command that reproduces it.
@@ -19,17 +22,21 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
 ## Map
 
 - `src/plan.rs`: the decisions, no I/O: reading `rustc -vV`, where a backend lives and what a release calls it,
-  the wrapper's rustc arguments, `SHA256SUMS`. Must not break: a backend is keyed by the compiler's full commit,
-  and is only ever loaded into that compiler.
+  the wrapper's rustc arguments (which crates stay on LLVM), `SHA256SUMS`. Must not break: a backend is keyed by the
+  compiler's full commit, and is only ever loaded into that compiler; which back end builds a crate is a function of
+  its rustc command line and the mode alone, and each mode has its own target directory (cargo can't tell them apart).
 - `src/main.rs`: the commands, and the `RUSTC_WRAPPER` mode (cargo runs `brrrlift <rustc> <args>`).
   Must not break: `RUSTC_BOOTSTRAP` goes to rustc only, never to cargo or build scripts.
 - `src/patches.rs`, `patches/`: what brrrlift changes in upstream's source, each until upstream has it. A patch
-  that is in the source already is skipped; one that neither applies nor is there fails the build.
+  that is in the source already is skipped; one that neither applies nor is there fails the build. The patched source
+  is keyed by the commit and the patches' hash, and only ever appears whole.
 - `patches/checks/x86-intrinsics.rs`: runs each intrinsic a patch adds or changes, built with LLVM and with the backend; `Backends` compares
   the two outputs.
-- `docs/ci-jobs.md`, `scripts/measure-job.sh`: which CI jobs gain from Cranelift, measured, and the script that measures a job
-  (`scripts/o0-only-wrapper.sh` is the experiment's wrapper).
-- `tests/cli.rs`: the binary against a fake rustc and cargo, releases from `file://`.
+- `docs/ci-jobs.md`, `scripts/measure-job.sh`: which CI jobs and modes gain from Cranelift, measured, and the script
+  that measures a job (`scripts/o0-only-wrapper.sh` is the mixed experiment's wrapper).
+- `tests/cli.rs`: the binary against a fake rustc and cargo, releases from `file://`; real cargo for switching modes.
+- `tests/mixed-backends/`: a workspace whose LLVM and Cranelift crates call each other; Backends runs it against the
+  real backend (`the_two_back_ends_fit_together_in_one_program`).
 - `toolchains.txt`: the stable toolchains with a published backend.
 - `.github/workflows/backends.yml`: builds and publishes them per host.
 

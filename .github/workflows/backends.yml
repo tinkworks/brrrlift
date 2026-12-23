@@ -85,6 +85,13 @@ jobs:
           cargo new -q --lib --vcs none "$RUNNER_TEMP/smoke"
           cd "$RUNNER_TEMP/smoke"
           "$brrrlift" cargo --toolchain "$TOOLCHAIN" test
+      # Crates of the two back ends in one program (tests/mixed-backends): every build prints what LLVM's prints, LTO
+      # included. Linux only: the macOS backend can't unwind, and the check reads ELF notes.
+      - name: LLVM and Cranelift crates fit together
+        if: runner.os == 'Linux'
+        env:
+          BRRRLIFT_TOOLCHAIN: ${{ matrix.toolchain }}
+        run: cargo test --locked --test cli -- --ignored --exact unix::the_two_back_ends_fit_together_in_one_program
       # Every lane of each intrinsic patches/0002 adds or changes is bit-identical on the backend and on LLVM, `min` and
       # `max` with NaN and +-0 included; `rcp` and `rsqrt` are held to their error bound on normal inputs instead
       # (x86_64 hosts only).

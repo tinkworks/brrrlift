@@ -63,7 +63,7 @@ enum Cmd {
         #[arg(long)]
         tag: Option<String>,
     },
-    /// Prints the environment that makes cargo build with the backend, as `NAME=value` lines.
+    /// Prints the environment that makes cargo build as `brrrlift cargo` does, as `NAME=value` lines: by default none.
     Env {
         #[arg(long)]
         toolchain: Option<String>,
@@ -73,7 +73,8 @@ enum Cmd {
         #[command(flatten)]
         setting: Setting,
     },
-    /// Runs cargo with the backend, in its own target directory (`target/brrrlift` unless one is set).
+    /// Runs cargo: by default as it is, every crate on LLVM; with --all-cranelift on the backend, in its own target
+    /// directory (`target/brrrlift` unless one is set).
     Cargo {
         #[arg(long)]
         toolchain: Option<String>,
@@ -91,16 +92,16 @@ enum Cmd {
 /// Which crates go to Cranelift.
 #[derive(clap::Args)]
 struct Setting {
-    /// Every crate on Cranelift: the fastest cold build, for builds whose tests are short or run elsewhere (output in
-    /// target/brrrlift). Without it, a crate goes to Cranelift only where that pays: one the profile optimizes
-    /// (opt-level 1, 2, 3, s or z) stays on LLVM, as does one that LTO reads (output in target/brrrlift-mixed).
+    /// Every crate on Cranelift, except one whose bitcode LTO reads: the fastest cold build, for builds whose tests are
+    /// short or run elsewhere (output in target/brrrlift). Without it, every crate stays on LLVM: no project measured
+    /// built and tested faster on Cranelift for sure (docs/ci-jobs.md).
     #[arg(long, env = "BRRRLIFT_ALL_CRANELIFT", value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::SetTrue)]
     all_cranelift: bool,
 }
 
 impl Setting {
     fn get(&self) -> plan::Mode {
-        if self.all_cranelift { plan::Mode::AllCranelift } else { plan::Mode::Mixed }
+        if self.all_cranelift { plan::Mode::AllCranelift } else { plan::Mode::Llvm }
     }
 }
 
@@ -145,13 +146,13 @@ fn run(cli: Cli) -> Result<(), Fail> {
             Ok(())
         }
         Cmd::Env { toolchain, tag, setting } => {
-            for (name, value) in with_setting(cargo_env(toolchain.as_deref(), tag.as_deref())?, setting.get()) {
+            for (name, value) in mode_env(toolchain.as_deref(), tag.as_deref(), setting.get())? {
                 println!("{name}={}", value.to_string_lossy());
             }
             Ok(())
         }
         Cmd::Cargo { toolchain, tag, setting, args } => {
-            let vars = with_setting(cargo_env(toolchain.as_deref(), tag.as_deref())?, setting.get());
+            let vars = mode_env(toolchain.as_deref(), tag.as_deref(), setting.get())?;
             claim_target_dir(&vars, &args, setting.get())?;
             let status = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
                 .args(&args)
@@ -207,24 +208,30 @@ fn wrap_args(args: &[OsString], backend: &Path) -> Result<Vec<OsString>, String>
     Ok(plan::wrap_args(args, backend, mode, |path| fs::read_to_string(path).ok()))
 }
 
-/// `cargo_env`'s variables for the mode: the wrapper is told it, and a target directory brrrlift picks is the mode's
-/// own (`plan::Mode::target_dir`).
-fn with_setting(mut vars: Vec<(&'static str, OsString)>, mode: plan::Mode) -> Vec<(&'static str, OsString)> {
-    for (name, value) in &mut vars {
-        if *name == "CARGO_TARGET_DIR" {
-            *value = mode.target_dir().into();
-        }
+/// What says on stderr that the default left every crate on LLVM, and why.
+const ON_LLVM: &str = "brrrlift: every crate on LLVM, as plain cargo builds it: no project measured built and tested faster \
+                       on Cranelift for sure, and one took up to 84% longer (docs/ci-jobs.md). --all-cranelift for the fastest \
+                       cold build";
+
+/// The environment `brrrlift cargo` runs cargo with in `mode`. By default only the toolchain: cargo builds as it
+/// does without brrrlift, in its own target directory, and needs no backend; this says so on stderr. With
+/// `--all-cranelift`, `cargo_env`'s, and the mode for the wrapper.
+fn mode_env(toolchain: Option<&str>, tag: Option<&str>, mode: plan::Mode) -> Result<Vec<(&'static str, OsString)>, Fail> {
+    if mode == plan::Mode::Llvm {
+        eprintln!("{ON_LLVM}");
+        return Ok(toolchain.map(|t| ("RUSTUP_TOOLCHAIN", t.into())).into_iter().collect());
     }
-    vars.push(("BRRRLIFT_ALL_CRANELIFT", mode.flag().into()));
-    vars
+    let mut vars = cargo_env(toolchain, tag)?;
+    vars.push(("BRRRLIFT_ALL_CRANELIFT", "1".into()));
+    Ok(vars)
 }
 
 /// The name of the file in a target directory that says which mode built it.
 const MODE_FILE: &str = "brrrlift-mode";
 
 /// Marks the target directory cargo will use with the mode, or fails if another mode built there: cargo would take
-/// that build's crates as up to date. brrrlift's own directories differ by mode already; this catches a
-/// `CARGO_TARGET_DIR` or `--target-dir` of your own used with both.
+/// that build's crates as up to date. By default that is a `CARGO_TARGET_DIR` or `--target-dir` of your own (cargo's
+/// own `target` is left alone); with `--all-cranelift`, also brrrlift's `target/brrrlift`.
 fn claim_target_dir(vars: &[(&'static str, OsString)], args: &[OsString], mode: plan::Mode) -> Result<(), Fail> {
     let flag = args.iter().enumerate().find_map(|(i, a)| {
         if a == "--" {
