@@ -161,7 +161,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs b/compi
 new file mode 100644
 --- /dev/null
 +++ b/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs
-@@ -0,0 +1,1531 @@
+@@ -0,0 +1,1533 @@
 +//! Debuginfo for arguments and local variables: `DW_TAG_formal_parameter` and `DW_TAG_variable` in
 +//! their lexical scopes, with full debuginfo only, as from the LLVM backend.
 +//!
@@ -220,10 +220,12 @@ new file mode 100644
 +const NO_POINT: u32 = u32::MAX;
 +const NO_BLOCK: u32 = u32::MAX;
 +
-+/// What one function may cost: steps through blocks and points for variables that hold several values, and
-+/// steps through code for all of them. Past it a variable has no place. Only generated functions with
-+/// thousands of variables get there.
-+const WORK_LIMIT: usize = 2_000_000;
++/// What one function may cost: steps through blocks and points for variables that hold several values.
++/// Past it a variable has no place. Only generated functions with thousands of variables get there.
++const WORK_LIMIT: usize = 20_000_000;
++
++/// The same for pieces of code in which a variable has its value, of all variables of a function.
++const PIECES_LIMIT: usize = 2_000_000;
 +
 +/// How deep scopes may be nested: each `let` is one in the scope before it, and gimli writes them by
 +/// recursion. A function with deeper ones has no variables, as one without full debuginfo.
@@ -1305,7 +1307,7 @@ new file mode 100644
 +    }
 +
 +    /// The code before whose instructions the variable has its value.
-+    fn code_of(&self, span: &Span, work: &mut usize) -> Vec<Code> {
++    fn code_of(&self, span: &Span, pieces: &mut usize) -> Vec<Code> {
 +        let mut found = vec![];
 +        let mut index = self.code.partition_point(|code| code.point < span.from);
 +        let uncut = if span.cut { span.to - 1 } else { span.to };
@@ -1314,7 +1316,7 @@ new file mode 100644
 +            let next = self.unbroken[index].min(to);
 +            found.push(Code { end: self.code[next - 1].end, ..self.code[index] });
 +            index = next;
-+            *work += 1;
++            *pieces += 1;
 +        }
 +        if span.cut {
 +            // A caller's frame is looked up at the byte before the return address. The call's own
@@ -1440,7 +1442,7 @@ new file mode 100644
 +        let base = address_for_func(func_id);
 +        let compiled = if self.placed { Compiled::new(isa, compiled, &self, gap) } else { None };
 +        let mut live_values = FxHashMap::default();
-+        let mut work = 0;
++        let mut pieces = 0;
 +        let mut entries: IndexVec<SourceScope, Option<UnitEntryId>> =
 +            IndexVec::from_elem(None, &self.scope_parents);
 +        let mut order: Vec<&Variable> = self.variables.iter().collect();
@@ -1494,10 +1496,10 @@ new file mode 100644
 +
 +            let mut found = vec![];
 +            if let Some(compiled) = &compiled
-+                && work < WORK_LIMIT
++                && pieces < PIECES_LIMIT
 +            {
 +                for span in &var.spans {
-+                    var.find(isa, compiled, span, &mut live_values, &mut work, &mut found);
++                    var.find(isa, compiled, span, &mut live_values, &mut pieces, &mut found);
 +                }
 +            }
 +            let tag = match var.argument {
@@ -1567,7 +1569,7 @@ new file mode 100644
 +        compiled: &Compiled<'_>,
 +        span: &'a Span,
 +        live_values: &mut FxHashMap<u32, Vec<LiveValue>>,
-+        work: &mut usize,
++        pieces: &mut usize,
 +        found: &mut Vec<Found<'a>>,
 +    ) {
 +        if matches!(self.place, Place::Unknown) || span.held.contains(&Held::Unknown) {
@@ -1575,7 +1577,7 @@ new file mode 100644
 +        }
 +        // The code, and there where each of the labeled values is.
 +        let mut parts: Vec<(Code, SmallVec<[Option<ValueAt>; 2]>)> =
-+            compiled.code_of(span, work).into_iter().map(|code| (code, smallvec![])).collect();
++            compiled.code_of(span, pieces).into_iter().map(|code| (code, smallvec![])).collect();
 +        for held in &span.held {
 +            let &Held::Labeled(value) = held else {
 +                parts.iter_mut().for_each(|(_, at)| at.push(None));
@@ -1606,7 +1608,7 @@ new file mode 100644
 +                        at.push(Some(value.at));
 +                        next.push((Code { start, end, ..code }, at));
 +                    }
-+                    *work += 1;
++                    *pieces += 1;
 +                }
 +            }
 +            parts = next;

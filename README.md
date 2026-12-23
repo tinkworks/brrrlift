@@ -307,15 +307,17 @@ releases need. Releases that exist now were published before the setting, so the
     (`patches/checks/debugger.sh`).
   - With patch 0008 both debuggers show a function's arguments and local variables, in their scopes, in a build with full
     debuginfo and without optimizations. A variable has its value or none (gdb: `<optimized out>`, lldb: `<variable not
-    available>`): none before it is assigned, after it is moved or dropped, and, for a number, pointer or pair kept in
-    a register, once the code no longer needs it. LLVM's debug builds keep every variable to the end of the function, so
-    they show more, and also what is in memory before a variable is assigned and after it is moved. Without a value
-    yet: an `i128` or `u128` that isn't in memory, variables an `async` block or other coroutine keeps, and all of them
-    in an optimized build, where only names and types are there. `patches/checks/locals.sh` stops a program 49 times
-    and steps through all of it, and fails if a value isn't one LLVM's build shows there. The code is the same as without
-    the patch. nagz's test build (`cargo test --workspace --no-run`, `debug = "full"`, not incremental, nagz at
-    `0141d80`, 1.100.1, 2 cores of a 16-core Mac in use by other builds, 2026-12-22, median of 3) takes 22.3 s, 22.2 s
-    without the patch and 29.9 s on LLVM; its objects and rlibs are 452 MB, 373 MB and 521 MB. Builds before the patch have
+    available>`): none before it is assigned, after it or a part of it is moved, after it is dropped, and, for a
+    number, pointer or pair kept in a register, once the code no longer needs it. LLVM's debug builds keep every
+    variable to the end of the function, so they show more, and also what is in memory before a variable is assigned
+    and after it is moved. Without a value yet: an `i128` or `u128` that isn't in memory, a `str`, slice or `dyn` that a
+    closure captured, variables an `async` block or other coroutine keeps, and all of them in an optimized build, where
+    only names and types are there. A function with scopes nested more than 2,000 deep (each `let` is one) has no
+    variables. `patches/checks/locals.sh` stops a program 63 times and steps through all of it, and fails if the backend's
+    build shows another value than LLVM's; where LLVM's has none, it prints the backend's. The code is the same as
+    without the patch. nagz's test build (`cargo test --workspace --no-run`, `debug = "full"`, not incremental, nagz at
+    `0141d80`, 1.100.1, 2 cores of a 16-core Mac in use by other builds, 2026-12-22, median of 3) takes 20.9 s, 19.8 s
+    without the patch and 27.2 s on LLVM; its objects and rlibs are 436 MB, 373 MB and 521 MB. Builds before the patch have
     no variables at all ([#36](https://github.com/tinkworks/brrrlift/issues/36)).
   - With patch 0006 both debuggers print a static of these types as on LLVM: structs, tuple structs, generic and
     packed ones, enums (fieldless, with fields, with negative tags, niche-encoded like `Option<&T>` and

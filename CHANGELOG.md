@@ -33,6 +33,9 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
   ([#49](https://github.com/tinkworks/brrrlift/issues/49)). With `debug = 1` a program now has no types and no
   statics in its debug info, as on LLVM. It needs build `-11` or later, or one built with this version, and a clean
   target folder as above.
+- gdb and lldb show arguments and local variables in an unoptimized program with full debuginfo built with the backend
+  ([#36](https://github.com/tinkworks/brrrlift/issues/36)): the value, or that there is none. It needs a build that has
+  patch 0008, or one built with this version, and a clean target folder as above.
 
 ## [0.1.0] - 2026-12-21
 
