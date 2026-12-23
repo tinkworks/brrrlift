@@ -702,6 +702,30 @@ mod unix {
         assert!(!ws.join("mine").exists());
     }
 
+    /// `brrrlift env` printed outside a workspace can't know of a configured build directory. It sets none, so that no
+    /// build script waits for the build it is part of, and says so; one in the environment it does know.
+    #[test]
+    fn env_outside_a_workspace_sets_no_build_directory_and_says_so() {
+        let w = World::new("env_outside", "1.99.1");
+        let bytes = b"not really a backend";
+        w.release(bytes, &sha256(bytes));
+        assert!(w.run(&["install"]).status.success());
+        // The fake cargo's `metadata` fails, as the real one's does without a workspace.
+        let env = |build: Option<&str>| {
+            let mut c = w.command(&["env", "--all-cranelift"], &std::env::var("PATH").unwrap());
+            c.env_remove("CARGO_BUILD_BUILD_DIR").envs(build.map(|b| ("CARGO_BUILD_BUILD_DIR", b)));
+            let out = c.output().unwrap();
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            (text(&out.stdout), text(&out.stderr))
+        };
+        let (out, err) = env(None);
+        assert!(!out.contains("CARGO_BUILD_BUILD_DIR"), "{out}");
+        assert!(err.contains("no workspace here"), "{err}");
+        let (out, err) = env(Some("shared"));
+        assert!(out.contains("CARGO_BUILD_BUILD_DIR=target/brrrlift\n"), "{out}");
+        assert!(!err.contains("no workspace here"), "{err}");
+    }
+
     /// Crates of the two back ends in one program: generics, inlining, statics, thread-locals, `i128`, SIMD vectors
     /// and `Vec` by value, panics caught across the border, proc macros and build scripts of each kind, and LTO. Each
     /// build must print what LLVM's prints: `--all-cranelift`, and a mixed build, where an inner wrapper takes the

@@ -642,6 +642,14 @@ fn build_dir(args: &[OsString], toolchain: Option<&str>, target: OsString) -> Re
     let build = match cargo_dirs(args, toolchain, Some(&target), None) {
         Some((dir, Some(build))) if build != dir => build,
         Some(_) => return Ok(None),
+        // `brrrlift env` outside a workspace: the build may be in any, so only a build directory set here is known.
+        None if args.is_empty() && env::var_os("CARGO_BUILD_BUILD_DIR").is_none() => {
+            eprintln!(
+                "brrrlift: no workspace here, so a build directory in the config of the one you build (build.build-dir) isn't \
+                 seen, and both modes would share it: run `brrrlift env` in the workspace"
+            );
+            return Ok(None);
+        }
         // cargo can't say: never share one.
         None => return Ok(Some(target)),
     };
