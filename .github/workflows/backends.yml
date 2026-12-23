@@ -120,8 +120,8 @@ jobs:
       # form of `split-debuginfo` (patches/checks/backtrace.sh).
       - name: Backtraces match LLVM
         run: patches/checks/backtrace.sh "$TOOLCHAIN" "$(target/release/brrrlift path --toolchain "$TOOLCHAIN")" "$RUNNER_TEMP/backtrace"
-      # gdb breaks on a line, steps and walks the stack as on LLVM, and still shows no locals or arguments on the
-      # backend (patches/checks/debugger.sh; x86_64 Linux only, a few seconds).
+      # gdb breaks on a line, steps and walks the stack as on LLVM (patches/checks/debugger.sh; x86_64 Linux only, a few
+      # seconds).
       - name: gdb on the backend
         if: runner.os == 'Linux' && runner.arch == 'X64'
         run: |
@@ -144,6 +144,11 @@ jobs:
             compgen -c llvm-dwarfdump | grep -q . || { sudo apt-get update -q && sudo apt-get install -y -q llvm; }
           fi
           patches/checks/debug-types.sh "$TOOLCHAIN" "$(target/release/brrrlift path --toolchain "$TOOLCHAIN")" "$RUNNER_TEMP/types"
+      # Each argument and local variable (patches/0008) shows LLVM's value or that it has none, never another one, at each
+      # stop and step by step through a program, in gdb on x86_64 Linux and in lldb on macOS (patches/checks/locals.sh).
+      - name: Arguments and locals match LLVM
+        if: (runner.os == 'Linux' && runner.arch == 'X64') || runner.os == 'macOS'
+        run: patches/checks/locals.sh "$TOOLCHAIN" "$(target/release/brrrlift path --toolchain "$TOOLCHAIN")" "$RUNNER_TEMP/locals"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: backend-${{ matrix.toolchain }}-${{ env.HOST }}

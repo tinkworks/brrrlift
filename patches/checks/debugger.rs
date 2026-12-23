@@ -1,5 +1,5 @@
 // What debugger.sh drives gdb through: a breakpoint on the line ending in `// break`, then the call stack, stepping
-// over and into a closure, `finish` with its return value, and the locals of `main`.
+// over and into a closure, and `finish` with its return value.
 #![allow(clippy::all)]
 #[derive(Debug)]
 struct Point {

@@ -13,32 +13,13 @@ toolchain=$1
 backend=$2
 work=$3
 here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=patches/checks/limited.sh
+source "$here/limited.sh"
 xcrun --find lldb >/dev/null || { echo "::error::lldb is not installed"; exit 1; }
 
 mkdir -p "$work"
 cp "$here/debugger.rs" "$here/lldb-statics.rs" "$work/"
 cd "$work"
-
-# macOS has no `timeout`. After <seconds> this stops the command and every process under it, and exits 124: lldb's
-# debugserver and the program would go on without lldb.
-limited() { # <seconds> <command...>
-  perl -e '
-    my $limit = shift;
-    my $child = fork // die "fork: $!\n";
-    if (!$child) { exec @ARGV or die "$ARGV[0]: $!\n" }
-    $SIG{ALRM} = sub {
-      my %under;
-      for (`ps -axo pid=,ppid=`) { my ($pid, $parent) = split; push @{$under{$parent}}, $pid }
-      my @all = ($child);
-      for (my $i = 0; $i < @all; $i++) { push @all, @{$under{$all[$i]} // []} }
-      kill "KILL", @all;
-      exit 124;
-    };
-    alarm $limit;
-    waitpid $child, 0;
-    exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
-  ' "$@"
-}
 
 session() { # <program> <source> <lldb commands...>
   local program=$1 source=$2 line command code=0
