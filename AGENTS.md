@@ -25,9 +25,11 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
 - `src/plan.rs`: the decisions, no I/O: reading `rustc -vV`, where a backend lives and what a release calls it,
   the wrapper's rustc arguments (which crates stay on LLVM), `SHA256SUMS`. Must not break: a backend is keyed by the
   compiler's full commit, and is only ever loaded into that compiler; which back end builds a crate is a function of
-  its rustc command line and the mode alone, and each mode has its own target and build directory (cargo can't tell them apart).
+  its rustc command line and the mode alone, and each mode has its own target and build directory.
 - `src/main.rs`: the commands, and the `RUSTC_WRAPPER` mode (cargo runs `brrrlift <rustc> <args>`).
-  Must not break: `RUSTC_BOOTSTRAP` goes to rustc only, never to cargo or build scripts.
+  Must not break: `RUSTC_BOOTSTRAP` goes to rustc only, never to cargo or build scripts; and another backend compiles
+  every crate again: cargo knows the backend only by the line the wrapper adds to `rustc -vV` (`version`). Old
+  backends' crates are never removed, only said: cargo holds no lock while tests run.
 - `src/limits.rs`: what memory a build may use: the limits of the process's cgroup (v2 and v1, every parent) and the
   machine, and the budget. Must not break: a limit that can't be read is said, and one whose use can't be read
   leaves no room.

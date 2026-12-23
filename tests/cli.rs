@@ -361,7 +361,7 @@ mod unix {
         assert!(text(&out.stderr).contains("mine holds a build in mode llvm, not all-cranelift"), "{}", text(&out.stderr));
         assert!(text(&out.stdout).is_empty(), "cargo never ran: {}", text(&out.stdout));
         assert_eq!(cargo(&["cargo", "build"], Some("mine")).status.code(), Some(3), "the same mode again is fine");
-        // The other way round: LLVM would take Cranelift's crates as up to date.
+        // The other way round.
         assert_eq!(cargo(&["cargo", "--all-cranelift", "build"], Some("clif")).status.code(), Some(3));
         let out = cargo(&["cargo", "build"], Some("clif"));
         assert_eq!(out.status.code(), Some(1));
@@ -559,6 +559,47 @@ mod unix {
     }
 
     #[test]
+    fn as_rustc_wrapper_it_names_the_backend_in_rustcs_version() {
+        let w = World::new("wrapper_version", "1.99.1");
+        fs::write(w.dir.join("lib.so"), "a backend").unwrap();
+        let ask = |all: &str, backend: &str, args: &[&str]| {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_brrrlift"));
+            c.args(args).current_dir(&w.dir).env("BRRRLIFT_BACKEND", backend).env("BRRRLIFT_ALL_CRANELIFT", all);
+            c.env_remove("BRRRLIFT_INNER_WRAPPER").output().unwrap()
+        };
+        let plain = text(&Command::new(w.dir.join("rustc")).arg("-vV").output().unwrap().stdout);
+        let named = format!("{plain}brrrlift-backend: {}\n", sha256(b"a backend"));
+        assert_eq!(text(&ask("1", "lib.so", &["./rustc", "-vV"]).stdout), named);
+        // As `cargo clippy` asks, through clippy-driver.
+        script(&w.dir.join("driver"), "#!/bin/sh\nexec \"$@\"\n");
+        assert_eq!(text(&ask("1", "lib.so", &["./driver", "./rustc", "-vV"]).stdout), named);
+        assert_eq!(text(&ask("0", "", &["./rustc", "-vV"]).stdout), plain, "LLVM's is rustc's own");
+        // Without a backend to read cargo must not go on as if nothing changed.
+        let out = ask("1", "gone.so", &["./rustc", "-vV"]);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(text(&out.stderr).contains("can't read the backend gone.so"), "{}", text(&out.stderr));
+        // rustc's own failure comes back.
+        script(&w.dir.join("rustc"), "#!/bin/sh\nexit 7\n");
+        assert_eq!(ask("1", "lib.so", &["./rustc", "-vV"]).status.code(), Some(7));
+    }
+
+    /// A nightly cargo keeps a crate's file names from one nightly to the next unless told, and with them rustc's
+    /// incremental files, which a new backend at the old path would reuse.
+    #[test]
+    fn a_nightly_cargo_is_told_to_keep_backends_apart() {
+        for (release, apart) in [("1.99.1", false), ("1.103.0-nightly", true)] {
+            let w = World::new(&format!("apart_{apart}"), release);
+            let dir = w.dir.join("home").join(format!("{release}-{}", &COMMIT[..9])).join(HOST);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("librustc_codegen_cranelift.so"), "a backend").unwrap();
+            let env = text(&w.run(&["env", "--all-cranelift"]).stdout);
+            assert!(env.contains("CARGO_CACHE_RUSTC_INFO=0\n"), "{env}");
+            assert_eq!(env.contains("CARGO_UNSTABLE_SEPARATE_NIGHTLIES=true\n"), apart, "{env}");
+            assert!(!text(&w.run(&["env"]).stdout).contains("CARGO_CACHE_RUSTC_INFO"), "the default is plain cargo's");
+        }
+    }
+
+    #[test]
     fn as_rustc_wrapper_it_adds_the_backend_and_bootstrap() {
         let w = World::new("wrapper", "1.99.1");
         let out = Command::new(env!("CARGO_BIN_EXE_brrrlift"))
@@ -630,15 +671,24 @@ mod unix {
             Self { dir, ws }
         }
 
+        /// Puts another file in the place of the backend, as `brrrlift build` does.
+        fn replace_backend(&self, bytes: &str) {
+            let name = format!("librustc_codegen_cranelift.{}", if cfg!(target_os = "macos") { "dylib" } else { "so" });
+            fs::write(self.dir.join("home").join(real_rustc_dir(&self.ws)).join(name), bytes).unwrap();
+        }
+
         /// The default builds in cargo's configured directory (here `llvm`), `--all-cranelift` in `ws/target/brrrlift`.
         fn run(&self, args: &[&str]) -> Output {
-            clean_command(env!("CARGO_BIN_EXE_brrrlift"), args, &self.ws)
-                .env("BRRRLIFT_HOME", self.dir.join("home"))
+            self.command(args).output().unwrap()
+        }
+
+        fn command(&self, args: &[&str]) -> Command {
+            let mut c = clean_command(env!("CARGO_BIN_EXE_brrrlift"), args, &self.ws);
+            c.env("BRRRLIFT_HOME", self.dir.join("home"))
                 .env("RUSTC_WRAPPER", self.dir.join("log-and-drop"))
                 .env("CARGO_BUILD_TARGET_DIR", self.dir.join("llvm"))
-                .env("LOG", self.dir.join("log"))
-                .output()
-                .unwrap()
+                .env("LOG", self.dir.join("log"));
+            c
         }
 
         /// Which crates rustc compiled, and on which back end, sorted.
@@ -653,7 +703,7 @@ mod unix {
         }
     }
 
-    /// cargo doesn't know which back end built a crate: switching the mode must never reuse the other one's.
+    /// Switching the mode must never reuse the other one's crates, nor compile its own again.
     #[test]
     fn switching_the_mode_rebuilds_what_it_must() {
         let s = Switch::new(mixed_workspace("switching"));
@@ -668,6 +718,125 @@ mod unix {
         // again; the proc macros and `opt`'s build script are not.
         let o2 = s.build(&["--all-cranelift", "--config", "profile.dev.package.plain.opt-level=2"]);
         assert_eq!(o2, ["build_script_build cranelift", "opt cranelift", "plain cranelift", "run_o0 cranelift", "run_o2 cranelift"]);
+    }
+
+    /// cargo can't see the backend: brrrlift must make it build again what another one compiled, and only then.
+    #[test]
+    fn another_backend_compiles_every_crate_again() {
+        let s = Switch::new(small_workspace("new_backend"));
+        let clif = || s.build(&["--all-cranelift"]);
+        let every = ["root cranelift"];
+        assert_eq!(clif(), every);
+        assert_eq!(clif(), [""; 0], "the same backend: fresh");
+        // At the same path, as a rebuild with `brrrlift build` is.
+        s.replace_backend("rebuilt");
+        assert_eq!(clif(), every);
+        assert_eq!(clif(), [""; 0]);
+        // The bytes count, not when they were written: a CI job installs the same backend anew beside its cached target.
+        s.replace_backend("rebuilt");
+        assert_eq!(clif(), [""; 0]);
+        // At a path of its own, as `brrrlift install` puts a release's.
+        let old = PathBuf::from(text(&s.run(&["path"]).stdout).trim());
+        let release = real_rustc_dir(&s.ws).display().to_string();
+        let tag = format!("rustc-{}", release.split('-').next().unwrap());
+        let new = old.parent().unwrap().join(&tag).join(old.file_name().unwrap());
+        fs::create_dir_all(new.parent().unwrap()).unwrap();
+        fs::write(&new, "installed").unwrap();
+        assert_eq!(clif(), every);
+        assert_eq!(clif(), [""; 0]);
+        // The default loads no backend: nothing about one reaches its build.
+        assert_eq!(s.build(&[]), ["root llvm"]);
+        fs::write(&new, "installed again").unwrap();
+        assert_eq!(s.build(&[]), [""; 0]);
+    }
+
+    /// cargo gives its locks up before it runs the tests, so nothing tells brrrlift that the programs of an older backend
+    /// are in use: a new one must leave them.
+    #[test]
+    fn new_backends_remove_nothing_under_running_tests() {
+        use std::io::{BufRead, BufReader, Read};
+
+        let s = Switch::new(small_workspace("running_tests"));
+        fs::create_dir_all(s.ws.join("tests")).unwrap();
+        // The first program says that it runs, and runs until its stdin is closed; the second starts after it.
+        let waits = "#[test]\nfn waits() {\n    println!(\"a runs\");\n    std::io::stdin().read_line(&mut String::new()).unwrap();\n}\n";
+        fs::write(s.ws.join("tests/a.rs"), waits).unwrap();
+        fs::write(s.ws.join("tests/b.rs"), "#[test]\nfn runs() {}\n").unwrap();
+        let mut tests = s
+            .command(&["cargo", "--all-cranelift", "test", "--quiet", "--tests", "--", "--nocapture"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(tests.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("a runs") {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0, "it ended first: {}", text(&tests.wait_with_output().unwrap().stderr));
+        }
+        let checks = ["2", "3", "4", "5"].map(|backend| {
+            s.replace_backend(backend);
+            s.run(&["cargo", "--all-cranelift", "check", "--quiet"])
+        });
+        drop(tests.stdin.take());
+        out.read_to_string(&mut line).unwrap();
+        let ended = tests.wait_with_output().unwrap();
+        assert!(ended.status.success(), "{line}{}", text(&ended.stderr));
+        for (n, out) in (2..).zip(checks) {
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            assert!(text(&out.stderr).contains(&format!("may hold the crates of {n} backends")), "{}", text(&out.stderr));
+        }
+        // Every backend's are there still, and nothing is said about one that built here before.
+        s.replace_backend("2");
+        let out = s.run(&["cargo", "--all-cranelift", "check"]);
+        let err = text(&out.stderr);
+        assert!(out.status.success() && !err.contains("Checking") && !err.contains("brrrlift:"), "{err}");
+        // What it says to run does remove them, and the count starts again.
+        assert!(s.run(&["cargo", "--all-cranelift", "clean", "--quiet"]).status.success());
+        assert!(!s.ws.join("target/brrrlift").exists());
+        let err = text(&s.run(&["cargo", "--all-cranelift", "check", "--quiet"]).stderr);
+        assert!(!err.contains("may hold"), "{err}");
+    }
+
+    #[test]
+    fn old_backends_in_a_directory_of_your_own_are_said_with_the_command_that_removes_them() {
+        let s = Switch::new(small_workspace("own_directory"));
+        let check = || s.run(&["cargo", "--all-cranelift", "check", "--quiet", "--target-dir", "mine"]);
+        assert!(!text(&check().stderr).contains("brrrlift:"), "a first backend has nothing to say");
+        s.replace_backend("2");
+        let err = text(&check().stderr);
+        assert!(err.contains("mine may hold the crates of 2 backends: `brrrlift cargo --all-cranelift clean --target-dir mine`"), "{err}");
+        assert!(s.run(&["cargo", "--all-cranelift", "clean", "--quiet", "--target-dir", "mine"]).status.success());
+        assert!(!s.ws.join("mine").exists());
+        // A list that can't be read is said, and the build goes on.
+        fs::create_dir_all(s.ws.join("mine/brrrlift-backends")).unwrap();
+        let out = check();
+        assert!(out.status.success() && text(&out.stderr).contains("can't note the backend in mine"), "{}", text(&out.stderr));
+    }
+
+    /// The same through `brrrlift env`, whose output is often kept: the file that is there when cargo runs counts.
+    #[test]
+    fn another_backend_compiles_every_crate_again_with_an_env_printed_before() {
+        let s = Switch::new(small_workspace("new_backend_env"));
+        let env = text(&s.run(&["env", "--all-cranelift"]).stdout);
+        let build = || {
+            let log = s.dir.join("log");
+            let _ = fs::remove_file(&log);
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+            let out = clean_command(&cargo, &["build", "--quiet"], &s.ws)
+                .envs(env.lines().filter_map(|l| l.split_once('=')))
+                .env("LOG", &log)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            fs::read_to_string(&log).unwrap_or_default()
+        };
+        assert_eq!(build(), "root cranelift\n");
+        assert_eq!(build(), "");
+        s.replace_backend("rebuilt");
+        assert_eq!(build(), "root cranelift\n");
+        assert_eq!(build(), "");
     }
 
     /// With one build directory in cargo's config, the compiled crates of both modes would be in it.

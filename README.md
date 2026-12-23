@@ -167,14 +167,29 @@ crate whose bitcode LTO reads (`-C lto`, `-C linker-plugin-lto`, or no `-C embed
 stays on LLVM, as Cranelift writes none, so an LTO profile builds. A `RUSTC_WRAPPER` you already had (sccache) still
 runs, inside it; rustc may then run outside brrrlift's process tree, so its peak isn't recorded and each crate keeps
 the 0.5 GiB estimate. Your `RUSTFLAGS` and `.cargo/config.toml` rustflags are untouched. Output goes to `target/brrrlift`
-unless `CARGO_TARGET_DIR` is set, so switching between LLVM and Cranelift never rebuilds the other: cargo can't tell
-which back end built a crate. A build directory that cargo's config names (`build.build-dir`) isn't used with
+unless `CARGO_TARGET_DIR` is set, so switching between LLVM and Cranelift never rebuilds the other. A build
+directory that cargo's config names (`build.build-dir`) isn't used with
 `--all-cranelift`, because the LLVM build's crates are there; `brrrlift env` sees one in a workspace's config only when
 run in that workspace, and says so where there is none. A target directory you name (`CARGO_TARGET_DIR`, `--target-dir`) is marked with the mode that first built in it (`brrrlift-mode`), and `brrrlift cargo` refuses it in the
 other mode. It can't see a directory set only in `.cargo/config.toml`, one that plain `cargo` built in, a build started
 with `brrrlift env`, or one by brrrlift 0.1.0. Without `--all-cranelift`, brrrlift is still
 the wrapper, for the memory waits ("Memory" above), but adds nothing to rustc's command line or environment, needs no
 backend, and leaves cargo its own target directory: what it builds is what plain cargo builds.
+
+**After a new backend**, from `brrrlift install`, `brrrlift build` or another `--tag`, the next `--all-cranelift` build
+compiles every crate again. cargo can't see the backend, so brrrlift adds a line with its SHA-256 to what `rustc -vV`
+answers cargo, which is part of every crate's fingerprint; the same bytes installed again change nothing.
+
+- cargo caches that answer, so brrrlift turns the cache off (`CARGO_CACHE_RUSTC_INFO=0`): about 0.12 s for each cargo
+  command. A `cargo build` with nothing to do took 143 ms, and 24 ms with the cache (one empty crate, in the environment of
+  `brrrlift env --all-cranelift`, a stand-in backend of 13 MB, median of 10, a 16-core Mac in use by other builds, 2026-12-23).
+- The old backend's crates stay beside the new ones, so going back to it compiles nothing (not with a beta compiler, nor,
+  with cargo 1.99.1, a `cdylib` and what uses it). They pile up: brrrlift removes none, because a test started before may
+  still need them. When a new backend builds where others did, `brrrlift cargo` says how many there may be and what
+  removes them: `brrrlift cargo --all-cranelift clean`. Builds with `brrrlift env` go to the same `target/brrrlift` and aren't
+  counted.
+- With a beta compiler and a backend built here again at the same path, every crate is compiled again, but rustc may take
+  parts from the old backend's incremental files: remove `target/brrrlift/debug/incremental`, or set `CARGO_INCREMENTAL=0`.
 
 Backends install under `$BRRRLIFT_HOME`, else `$XDG_CACHE_HOME/brrrlift`, else `~/.cache/brrrlift`, by compiler
 (release and commit), host and release tag, so two builds of one backend sit side by side. `path`, `env` and `cargo`
@@ -251,8 +266,7 @@ releases need. Releases that exist now were published before the setting, so the
 - **Unwinding** is upstream's experimental `unwinding` feature, which brrrlift turns on (upstream leaves it off for
   its compile time; simee's clean build took 85.7 s with it and 85.9 s without, one run each on a 4 vCPU Linux VM,
   2026-12-20). With it, tests that catch a panic pass, on Linux and on Apple silicon. Apple silicon needs a
-  backend with patch 0004 (`-7` or later) and a clean target folder: delete `target/brrrlift` after installing it,
-  because cargo doesn't rebuild when only the backend changes. With an earlier build (`-6` and before) a panic goes past its `catch_unwind` and drops
+  backend with patch 0004 (`-7` or later). With an earlier build (`-6` and before) a panic goes past its `catch_unwind` and drops
   nothing on the way, and where no code built by LLVM catches it, the program aborts ("failed to initiate panic, error
   5"). On an Intel Mac, which no release is for, unwinding stays off (upstream writes no unwind tables there), and
   Windows can't unwind under cg_clif at all.
