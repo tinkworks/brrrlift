@@ -28,7 +28,7 @@ def read(path):
                 continue  # Xcode's lldb says so once, at a moment of its own.
             frame = FRAME.match(line.strip())
             if frame:
-                place = (frame[1], int(frame[3])) if frame[2] == "locals.rs" else None
+                place = (last_name(frame[1]), int(frame[3])) if frame[2] == "locals.rs" else None
                 values = None
             elif line == "==variables" or line.startswith("(lldb) frame variable"):
                 values = []
@@ -44,6 +44,14 @@ def read(path):
             elif values and line:
                 values[-1][2] += "\n" + line
     return [(function, line, numbered(values)) for function, line, values in stops]
+
+
+def last_name(function):
+    """`add` of `locals::Counter::add`. gdb has `locals::{impl#2}::add` for it on the backend's build, whose debug info
+    names the impl block and not its type."""
+    while (shorter := re.sub(r"<[^<>]*>", "", function)) != function:
+        function = shorter
+    return function.rstrip(":").rpartition("::")[2]
 
 
 def numbered(values):

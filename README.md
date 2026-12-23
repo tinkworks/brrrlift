@@ -329,7 +329,7 @@ releases need. Releases that exist now were published before the setting, so the
     with `"unpacked"` and `"packed"` (`patches/checks/lldb.sh`). Stepping past a function's closing brace can take one
     `next` more than on LLVM.
   - gdb breaks on a line, steps over and into calls, `finish`es with the returned value and walks the stack as on LLVM
-    (`patches/checks/debugger.sh`).
+    (`patches/checks/debugger.sh`). It calls a type's method `{impl#2}::add` where LLVM's build has `Counter::add`.
   - With patch 0008 both debuggers show a function's arguments and local variables, in their scopes, in a build with full
     debuginfo and without optimizations. A variable has its value or none (gdb: `<optimized out>`, lldb: `<variable not
     available>`): none before it is assigned, after it or a part of it is moved, after it is dropped, and, for a
