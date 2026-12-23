@@ -3,9 +3,9 @@
 # it uses) with LLVM, then with each of the two crates on the backend and on LLVM, in one and in 16 codegen units,
 # unoptimized and optimized, and compares what each prints. Then `panic = "abort"`, which must still abort.
 #
-# On macOS also a `no_std` crate with `panic = "abort"`, unoptimized and optimized: as a program, as a staticlib in a C
-# program and as a library in a std program. Each must build, run as LLVM's does, and name `rust_eh_personality`, which
-# such a program needn't have, only where LLVM's object does. (On Linux the backend's objects always name it.)
+# Also a `no_std` crate with `panic = "abort"`, unoptimized and optimized: as a program, as a staticlib in a C program
+# and as a library in a std program. Each must build, run as LLVM's does, and name `rust_eh_personality`, which such a
+# program needn't have, only where LLVM's object does. For macOS and Linux.
 #
 #   scripts/check-panics.sh <toolchain> <backend file> <new directory to work in>
 set -euo pipefail
@@ -131,46 +131,51 @@ names_personality() {
   if grep -q rust_eh_personality <<<"$symbols"; then echo yes; else echo no; fi
 }
 
+# What a `no_std` program links itself: C's library and, for foreign.c, the unwinder.
 if [[ $(uname -s) == Darwin ]]; then
-  cc -c "$source/foreign.c" -o foreign.o
-  for opt in 0 3; do
-    for cfgs in "" "stub" "stub core_code"; do
-      name="no_std${cfgs:+-${cfgs/ /-}}-O$opt"
-      flags=("-Copt-level=$opt")
-      for cfg in $cfgs; do flags+=(--cfg "$cfg"); done
-      for with in llvm clif; do
-        builds "$name-$with" no_std "$with" --cfg program -lSystem -Clink-arg=foreign.o "${flags[@]}" -o "$name-$with" || continue 2
-        builds "$name-staticlib-$with" staticlib "$with" "$name-staticlib-$with" "${flags[@]}" || continue 2
-      done
-      same "$name" "./$name-llvm" "./$name-clif"
-      same "$name-staticlib" "./$name-staticlib-llvm" "./$name-staticlib-clif"
-    done
-
-    for panic in abort unwind; do
-      name="no_std-library-$panic-O$opt"
-      for with in llvm clif; do
-        builds "$name-$with" user "$with" "$name-$with" "-Copt-level=$opt" "-Cpanic=$panic" || continue 2
-      done
-      same "$name" "./$name-llvm" "./$name-clif"
-    done
-
-    # Core's code has something to drop but nothing that can unwind; a call to a "C-unwind" function can.
-    name="no_std-objects-O$opt"
-    named=
-    for with in llvm clif; do
-      builds "$name-$with" no_std "$with" --cfg program --cfg core_code "-Copt-level=$opt" -Ccodegen-units=1 \
-        --emit=obj -o "$name-$with.o" || continue 2
-      builds "$name-user-$with" compile "$with" "-Copt-level=$opt" -Cpanic=abort -Ccodegen-units=1 \
-        --extern "no_std=no_std-library-abort-O$opt-llvm-lib/libno_std.rlib" --emit=obj "$source/no-std-user.rs" \
-        -o "$name-user-$with.o" || continue 2
-      named+="$with $(names_personality "$name-$with.o") $(names_personality "$name-user-$with.o") "
-    done
-    if [[ "$named" == "llvm no yes clif no yes " ]]; then
-      echo "ok $name"
-    else
-      echo "FAILED $name: which objects name the personality function, expected 'no yes' for both: $named"
-      failed=1
-    fi
-  done
+  system=(-lSystem)
+else
+  system=(-Clink-arg=-lc -Clink-arg=-lgcc_s)
 fi
+
+cc -c "$source/foreign.c" -o foreign.o
+for opt in 0 3; do
+  for cfgs in "" "stub" "stub core_code"; do
+    name="no_std${cfgs:+-${cfgs/ /-}}-O$opt"
+    flags=("-Copt-level=$opt")
+    for cfg in $cfgs; do flags+=(--cfg "$cfg"); done
+    for with in llvm clif; do
+      builds "$name-$with" no_std "$with" --cfg program -Clink-arg=foreign.o "${system[@]}" "${flags[@]}" -o "$name-$with" || continue 2
+      builds "$name-staticlib-$with" staticlib "$with" "$name-staticlib-$with" "${flags[@]}" || continue 2
+    done
+    same "$name" "./$name-llvm" "./$name-clif"
+    same "$name-staticlib" "./$name-staticlib-llvm" "./$name-staticlib-clif"
+  done
+
+  for panic in abort unwind; do
+    name="no_std-library-$panic-O$opt"
+    for with in llvm clif; do
+      builds "$name-$with" user "$with" "$name-$with" "-Copt-level=$opt" "-Cpanic=$panic" || continue 2
+    done
+    same "$name" "./$name-llvm" "./$name-clif"
+  done
+
+  # Core's code has something to drop but nothing that can unwind; a call to a "C-unwind" function can.
+  name="no_std-objects-O$opt"
+  named=
+  for with in llvm clif; do
+    builds "$name-$with" no_std "$with" --cfg program --cfg core_code "-Copt-level=$opt" -Ccodegen-units=1 \
+      --emit=obj -o "$name-$with.o" || continue 2
+    builds "$name-user-$with" compile "$with" "-Copt-level=$opt" -Cpanic=abort -Ccodegen-units=1 \
+      --extern "no_std=no_std-library-abort-O$opt-llvm-lib/libno_std.rlib" --emit=obj "$source/no-std-user.rs" \
+      -o "$name-user-$with.o" || continue 2
+    named+="$with $(names_personality "$name-$with.o") $(names_personality "$name-user-$with.o") "
+  done
+  if [[ "$named" == "llvm no yes clif no yes " ]]; then
+    echo "ok $name"
+  else
+    echo "FAILED $name: which objects name the personality function, expected 'no yes' for both: $named"
+    failed=1
+  fi
+done
 exit "$failed"

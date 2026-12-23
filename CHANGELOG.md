@@ -24,6 +24,9 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
   ([#44](https://github.com/tinkworks/brrrlift/issues/44)). Builds `-7` and `-8` broke them; it needs `-9` or later, or one
   built with this version. If `brrrlift build` then says that patch 0004 neither applies nor is in the source, an
   unreleased version patched it: delete `src` in `~/.cache/brrrlift` (or in `$BRRRLIFT_HOME`).
+- Linux: `no_std` programs with `panic = "abort"` build, without a `rust_eh_personality` or with an empty one, as on Apple
+  silicon ([#52](https://github.com/tinkworks/brrrlift/issues/52)). It needs a build later than `-12` that has this fix, or
+  one built with this version; if patch 0004 then doesn't apply, delete `src` as above.
 - gdb and lldb show structs, enums (`Option` too), unions, references, raw pointers, `Box`, `&str`, slices, trait
   objects, function pointers and atomics in a program built with the backend as in one built with LLVM, where they
   showed raw bytes or a bare pointer, and gdb loads rustc's pretty printers for `Vec`, `String`, `HashMap` and the rest
