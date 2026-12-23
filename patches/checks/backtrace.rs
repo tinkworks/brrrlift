@@ -50,9 +50,17 @@ fn outer(n: u32) -> u32 {
     dep::apply(|x| check(x + k, 10), n) // frame
 }
 
+// The first statement, which borrows `*square` again, has no code: the call is the function's first.
+fn no_code_first(
+    square: &Square,
+) -> u32 {
+    square.area() // frame
+}
+
 fn main() {
     let s: Box<dyn Shape> = Box::new(Square(black_box(3)));
     println!("{}", s.area()); // frame
+    println!("{}", no_code_first(&Square(4))); // frame
     {
         let _l = Loud;
     } // frame

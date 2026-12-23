@@ -1,6 +1,6 @@
 // What locals.sh stops in: arguments and local variables of many kinds. Each call of `stop` is a stop, where the
-// variables of the calling function are printed. The comment on its line says what the backend must show there: `name`
-// has LLVM's value, `!name` has none. For every other variable it may say either, but never another value than LLVM's.
+// variables of the calling function, and of its two callers, are printed. The comment on the line that such a function
+// is at says what the backend must show there: `name` has LLVM's value, `!name` has none. For every other variable it may say either, but never another value than LLVM's.
 // A number or pointer is asked for only where the code still needs it: after that the backend no longer keeps it.
 #![allow(dead_code, unused_assignments, unused_variables)]
 use std::hint::black_box;
@@ -233,6 +233,49 @@ fn recursive(depth: u32) -> u32 {
     black_box(here) + below + depth
 }
 
+impl Large {
+    fn rename(&mut self, name: &str) {
+        self.name = String::from(name);
+        stop(); // self
+        black_box(self.id);
+    }
+}
+
+struct Holder {
+    loud: Loud,
+    text: String,
+    number: u32,
+}
+
+fn field_assigned(which: bool) {
+    let mut holder = Holder { loud: Loud(1), text: String::from("first"), number: 6 };
+    stop(); // holder
+    holder.text = String::from("second");
+    stop(); // holder
+    holder.loud = Loud(2);
+    stop(); // holder
+    if which {
+        let taken = holder.text;
+        stop(); // !holder taken
+        black_box(&taken);
+        return;
+    }
+    drop(holder.loud);
+    stop(); // !holder
+    black_box((&holder.text, holder.number));
+}
+
+fn passed_on(n: u64) {
+    let sum = n + 1;
+    used_up(sum); // !sum
+}
+
+#[inline(never)]
+fn used_up(n: u64) {
+    black_box((n ^ 0xffff, n * 3, n * 5, n * 7, n * 9));
+    stop(); // !n
+}
+
 struct Counter {
     value: u32,
 }
@@ -281,6 +324,10 @@ fn main() {
     constants();
     caught();
     black_box(recursive(2));
+    large.clone().rename("renamed");
+    field_assigned(black_box(true));
+    field_assigned(black_box(false));
+    passed_on(black_box(20));
     let mut counter = Counter { value: 3 };
     black_box(counter.add(4));
     black_box(counter.finish());

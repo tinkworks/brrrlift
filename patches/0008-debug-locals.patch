@@ -65,7 +65,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/line_info.rs b/compi
 +        }
          let (index, _) = self.source_loc_set.insert_full((file_id, line, column));
          SourceLoc::new(u32::try_from(index).unwrap())
-@@ -166,7 +169,23 @@ pub(super) fn create_debug_lines(
+@@ -166,7 +169,31 @@ pub(super) fn create_debug_lines(
  
          let mut func_end = 0;
 +        let mut last_row = None;
@@ -78,18 +78,26 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/line_info.rs b/compi
 +            {
 +                // These locations also tell statements apart. One row for all of a line in a block, as
 +                // without them.
-+                let (source_loc, block) = variables.position(loc);
++                let (source_loc, block, entered) = variables.position(loc);
 +                let same = last_row == Some((start, block, source_loc));
++                // A breakpoint is at each place where a line starts in a scope, and the code of a line that
++                // goes on into another block or column starts none, unless other lines jump there.
++                let goes_on = !entered
++                    && last_row.is_some_and(|(last_end, _, last)| {
++                        last_end == start && (last.0, last.1) == (source_loc.0, source_loc.1)
++                    });
 +                last_row = Some((end, block, source_loc));
 +                if !same {
 +                    debug_context.dwarf.unit.line_program.row().address_offset = u64::from(start);
++                    debug_context.dwarf.unit.line_program.row().is_statement = !goes_on;
 +                    create_row_for_span(debug_context, source_loc);
++                    debug_context.dwarf.unit.line_program.row().is_statement = true;
 +                }
 +                continue;
 +            }
              debug_context.dwarf.unit.line_program.row().address_offset = u64::from(start);
              if !loc.is_default() {
-@@ -176,5 +195,4 @@ pub(super) fn create_debug_lines(
+@@ -176,5 +203,4 @@ pub(super) fn create_debug_lines(
                  create_row_for_span(debug_context, self.function_source_loc);
              }
 -            func_end = end;
@@ -149,7 +157,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs b/compi
 new file mode 100644
 --- /dev/null
 +++ b/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs
-@@ -0,0 +1,1399 @@
+@@ -0,0 +1,1491 @@
 +//! Debuginfo for arguments and local variables: `DW_TAG_formal_parameter` and `DW_TAG_variable` in
 +//! their lexical scopes, with full debuginfo only, as from the LLVM backend.
 +//!
@@ -213,6 +221,10 @@ new file mode 100644
 +/// thousands of variables get there.
 +const WORK_LIMIT: usize = 20_000_000;
 +
++/// How deep scopes may be nested: each `let` is one in the scope before it, and gimli writes them by
++/// recursion. A function with deeper ones has no variables, as one without full debuginfo.
++const DEPTH_LIMIT: u32 = 2_000;
++
 +/// The instructions of one block of one statement.
 +struct Run {
 +    position: SourcePosition,
@@ -222,6 +234,8 @@ new file mode 100644
 +    block: u32,
 +    cold: bool,
 +    returns: bool,
++    /// Whether code of another line comes here by a jump.
++    entered: bool,
 +}
 +
 +/// An SSA variable was assigned `value`, or read and found to hold it.
@@ -317,6 +331,8 @@ new file mode 100644
 +    variables: Vec<Variable>,
 +    scope_parents: IndexVec<SourceScope, Option<SourceScope>>,
 +    runs: Vec<Run>,
++    /// The number of the first run.
++    first_run: u32,
 +}
 +
 +impl FunctionDebugContext {
@@ -324,6 +340,14 @@ new file mode 100644
 +    pub(crate) fn track_variables<'tcx>(&mut self, tcx: TyCtxt<'tcx>, mir: &Body<'tcx>) {
 +        if tcx.sess.opts.debuginfo != DebugInfo::Full || mir.var_debug_info.is_empty() {
 +            return;
++        }
++        let mut depths: IndexVec<SourceScope, u32> = IndexVec::new();
++        for scope in &mir.source_scopes {
++            let depth = scope.parent_scope.map_or(0, |parent| depths[parent] + 1);
++            if depth > DEPTH_LIMIT {
++                return;
++            }
++            depths.push(depth);
 +        }
 +        let mut tracked = DenseBitSet::new_empty(mir.local_decls.len());
 +        for var in &mir.var_debug_info {
@@ -356,6 +380,7 @@ new file mode 100644
 +            variables: vec![],
 +            scope_parents: mir.source_scopes.iter().map(|scope| scope.parent_scope).collect(),
 +            runs: vec![],
++            first_run: 0,
 +        }));
 +    }
 +}
@@ -576,11 +601,29 @@ new file mode 100644
 +    point: u32,
 +}
 +
-+impl FindEffects<'_, '_, '_, '_> {
++impl<'tcx> FindEffects<'_, '_, '_, 'tcx> {
 +    fn add(&mut self, local: Local, effect: Effect) {
 +        if self.tracker.tracked.contains(local) {
 +            self.tracker.effects.push((self.point, local, effect));
 +        }
++    }
++
++    /// Whether a drop of the field `place` is the first half of an assignment to it.
++    fn assigned_next(
++        &self,
++        place: mir::Place<'tcx>,
++        target: BasicBlock,
++        unwind: UnwindAction,
++    ) -> bool {
++        // At the start of the block, after the drop flags are set.
++        let assigns = |bb: BasicBlock| {
++            let mut statements = self.fx.mir.basic_blocks[bb].statements.iter();
++            statements
++                .any(|statement| statement.kind.as_assign().is_some_and(|(to, _)| *to == place))
++        };
++        place.as_local().is_none()
++            && assigns(target)
++            && !matches!(unwind, UnwindAction::Cleanup(cleanup) if !assigns(cleanup))
 +    }
 +}
 +
@@ -605,7 +648,12 @@ new file mode 100644
 +        self.point = self.tracker.first_points[location.block] + location.statement_index as u32;
 +        self.super_terminator(terminator, location);
 +        match &terminator.kind {
-+            TerminatorKind::Drop { place, .. } => self.add(place.local, Effect::Gone),
++            // What is behind a pointer isn't the variable's, and an assigned field has its new value next.
++            TerminatorKind::Drop { place, target, unwind, .. }
++                if !place.is_indirect() && !self.assigned_next(*place, *target, *unwind) =>
++            {
++                self.add(place.local, Effect::Gone)
++            }
 +            TerminatorKind::Call { destination, .. } => {
 +                if let Some(local) = destination.as_local() {
 +                    self.add(local, Effect::Returned);
@@ -671,8 +719,13 @@ new file mode 100644
 +
 +    /// Makes each instruction's source location the number of its [`Run`].
 +    fn number_runs(&mut self, func: &mut Function) {
++        // Cranelift keeps locations relative to the function's first one, and takes the number before that
++        // one for no location.
++        self.first_run = func.params.base_srcloc().bits();
++        let mut block_runs = vec![0..0; func.dfg.num_blocks()];
 +        let blocks: Vec<Block> = func.layout.blocks().collect();
-+        for block in blocks {
++        for &block in &blocks {
++            let first = self.runs.len();
 +            let insts: Vec<_> = func.layout.block_insts(block).collect();
 +            let mut last = None;
 +            for inst in insts {
@@ -691,13 +744,35 @@ new file mode 100644
 +                        block: block.as_u32(),
 +                        cold: func.layout.is_cold(block),
 +                        returns: false,
++                        entered: false,
 +                    });
 +                }
 +                let run = self.runs.len() - 1;
 +                self.runs[run].returns |= func.dfg.insts[inst].opcode().is_return();
-+                func.set_srcloc(inst, SourceLoc::new(u32::try_from(run).unwrap()));
++                let number = self.first_run + u32::try_from(run).unwrap();
++                func.set_srcloc(inst, SourceLoc::new(number));
++            }
++            block_runs[block.as_u32() as usize] = first..self.runs.len();
++        }
++
++        for block in blocks {
++            let Some(last) = block_runs[block.as_u32() as usize].clone().last() else { continue };
++            let (file, line, _) = self.runs[last].position;
++            let Some(jump) = func.layout.last_inst(block) else { continue };
++            let targets = func.dfg.insts[jump]
++                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
++            for target in targets {
++                let target = target.block(&func.dfg.value_lists).as_u32() as usize;
++                if let Some(run) = self.runs[block_runs[target].clone()].first_mut() {
++                    run.entered |= (run.position.0, run.position.1) != (file, line);
++                }
 +            }
 +        }
++    }
++
++    /// The code with this location.
++    fn run(&self, loc: SourceLoc) -> Option<&Run> {
++        self.runs.get(loc.bits().checked_sub(self.first_run)? as usize)
 +    }
 +
 +    /// Fills each variable's `spans`, by data flow over the MIR.
@@ -1151,11 +1226,11 @@ new file mode 100644
 +}
 +
 +impl<'a> Compiled<'a> {
-+    fn new(isa: &dyn TargetIsa, compiled: &'a CompiledCode, runs: &[Run]) -> Option<Self> {
++    fn new(isa: &dyn TargetIsa, compiled: &'a CompiledCode, tracker: &Tracker) -> Option<Self> {
 +        let registers = Registers::new(isa)?;
 +        let mut code = vec![];
 +        for loc in compiled.buffer.get_srclocs_sorted() {
-+            let Some(run) = runs.get(loc.loc.bits() as usize) else { continue };
++            let Some(run) = tracker.run(loc.loc) else { continue };
 +            let mut end = loc.end;
 +            if run.returns {
 +                match bytes_with_frame(
@@ -1261,10 +1336,11 @@ new file mode 100644
 +        SourceLoc::new(u32::try_from(self.source_locs.len() - 1).unwrap())
 +    }
 +
-+    /// The source position of code with this location, and its block.
-+    pub(super) fn position(&self, loc: SourceLoc) -> (SourcePosition, u32) {
-+        let run = &self.runs[loc.bits() as usize];
-+        (run.position, run.block)
++    /// The source position of code with this location, its block, and whether code of another line jumps to
++    /// it.
++    pub(super) fn position(&self, loc: SourceLoc) -> (SourcePosition, u32, bool) {
++        let run = self.run(loc).unwrap();
++        (run.position, run.block, run.entered)
 +    }
 +
 +    /// Writes the entries for the function's variables and their scopes, as children of `function`.
@@ -1279,15 +1355,26 @@ new file mode 100644
 +        let mut scope_code: IndexVec<SourceScope, Vec<(u32, u32)>> =
 +            self.scope_parents.iter().map(|_| vec![]).collect();
 +        for loc in compiled.buffer.get_srclocs_sorted() {
-+            if let Some(run) = self.runs.get(loc.loc.bits() as usize) {
++            if let Some(run) = self.run(loc.loc) {
 +                scope_code[run.scope].push((loc.start, loc.end));
 +            }
 +        }
++        let mut located: Vec<(u32, u32)> = scope_code.iter().flatten().copied().collect();
++        located.sort_unstable();
++        // Whether none of `from..to` belongs to a statement. A scope's code goes on over such a gap: written
++        // out, the gaps in the code that drops each variable of a function would be in every scope around
++        // it.
++        let gap = |from: u32, to: u32| {
++            from >= to || {
++                let next = located.partition_point(|&(_, end)| end <= from);
++                located.get(next).is_none_or(|&(start, _)| start >= to)
++            }
++        };
 +        for scope in self.scope_parents.indices().rev() {
 +            let mut code = std::mem::take(&mut scope_code[scope]);
 +            code.sort_unstable();
 +            code.dedup_by(|next, last| {
-+                let joins = next.0 <= last.1;
++                let joins = gap(last.1, next.0);
 +                if joins {
 +                    last.1 = last.1.max(next.1);
 +                }
@@ -1300,7 +1387,7 @@ new file mode 100644
 +        }
 +
 +        let base = address_for_func(func_id);
-+        let compiled = if self.placed { Compiled::new(isa, compiled, &self.runs) } else { None };
++        let compiled = if self.placed { Compiled::new(isa, compiled, &self) } else { None };
 +        let mut live_values = FxHashMap::default();
 +        let mut work = 0;
 +        let mut entries: IndexVec<SourceScope, Option<UnitEntryId>> =
@@ -1375,14 +1462,27 @@ new file mode 100644
 +                Some(_) => gimli::DW_TAG_formal_parameter,
 +                None => gimli::DW_TAG_variable,
 +            };
++            // A gap may have something else in the variable's register.
++            let in_memory = matches!(
++                var.place,
++                Place::Const(_) | Place::Memory { base: Base::Anywhere | Base::Slot(_), .. }
++            );
++            let covered = |from, to| from >= to || in_memory && gap(from, to);
 +            let unit = &mut debug_context.dwarf.unit;
 +            let location = if found.is_empty() {
 +                None
 +            } else if var.argument.is_none()
 +                && found.iter().all(|(.., expression)| *expression == found[0].2)
 +                && scope_code[var.scope].iter().all(|&(start, end)| {
-+                    let next = found.partition_point(|&(from, ..)| from <= start);
-+                    next > 0 && end <= found[next - 1].1
++                    let first = found.partition_point(|&(_, to, _)| to <= start);
++                    let mut at = start;
++                    for &(from, to, _) in &found[first..] {
++                        if at >= end || !covered(at, from.min(end)) {
++                            break;
++                        }
++                        at = to;
++                    }
++                    covered(at, end)
 +                })
 +            {
 +                // One place in all of its scope: no list needed.

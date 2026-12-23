@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Builds locals.rs with `-g`, with LLVM and with the Cranelift backend, and prints the arguments and local variables of
-# its functions in gdb on Linux and in lldb on macOS: at each of its calls of `stop`, and then step by step through the
-# whole program. locals.py compares the two builds: every value the backend's shows must be one LLVM's shows there, and
+# its functions in gdb on Linux and in lldb on macOS: at each of its calls of `stop`, in the three functions around it,
+# and then step by step through the whole program. locals.py compares the two builds: every value the backend's shows must be one LLVM's shows there, and
 # each variable that locals.rs asks for must have its value (or none, where the backend must not show one). Then:
-# `llvm-dwarfdump --verify` finds no errors in the backend's objects, and `debug = 1` has no variables.
+# `llvm-dwarfdump --verify` finds no errors in the backend's objects, `debug = 1` has no variables, and the object of a
+# function with many variables isn't much larger than LLVM's.
 #
 #   locals.sh <toolchain> <backend> <empty work directory>
 set -euo pipefail
@@ -48,7 +49,10 @@ gdb_session() { # <stops or steps> <program>
     -ex 'set print elements 20') show=(-ex 'echo ==variables\n' -ex 'info args' -ex 'info locals' -ex 'echo ==end\n')
   if [[ $1 == stops ]]; then
     args+=(-ex 'break locals::stop' -ex run)
-    for ((i = 0; i < 60; i++)); do args+=(-ex 'frame 1' "${show[@]}" -ex continue); done
+    for ((i = 0; i < 70; i++)); do
+      for f in 1 2 3; do args+=(-ex "frame $f" "${show[@]}"); done
+      args+=(-ex continue)
+    done
   else
     args+=(-ex 'skip -rfu ^(std|core|alloc)::' -ex 'break locals::main' -ex run)
     for ((i = 0; i < 420; i++)); do args+=(-ex 'frame 0' "${show[@]}" -ex step); done
@@ -61,7 +65,10 @@ lldb_session() { # <stops or steps> <program>
   local args=(--no-lldbinit --batch --one-line-before-file "command script import \"$sysroot/lib/rustlib/etc/lldb_lookup.py\"")
   if [[ $1 == stops ]]; then
     args+=(-o 'breakpoint set --name locals::stop' -o run)
-    for ((i = 0; i < 60; i++)); do args+=(-o 'frame select 1' -o 'frame variable' -o continue); done
+    for ((i = 0; i < 70; i++)); do
+      for f in 1 2 3; do args+=(-o "frame select $f" -o 'frame variable'); done
+      args+=(-o continue)
+    done
   else
     args+=(-o 'settings set target.process.thread.step-avoid-regexp ^(std|core|alloc|<alloc|<core|<std|<&|<bool|<.. as core)'
       -o 'breakpoint set --name locals::main' -o run)
@@ -104,5 +111,37 @@ elif ! grep -q DW_TAG_subprogram limited.txt || grep -qE 'DW_TAG_(variable|forma
   fail=1
 else
   echo "DWARF: $arguments arguments and $variables variables, no errors; debug = 1 has functions and no variables"
+fi
+
+# Each `let` is a scope in the one before it, and each has code to drop its string: written out for every scope, that
+# grows with the square of their number (23.7 MB for 1,000 of them, where LLVM's object has 0.3 MB).
+lets() { # <how many>
+  echo "#![allow(unused_variables)] pub fn many() {"
+  for ((i = 0; i < $1; i++)); do echo "    let s$i = String::from(\"a\");"; done
+  echo '}'
+}
+lets 1000 >many.rs
+lets 12000 >deep.rs
+object() { # <llvm or clif> <program>
+  local flags=()
+  if [[ $1 == clif ]]; then flags=(-Zcodegen-backend="$backend"); fi
+  RUSTC_BOOTSTRAP=1 rustup run "$toolchain" rustc --edition 2021 --crate-type lib --emit obj -g -C codegen-units=1 \
+    ${flags[@]+"${flags[@]}"} "$2.rs" -o "$2-$1.o"
+}
+object llvm many
+object clif many
+theirs=$(wc -c <many-llvm.o)
+ours=$(wc -c <many-clif.o)
+if [[ $ours -gt $((theirs * 3)) ]]; then
+  echo "::error::1,000 variables are an object of $((ours / 1024)) KB, and $((theirs / 1024)) KB on LLVM"
+  fail=1
+else
+  echo "1,000 variables: an object of $((ours / 1024)) KB, and $((theirs / 1024)) KB on LLVM"
+fi
+if object clif deep; then
+  echo "12,000 variables: an object of $(($(wc -c <deep-clif.o) / 1024)) KB"
+else
+  echo "::error::a function with 12,000 variables doesn't compile"
+  fail=1
 fi
 exit "$fail"
