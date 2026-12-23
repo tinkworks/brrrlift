@@ -239,16 +239,18 @@ releases need. Releases that exist now were published before the setting, so the
   the usual empty stub makes the backend panic with `IncompatibleSignature`
   ([#44](https://github.com/tinkworks/brrrlift/issues/44)). From `-9` on, an object built with `panic = "abort"` names it
   only if it calls something that can still unwind, such as an `extern "C-unwind"` function, as LLVM's do. A crate that
-  defines the stub and is built with `panic = "unwind"` still makes the backend panic. On Linux the backend still fails
-  in both ways: use LLVM for such a program there.
+  defines the stub and is built with `panic = "unwind"` still makes the backend panic. On Linux build
+  `-12` still fails in both ways: use LLVM for such a program there, or a build with the fix of
+  [#52](https://github.com/tinkworks/brrrlift/issues/52), which is in patch 0004 too.
 - Deep recursion can overflow a stack that is enough for LLVM's code: one round of a recursion in nagz took 1616 bytes on
   the backend and 1248 on LLVM (debug build, Apple silicon, 2026-12-22, from `otool -tV` on both test binaries), so its
   test in a 1.5 MiB thread overflows. A larger stack (`RUST_MIN_STACK`, or `Builder::stack_size`) is the fix.
-- On Apple silicon `scripts/check-panics.sh` compares a program that catches panics in some 30 ways with LLVM's, builds a
+- `scripts/check-panics.sh` compares a program that catches panics in some 30 ways with LLVM's, builds a
   `no_std` crate with `panic = "abort"` as a program, a staticlib in a C program and a library in a std program, and runs
-  for each Mac backend before it is published. A panic can't start in or cross inline assembly (upstream's limit).
+  for each backend before it is published. A panic can't start in or cross inline assembly (upstream's limit).
 - brrrlift carries eight patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
-  form Apple's linker takes, which with `panic = "abort"` name `rust_eh_personality` only where LLVM's objects do (0004).
+  form Apple's linker takes (0004); it also makes objects built with `panic = "abort"`, there and on Linux, name
+  `rust_eh_personality` only where LLVM's do.
   Four, a call's line in a backtrace (0003), debug info on macOS (0005), debug info types (0006) and arguments and
   local variables (0008), are under "Inline asm, backtraces and debuggers" below. Three are for x86: the 256- and
   512-bit `pclmulqdq` intrinsics,
