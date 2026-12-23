@@ -106,9 +106,10 @@ macro_rules! against_insn {
     }};
 }
 
-// Every `min` and `max` form against the instruction itself (through `asm!`), on every pair of special values and on
-// pseudo-random bits. x86 returns the second operand when either is NaN (quiet or signaling, any payload) and when
-// both are zero, of either sign; Rust's `f64::min` doesn't, so a lowering through it or Cranelift's `fmin` fails here.
+// Every `min` and `max` form against the instruction itself (through `asm!`), on pairs of special values (every
+// pair for the 256-bit and scalar forms, the low half of each step for the 128-bit packed ones) and on pseudo-random
+// bits. x86 returns the second operand when either is NaN (quiet or signaling, any payload) and when both are zero, of
+// either sign; Rust's `f64::min` doesn't, so a lowering through it or Cranelift's `fmin` fails here.
 #[target_feature(enable = "avx2,f16c,avx")]
 unsafe fn min_max_against_insn(next: &mut dyn FnMut() -> u64) {
     let special64: [u64; 16] = [

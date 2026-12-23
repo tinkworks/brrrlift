@@ -262,8 +262,9 @@ releases need. Releases that exist now were published before the setting, so the
   with the same answer for NaN and ±0, and `__rdtscp`. Without it `_mm_min_pd` and `_mm_max_pd` aborted, and with
   them 19 of wide's tests, which use them with SSE2 alone
   ([#56](https://github.com/tinkworks/brrrlift/issues/56)). The check compares each `min` and `max` form, the `ps`
-  ones too, with the instruction itself, run through `asm!` in the same program, on every pair of 16 special values
-  (NaNs with payloads, signaling NaNs, ±0, ±1, the infinities, subnormals, the extremes) and on random bits; and
+  ones too, with the instruction itself, run through `asm!` in the same program, on pairs of 16 special values
+  (NaNs with payloads, signaling NaNs, ±0, ±1, the infinities, subnormals, the extremes; every pair for the 256-bit and
+  scalar forms, half of them for the 128-bit packed ones) and on random bits; and
   `__rdtscp` with the instruction's counter and IA32_TSC_AUX. The AVX-512 `min` and `max` forms are still missing.
   Other `std::arch` intrinsics may still be missing: such code aborts naming the intrinsic, and the abort takes the
   whole test binary, with every test after it. [`docs/corpus.md`](docs/corpus.md) compares every tinkworks
