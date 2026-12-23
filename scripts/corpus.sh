@@ -109,10 +109,17 @@ run_side() {
   du -sk "$target" | awk '{ print int($1 / 1024) }' >"$dir/target.mb"
   # What the tests don't reach: each test binary, and each crate's rlib, by what the backend put into it.
   if [ "$side" = clif ]; then
-    (cd "$src" && nextest clif "$dir/list.log" list "${common[@]}" --list-type binaries-only --message-format json)
-    grep '^{' "$dir/list.log" | tr ',' '\n' | sed -n 's/.*"binary-path":"\(.*\)"/\1/p' | while read -r bin; do
+    # A list that failed or names no binary is not "0 unsupported names": the repository counts as not finished.
+    if ! (cd "$src" && nextest clif "$dir/list.log" list "${common[@]}" --list-type binaries-only --message-format json) ||
+      ! grep '^{' "$dir/list.log" | tr ',' '\n' | sed -n 's/.*"binary-path":"\(.*\)"/\1/p' >"$dir/binaries.txt" ||
+      [ ! -s "$dir/binaries.txt" ]; then
+      say "$name: could not list the test binaries, $dir/list.log"
+      touch "$work/$side.done"
+      return 1
+    fi
+    while read -r bin; do
       unsupported "$bin" | sed "s|^|$(basename "$bin")	|"
-    done | sort -u >"$dir/unsupported-binaries.tsv"
+    done <"$dir/binaries.txt" | sort -u >"$dir/unsupported-binaries.tsv"
     find "$target" -name '*.rlib' | while read -r rlib; do
       unsupported "$rlib" | sed "s|^|$(basename "$rlib" .rlib | sed 's/^lib//; s/-[0-9a-f]*$//')	|"
     done | sort -u >"$dir/unsupported-crates.tsv"
@@ -348,6 +355,7 @@ status=0
 # The list is read whole first: the commands below read stdin.
 lines=()
 while IFS= read -r l; do lines+=("$l"); done < <(entries)
+[ "${#lines[@]}" -gt 0 ] || { say "no repository in $list"; exit 66; }
 for l in "${lines[@]}"; do
   # shellcheck disable=SC2086 # the line's fields are its words
   set -- $l

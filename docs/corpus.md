@@ -69,9 +69,10 @@ in [`docs/corpus-results/`](corpus-results/).
 
 ## Each difference, explained
 
-Each is a test whose result differed in 5 reruns on each side, unless it says otherwise. **No wrong answer so far:**
-every differing test that was run without its limit, or with more stack, gives the same answer as on LLVM, and the
-tests that abort stop before they answer. There are five causes.
+Each is a test whose result differed in 5 reruns on each side, unless it says otherwise. **No wrong answer seen:** a test that differs
+aborted, wasn't built, or ran out of time. One of rok's 11 timeouts was run without its limit and passes; the other 10
+were not, so their answers are not known. 21 tests fail or time out on both back ends (`results.tsv`); only the status is
+compared, so they show nothing about Cranelift. There are five causes.
 
 - **A missing instruction aborts the program** ([#56](https://github.com/tinkworks/brrrlift/issues/56)). The backend
   lacks `_mm_min_pd` and `_mm_max_pd` (`llvm.x86.sse2.min.pd`, `max.pd`), which `wide`'s `f64x2` uses with SSE2 alone,
@@ -98,9 +99,10 @@ tests that abort stop before they answer. There are five causes.
   its limit fails. The first pass, on a slower VM, had four (rune-goldens, tlala, ci-verdict twice); on this one, all
   four pass on both sides with room to spare.
 
-Not counted: tests that failed or timed out on LLVM too in the reruns ("flaky on LLVM too", "the same in the reruns"):
-nagz's `a_flat_file_is_checked_however_long_it_is` (29.6–30 s on LLVM), and three rok tests that timed out on one side
-in the first run (two on LLVM, one on Cranelift) and passed 5 of 5 on both in the reruns. Two tests that watch a tree of
+Not counted as differing every time: nagz's `a_flat_file_is_checked_however_long_it_is`, which is at nextest's 30 s
+limit on LLVM (29.6–30 s, 2 of 5 reruns timed out) and timed out in all 5 on Cranelift; and five that passed 5 of 5 on
+both sides in the reruns. Three are rok's, each timed out on one side in the first run (two on LLVM, one on Cranelift).
+Two watch a tree of
 processes failed once under Cranelift and passed 5 of 5 on both sides in the reruns: spectra's
 `measure::tests::a_signal_is_passed_to_the_whole_tree_and_the_record_is_written` (a `sleep` under `sh` was not yet seen
 when the signal went out) and kae-spectra-proc's `live::a_child_and_its_child_are_descendants_and_one_group`. Both look
@@ -108,6 +110,15 @@ like races that Cranelift's slower code makes likelier; neither repeated.
 
 All of the differences above are from the second pass. A first pass, on a slower VM, was lost with its logs when the VM
 restarted, except for the four timing differences in [#47](https://github.com/tinkworks/brrrlift/issues/47).
+
+## Time, build and tests together
+
+The runs were made to compare answers, not speed: one run a side, LLVM always first, on a shared VM, so a small
+difference means nothing. Added up, the 32 tinkworks repositories took 2700 s on LLVM and 2934 s on Cranelift (+9%):
+builds 1127 and 990 s, tests 1573 and 1944 s. 13 were slower, 11 faster, 8 the same. The 14 crates took 327 and 643 s,
+almost all of the difference from two that set `opt-level = 3` for their tests: regex-automata (70 and 324 s) and memchr
+(17 and 80 s). So with build 5 and every package on Cranelift, brrrlift is often slower than LLVM for build and tests
+together. Each repository's seconds are in its `summary.txt`.
 
 ## What the tests don't reach
 
@@ -120,7 +131,8 @@ the program aborts only if it gets there. In every test binary and every crate's
 | `llvm.x86.sse2.min.pd`, `llvm.x86.sse2.max.pd` | wide's test binary (`f64x2` `min`, `max` and what uses them) | yes, 19 tests abort ([#56](https://github.com/tinkworks/brrrlift/issues/56)) |
 | `llvm.x86.rdtscp` | safe_arch's library (`read_timestamp_counter_p`) | no |
 
-None in the 32 tinkworks repositories, their dependencies included. The scan was checked on a fixture: a dependency
+None in the test binaries and `.rlib` files of the 32 tinkworks repositories and their dependencies; program binaries
+that tests start and proc-macro libraries are not searched. The scan was checked on a fixture: a dependency
 with `_mm_round_ps` that nothing calls is named (`llvm.x86.sse41.round.ps`). It sees only what Cranelift compiles, and
 code behind `cfg(target_feature = "avx2")` and the like is never compiled under it
 ([#57](https://github.com/tinkworks/brrrlift/issues/57)).
