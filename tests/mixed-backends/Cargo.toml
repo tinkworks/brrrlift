@@ -1,0 +1,29 @@
+# Crates of the two back ends in one program: in the mixed build of `tests/cli.rs`, the crates the
+# profile optimizes stay on LLVM (`opt`, `pm-opt`, `run-o2`) and the rest go to Cranelift (`plain`, `pm-plain`, `run-o0`). Both
+# libraries compile the same `shared/api.rs`, and each side calls the other's through `shared/exercise.rs`. Every build
+# of it must print the same lines: `tests/cli.rs`, `the_two_back_ends_fit_together_in_one_program`.
+[workspace]
+members = ["plain", "opt", "pm-plain", "pm-opt", "run-o0", "run-o2"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[profile.dev.package.opt]
+opt-level = 2
+
+[profile.dev.package.pm-opt]
+opt-level = 2
+
+[profile.dev.package.run-o2]
+opt-level = 2
+
+# The same, with LTO across every crate.
+[profile.fat]
+inherits = "dev"
+lto = "fat"
+
+[profile.thin]
+inherits = "dev"
+lto = "thin"

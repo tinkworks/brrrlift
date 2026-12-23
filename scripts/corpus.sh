@@ -11,7 +11,7 @@
 # `#` are comments.
 #
 # For each: a shallow fetch of COMMIT and its submodules, `cargo nextest run --workspace --no-fail-fast --retries 0`
-# once on LLVM and once under `brrrlift cargo`, each in its own target directory, then every test whose result differs
+# once on LLVM and once under `brrrlift cargo --all-cranelift`, each in its own target directory, then every test whose result differs
 # (or that one side lacks) is run 5 more times on each side. The backend is build CORPUS_BACKEND_BUILD (default 5) of the toolchain's
 # release, `brrrlift install --tag rustc-<version>-<build>`; where there is none, `brrrlift build`.
 # Results go to CORPUS_OUT (default ./corpus-out), one directory per repository, which appears only when the
@@ -58,13 +58,13 @@ results() {
     }' "$1"
 }
 
-# Runs nextest on one side, in that side's target directory; `clif` runs it under `brrrlift cargo`. The log is $1,
+# Runs nextest on one side, in that side's target directory; `clif` runs it under `brrrlift cargo --all-cranelift`. The log is $1,
 # the rest are nextest's arguments.
 nextest() {
   local side=$1 log=$2 sub=$3
   shift 3
   if [ "$side" = clif ]; then
-    "$brrrlift" cargo --tag "$tag" nextest "$sub" --target-dir "$work/target-$side" "$@" >"$log" 2>&1
+    "$brrrlift" cargo --all-cranelift --tag "$tag" nextest "$sub" --target-dir "$work/target-$side" "$@" >"$log" 2>&1
   else
     cargo nextest "$sub" --target-dir "$work/target-$side" "$@" >"$log" 2>&1
   fi
@@ -256,7 +256,7 @@ one() {
 
   # The target directory goes to cargo as a flag, not in the environment, where a test that runs cargo itself would
   # find it and build into the same directory. Such a test builds into its own `./target`, as it would where no
-  # target directory is configured; under `brrrlift cargo`, brrrlift's own relative `target/brrrlift`.
+  # target directory is configured; under `brrrlift cargo --all-cranelift`, brrrlift's own relative `target/brrrlift`.
   export CARGO_TARGET_DIR=target CARGO_INCREMENTAL=0
   unset RUSTC_WRAPPER CARGO_BUILD_BUILD_DIR
   local failed=0

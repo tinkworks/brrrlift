@@ -77,14 +77,21 @@ jobs:
           host=$(rustup run "$TOOLCHAIN" rustc -vV | sed -n 's/^host: //p')
           mv dist/SHA256SUMS "dist/SHA256SUMS.$host"
           echo "HOST=$host" >>"$GITHUB_ENV"
-      # The installed backend builds a new crate and runs its test, through `brrrlift cargo`.
+      # The installed backend builds a new crate and runs its test, through `brrrlift cargo --all-cranelift`.
       - name: Test through brrrlift cargo
         run: |
           set -euo pipefail
           brrrlift="$PWD/target/release/brrrlift"
           cargo new -q --lib --vcs none "$RUNNER_TEMP/smoke"
           cd "$RUNNER_TEMP/smoke"
-          "$brrrlift" cargo --toolchain "$TOOLCHAIN" test
+          "$brrrlift" cargo --all-cranelift --toolchain "$TOOLCHAIN" test
+      # Crates of the two back ends in one program (tests/mixed-backends): every build prints what LLVM's prints, LTO
+      # included. Linux only so far: not tried on macOS.
+      - name: LLVM and Cranelift crates fit together
+        if: runner.os == 'Linux'
+        env:
+          BRRRLIFT_TOOLCHAIN: ${{ matrix.toolchain }}
+        run: cargo test --locked --test cli -- --ignored --exact unix::the_two_back_ends_fit_together_in_one_program
       # Every lane of each intrinsic patches/0002 and 0007 add or change is bit-identical on the backend and on LLVM, `min`
       # and `max` with NaN and +-0 included, and every `min` and `max` form and `__rdtscp` agree with the instruction run
       # through `asm!`; `rcp` and `rsqrt` are held to their error bound on normal inputs instead (x86_64 hosts only).

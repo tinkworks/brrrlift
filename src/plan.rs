@@ -136,18 +136,209 @@ pub(crate) fn smoke_program(unwinding: bool) -> String {
     format!("fn main() {{\n    {catch}println!(\"brrr {{}}\", 6 * 7);\n}}\n")
 }
 
-/// The rustc arguments a wrapper passes on: the same, plus `-Zcodegen-backend=<backend>`. A version query
-/// is left alone, and so is a command line that already names a backend.
-pub(crate) fn wrap_args(args: &[OsString], backend: &Path) -> Vec<OsString> {
-    let names_backend = args.iter().any(|a| a.as_encoded_bytes().starts_with(b"-Zcodegen-backend"));
+/// Which crates `brrrlift cargo` sends to Cranelift. The default is the owner's decision of 2026-12-22 (AGENTS.md):
+/// never slower than LLVM. Measured, neither every crate on Cranelift nor only the unoptimized ones met that
+/// (`docs/ci-jobs.md`), so by default none goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// The default: every crate on LLVM. `brrrlift cargo` runs cargo as it is.
+    Llvm,
+    /// `--all-cranelift` (`BRRRLIFT_ALL_CRANELIFT=1`): the fastest cold build. Every crate on Cranelift, except one
+    /// whose bitcode LTO reads (`wants_bitcode`), which Cranelift can't write.
+    AllCranelift,
+}
+
+impl Mode {
+    /// `BRRRLIFT_ALL_CRANELIFT`'s value, read as the `--all-cranelift` flag reads it: `1`, `true`, `yes`, `on` (or
+    /// `t`, `y`), else `0`, `false`, `no`, `off` (`f`, `n`) or empty.
+    pub(crate) fn from_flag(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "1" | "true" | "t" | "yes" | "y" | "on" => Some(Self::AllCranelift),
+            "0" | "false" | "f" | "no" | "n" | "off" | "" => Some(Self::Llvm),
+            _ => None,
+        }
+    }
+
+    /// What a target directory's `brrrlift-mode` file says.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Llvm => "llvm",
+            Self::AllCranelift => "all-cranelift",
+        }
+    }
+}
+
+/// The rustc arguments a wrapper passes on: the same, plus `-Zcodegen-backend=<backend>` in `Mode::AllCranelift`. A
+/// version query is left alone, and so is a command line that already names a backend or whose bitcode is wanted
+/// (`wants_bitcode`). The choice reads the command line alone, which cargo's fingerprint covers, with each `@file`
+/// argument read by `argfile` (`None` when it can't be read: rustc then fails on it itself).
+pub(crate) fn wrap_args(args: &[OsString], backend: &Path, mode: Mode, argfile: impl Fn(&Path) -> Option<String>) -> Vec<OsString> {
     let asks_version = args.iter().any(|a| a == "-vV" || a == "-V" || a == "--version");
     let mut out = args.to_vec();
-    if !names_backend && !asks_version {
-        let mut flag = OsString::from("-Zcodegen-backend=");
-        flag.push(backend.as_os_str());
-        out.push(flag);
+    if mode == Mode::Llvm || asks_version {
+        return out;
+    }
+    let seen = expand_argfiles(args, argfile);
+    if names_backend(&seen) || wants_bitcode(&seen) {
+        return out;
+    }
+    let mut flag = OsString::from("-Zcodegen-backend=");
+    flag.push(backend.as_os_str());
+    out.push(flag);
+    out
+}
+
+/// The arguments as rustc reads them: each `@path` replaced by the file's lines (rustc doesn't expand an `@` inside a
+/// file). Only for reading: what rustc gets is the command line as it was.
+fn expand_argfiles(args: &[OsString], argfile: impl Fn(&Path) -> Option<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for arg in args {
+        let arg = arg.to_string_lossy();
+        match arg.strip_prefix('@') {
+            Some(path) if !path.starts_with("shell:") => {
+                out.extend(argfile(Path::new(path)).unwrap_or_default().lines().map(str::to_owned));
+            }
+            _ => out.push(arg.into_owned()),
+        }
     }
     out
+}
+
+/// `-Zcodegen-backend=...`, `-Z codegen-backend=...`, with `-` or `_`.
+fn names_backend(args: &[String]) -> bool {
+    let is_backend = |opt: &str| opt.replace('_', "-").starts_with("codegen-backend");
+    args.iter().enumerate().any(|(i, a)| match a.strip_prefix("-Z") {
+        Some("") => args.get(i + 1).is_some_and(|next| is_backend(next)),
+        Some(opt) => is_backend(opt),
+        None => false,
+    })
+}
+
+/// The `-C` options in order, as `(name with -, value)`: `-C k=v`, `-Ck=v`, `--codegen k=v` and `--codegen=k=v`. A
+/// later one overrides an earlier one, as in rustc.
+fn codegen_options(args: &[String]) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let option = if a == "-C" || a == "--codegen" {
+            i += 1;
+            args.get(i).map(String::as_str)
+        } else {
+            a.strip_prefix("--codegen=").or_else(|| a.strip_prefix("-C").filter(|rest| !rest.is_empty()))
+        };
+        if let Some(option) = option {
+            let (name, value) = option.split_once('=').map_or((option, None), |(n, v)| (n, Some(v.to_owned())));
+            out.push((name.replace('_', "-"), value));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Whether LTO wants this rustc call's bitcode, which Cranelift doesn't write (`LTO is not supported`, or LLVM's
+/// `failed to get bitcode` in the crate that reads it): `-C lto`, `-C linker-plugin-lto`, or a compile without
+/// `-C embed-bitcode=no` (cargo leaves that out for a crate that LTO reads as well as links). Without LTO, cargo
+/// passes `embed-bitcode=no` to every crate. A `--print` query compiles nothing, and is answered by Cranelift.
+fn wants_bitcode(args: &[String]) -> bool {
+    let options = codegen_options(args);
+    let last = |name: &str| options.iter().rev().find(|(n, _)| n == name).map(|(_, v)| v.as_deref());
+    // rustc's yes and no for a flag; a bare flag (`-C lto`) is yes, and `linker-plugin-lto` also takes a path.
+    let on = |value: Option<&str>| !matches!(value, Some("n" | "no" | "off" | "false"));
+    let lto = last("lto").is_some_and(on) || last("linker-plugin-lto").is_some_and(on);
+    let query = args.iter().any(|a| a.starts_with("--print"));
+    lto || (!query && last("embed-bitcode").is_none_or(on))
+}
+
+/// Whether cargo may compile something for `args`. Only cargo's own commands that never do are named (an alias can't
+/// replace one), and only in first place, after a `+toolchain`: anything else counts as a build.
+pub(crate) fn compiles(args: &[OsString]) -> bool {
+    let first = args.iter().find(|a| !a.as_encoded_bytes().starts_with(b"+")).and_then(|a| a.to_str());
+    !matches!(
+        first,
+        Some("-V" | "--version" | "version" | "-h" | "--help" | "help" | "--list" | "clean" | "fetch" | "metadata" | "tree" | "update")
+    )
+}
+
+/// cargo's options `name` in `args`, as (value, the arguments that say it): `--name value` and `--name=value`, up to a
+/// `--`, after which they are the program's.
+fn cargo_options<'a>(args: &'a [OsString], name: &str) -> Vec<(OsString, &'a [OsString])> {
+    let mut out = Vec::new();
+    for (i, a) in args.iter().enumerate().take_while(|(_, a)| *a != "--") {
+        if a == name {
+            if let Some(value) = args.get(i + 1) {
+                out.push((value.clone(), &args[i..i + 2]));
+            }
+        } else if let Some(value) = a.to_str().and_then(|a| a.strip_prefix(name)?.strip_prefix('=')) {
+            out.push((value.into(), &args[i..=i]));
+        }
+    }
+    out
+}
+
+/// The directory `--target-dir` names.
+pub(crate) fn target_dir_flag(args: &[OsString]) -> Option<OsString> {
+    cargo_options(args, "--target-dir").into_iter().next().map(|(dir, _)| dir)
+}
+
+/// `cargo metadata`'s arguments for the workspace and the config that `args` use.
+pub(crate) fn metadata_args(args: &[OsString]) -> Vec<OsString> {
+    let mut out: Vec<OsString> = args.first().filter(|a| a.as_encoded_bytes().starts_with(b"+")).cloned().into_iter().collect();
+    out.extend(["metadata", "--no-deps", "--format-version", "1"].map(OsString::from));
+    for name in ["--manifest-path", "--config"] {
+        out.extend(cargo_options(args, name).into_iter().flat_map(|(_, said)| said.iter().cloned()));
+    }
+    out
+}
+
+/// The string `key` has in the object `json` is, as `cargo metadata` writes it: not one of the same name further in
+/// (a package's `metadata` table holds anything).
+pub(crate) fn top_level_string(json: &str, key: &str) -> Option<String> {
+    let (mut chars, mut depth, mut named) = (json.chars().peekable(), 0_usize, false);
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                let text = json_string(&mut chars)?;
+                if named {
+                    return Some(text);
+                }
+                named = depth == 1 && text == key && chars.peek() == Some(&':');
+            }
+            ':' => {}
+            _ => {
+                named = false;
+                match c {
+                    '{' | '[' => depth += 1,
+                    '}' | ']' => depth = depth.checked_sub(1)?,
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The rest of a JSON string whose opening quote is read.
+fn json_string(chars: &mut impl Iterator<Item = char>) -> Option<String> {
+    let mut out = String::new();
+    loop {
+        out.push(match chars.next()? {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?
+                }
+                c => c,
+            },
+            c => c,
+        });
+    }
 }
 
 /// The SHA-256 a `SHA256SUMS` file (`sha256sum`'s format) gives `name`.
@@ -265,16 +456,173 @@ mod tests {
         assert_eq!(win.asset_name(), "rustc_codegen_cranelift-x86_64-pc-windows-msvc.dll");
     }
 
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    /// A compile as cargo starts one outside LTO, plus `extra`.
+    fn compile(extra: &[&str]) -> Vec<OsString> {
+        os(&[&["--crate-name", "x", "src/lib.rs", "-C", "embed-bitcode=no"], extra].concat())
+    }
+
+    fn no_files(_: &Path) -> Option<String> {
+        None
+    }
+
+    /// Whether the call goes to Cranelift with `--all-cranelift`.
+    fn on_cranelift(args: &[OsString]) -> bool {
+        let wrapped = wrap_args(args, Path::new("/b/lib.so"), Mode::AllCranelift, no_files);
+        wrapped.len() == args.len() + 1
+    }
+
     #[test]
     fn the_wrapper_adds_the_backend_once_and_not_to_version_queries() {
         let backend = Path::new("/b/lib.so");
-        let args: Vec<OsString> = ["--crate-name", "x", "src/lib.rs"].map(OsString::from).to_vec();
-        let wrapped = wrap_args(&args, backend);
-        assert_eq!(wrapped.last().unwrap(), "-Zcodegen-backend=/b/lib.so");
-        assert_eq!(wrapped.len(), 4);
-        assert_eq!(wrap_args(&wrapped, backend), wrapped);
-        let version = vec![OsString::from("-vV")];
-        assert_eq!(wrap_args(&version, backend), version);
+        let args = compile(&["-C", "opt-level=3"]);
+        let wrapped = wrap_args(&args, backend, Mode::AllCranelift, no_files);
+        assert_eq!(wrapped.last().unwrap(), "-Zcodegen-backend=/b/lib.so", "optimized or not");
+        assert_eq!(wrapped.len(), args.len() + 1);
+        assert_eq!(wrap_args(&wrapped, backend, Mode::AllCranelift, no_files), wrapped);
+        let version = os(&["-vV"]);
+        assert_eq!(wrap_args(&version, backend, Mode::AllCranelift, no_files), version);
+    }
+
+    #[test]
+    fn by_default_the_wrapper_adds_nothing() {
+        for args in [compile(&[]), compile(&["-C", "opt-level=2"]), os(&["-", "--crate-name", "___", "--print=cfg"])] {
+            assert_eq!(wrap_args(&args, Path::new("/b/lib.so"), Mode::Llvm, no_files), args);
+        }
+    }
+
+    #[test]
+    fn a_command_line_that_names_a_backend_stays_as_it_is() {
+        for named in [&["-Zcodegen-backend=llvm"][..], &["-Z", "codegen-backend=llvm"], &["-Zcodegen_backend=/x.so"]] {
+            let args = compile(named);
+            assert_eq!(wrap_args(&args, Path::new("/b/lib.so"), Mode::AllCranelift, no_files), args, "{named:?}");
+        }
+        // Not a backend: another -Z option, and `codegen-backend` as the value of something else.
+        assert!(on_cranelift(&compile(&["-Z", "time-passes", "--cfg", "codegen-backend"])));
+    }
+
+    #[test]
+    fn a_crate_whose_bitcode_is_wanted_stays_on_llvm() {
+        // What cargo passes under `lto = "fat"` or `"thin"`: the final crate `-C lto=...`, a library LTO reads
+        // `-C linker-plugin-lto`, and one it also links neither flag, so rustc embeds bitcode by default.
+        for lto in [
+            os(&["--crate-name", "bin", "src/main.rs", "-C", "lto=fat"]),
+            os(&["--crate-name", "bin", "src/main.rs", "-C", "lto"]),
+            compile(&["-C", "lto=thin"]),
+            compile(&["-Clto=thin"]),
+            compile(&["--codegen", "lto=fat"]),
+            compile(&["--codegen=linker_plugin_lto"]),
+            os(&["--crate-name", "dep", "src/lib.rs", "-C", "linker-plugin-lto"]),
+            os(&["--crate-name", "dep", "src/lib.rs"]),
+            compile(&["-C", "embed-bitcode=yes"]),
+            compile(&["-C", "lto=off", "-C", "lto=fat"]),
+        ] {
+            assert!(!on_cranelift(&lto), "{lto:?}");
+        }
+        for no_lto in [
+            compile(&[]),
+            compile(&["-C", "lto=off"]),
+            compile(&["-C", "lto=no", "-C", "linker-plugin-lto=n"]),
+            compile(&["-C", "lto=fat", "-C", "lto=false"]),
+            // `-C` takes the next argument, whatever it looks like.
+            compile(&["-C", "debuginfo=2", "--cfg", "lto=fat"]),
+            // cargo's target query: nothing is compiled.
+            os(&["-", "--crate-name", "___", "--print=file-names", "--crate-type", "bin", "--print=cfg"]),
+        ] {
+            assert!(on_cranelift(&no_lto), "{no_lto:?}");
+        }
+    }
+
+    #[test]
+    fn argument_files_are_read_as_rustc_reads_them() {
+        let files = |path: &Path| match path.to_str()? {
+            "lto" => Some("--crate-name\nx\n-C\nlto=fat\n".to_owned()),
+            "off" => Some("-C\r\nlto=off\r\n".to_owned()),
+            "backend" => Some("-Z\ncodegen-backend=llvm\n".to_owned()),
+            "nested" => Some("@lto\n".to_owned()),
+            _ => None,
+        };
+        let wrap = |args: &[&str]| {
+            let args = compile(args);
+            wrap_args(&args, Path::new("/b/lib.so"), Mode::AllCranelift, files).len() == args.len() + 1
+        };
+        assert!(!wrap(&["@lto"]));
+        assert!(wrap(&["@lto", "@off"]), "the last one counts, also across files");
+        assert!(!wrap(&["@off", "-C", "lto"]));
+        assert!(!wrap(&["@backend"]), "a backend named in a file");
+        assert!(wrap(&["@nested"]), "rustc doesn't expand an @ inside a file");
+        assert!(wrap(&["@missing"]), "rustc fails on it; nothing to read");
+        assert!(wrap(&["@shell:lto"]), "a shell-quoted file is not read");
+    }
+
+    #[test]
+    fn the_flag_reads_as_clap_reads_it() {
+        for m in [Mode::Llvm, Mode::AllCranelift] {
+            assert_eq!(Mode::from_flag(if m == Mode::Llvm { "0" } else { "1" }), Some(m));
+        }
+        for (value, mode) in [("1", Mode::AllCranelift), ("TRUE", Mode::AllCranelift), ("off", Mode::Llvm), ("", Mode::Llvm)] {
+            assert_eq!(Mode::from_flag(value), Some(mode), "{value}");
+        }
+        assert_eq!(Mode::from_flag("2"), None);
+        assert_ne!(Mode::Llvm.name(), Mode::AllCranelift.name());
+    }
+
+    #[test]
+    fn a_command_that_never_compiles_is_told_from_a_build() {
+        for no in [&["--version"][..], &["+1.99.1", "clean", "--target-dir", "x"], &["metadata"]] {
+            assert!(!compiles(&os(no)), "{no:?}");
+        }
+        for yes in [&[][..], &["build"], &["nextest", "run"], &["test", "clean"], &["-q", "clean"], &["+1.99.1"]] {
+            assert!(compiles(&os(yes)), "{yes:?}");
+        }
+    }
+
+    #[test]
+    fn cargos_directories_are_asked_for_with_the_same_workspace_and_config() {
+        let args = os(&[
+            "+1.99.1",
+            "build",
+            "--config=a=1",
+            "-p",
+            "x",
+            "--manifest-path",
+            "d/Cargo.toml",
+            "--config",
+            "b.toml",
+            "--",
+            "--config=c",
+        ]);
+        let want = os(&[
+            "+1.99.1",
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+            "d/Cargo.toml",
+            "--config=a=1",
+            "--config",
+            "b.toml",
+        ]);
+        assert_eq!(metadata_args(&args), want);
+        assert_eq!(target_dir_flag(&args), None);
+        assert_eq!(target_dir_flag(&os(&["build", "--target-dir=a"])), Some("a".into()));
+        assert_eq!(target_dir_flag(&os(&["run", "--", "--target-dir", "a"])), None);
+        assert_eq!(target_dir_flag(&os(&["build", "--target-dir"])), None, "cargo says what is missing");
+    }
+
+    #[test]
+    fn only_the_outermost_objects_string_is_read() {
+        let json = r#"{"packages":[{"metadata":{"target_directory":"no"},"name":"target_directory"}],"x":"target_directory","n":[1,{}],"target_directory":"/a \"b\"\\c\u0001\té","build_directory":null,"y":"z"}"#;
+        assert_eq!(top_level_string(json, "target_directory").as_deref(), Some("/a \"b\"\\c\u{1}\té"));
+        assert_eq!(top_level_string(json, "y").as_deref(), Some("z"));
+        assert_eq!(top_level_string(json, "build_directory"), None, "null, not the next string");
+        for bad in ["", "}", "{\"a\":\"b", "{\"a\":\"\\ud800\"}", "[\"a\"]"] {
+            assert_eq!(top_level_string(bad, "a"), None, "{bad}");
+        }
     }
 
     #[test]

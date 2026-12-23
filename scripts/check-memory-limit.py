@@ -15,11 +15,9 @@ runs it. It starts itself again as the same user in a scope with 800 MiB and no 
    Then a process takes memory until the kernel kills something, and that is the rustc, whose oom_score_adj is the
    highest.
 
-rustc builds with LLVM: this is about memory, so no backend is needed. A CARGO that brrrlift runs puts `llvm` in the
-place of a pretend backend.
+rustc builds with LLVM, `brrrlift cargo`'s default, which needs no backend and still waits: this is about memory.
 """
 
-import hashlib
 import os
 import shutil
 import signal
@@ -124,12 +122,9 @@ class World:
         self.dir, self.brrrlift = folder, brrrlift
         self.rustc = f"{sysroot}/bin/rustc"
         clean = {k: v for k, v in os.environ.items() if not k.startswith(("CARGO", "RUST", "BRRRLIFT"))}
-        shim = folder / "cargo"
-        shim.write_text(f'#!/bin/sh\nBRRRLIFT_BACKEND=llvm exec "{sysroot}/bin/cargo" "$@"\n')
-        shim.chmod(0o755)
         self.env = clean | {
             "BRRRLIFT_HOME": str(folder / "home"),
-            "CARGO": str(shim),
+            "CARGO": f"{sysroot}/bin/cargo",
             "CARGO_BUILD_JOBS": "4",
             "CARGO_INCREMENTAL": "0",
             "RUSTC": self.rustc,
@@ -140,17 +135,6 @@ class World:
             path = self.dir / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
-
-    def install(self):
-        """A backend that is only a name, through `brrrlift install`: `brrrlift cargo` wants one."""
-        about = subprocess.run([self.rustc, "-vV"], capture_output=True, text=True, timeout=ONE_SECS, check=True).stdout
-        about = dict(line.split(": ", 1) for line in about.splitlines() if ": " in line)
-        asset = f"librustc_codegen_cranelift-{about['host']}.{'dylib' if 'apple' in about['host'] else 'so'}"
-        text = "not a backend\n"
-        release = f"releases/rustc-{about['release']}"
-        self.write({f"{release}/{asset}": text, f"{release}/SHA256SUMS": f"{hashlib.sha256(text.encode()).hexdigest()}  {asset}\n"})
-        env = self.env | {"BRRRLIFT_RELEASES": f"file://{self.dir}/releases"}
-        subprocess.run([self.brrrlift, "install"], env=env, stdout=subprocess.DEVNULL, timeout=ONE_SECS, check=True)
 
     def build(self, workspace, waits, meanwhile=None):
         """`brrrlift cargo build`: its exit code, its output and how many processes the kernel killed."""
@@ -283,7 +267,6 @@ def inside(brrrlift, sysroot):
     folder = Path(tempfile.mkdtemp(prefix="memory-limit-", dir=Path(brrrlift).parent))
     try:
         world = World(folder, brrrlift, sysroot)
-        world.install()
         check_limits(world)
         check_waits(world)
         check_retry(world)
