@@ -28,15 +28,18 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ### Fixed
 
+- After another backend is installed or built, `--all-cranelift` compiles every crate again, where cargo kept the code of
+  the old one and nothing said so ([#43](https://github.com/tinkworks/brrrlift/issues/43)). The same backend's bytes stay
+  fresh. The old crates stay beside the new ones; in `target/brrrlift`, `brrrlift cargo` removes them when a fourth backend builds.
+  The first `--all-cranelift` build with this version compiles everything once.
 - `brrrlift cargo` or `env` inside a `brrrlift env` environment, or in a test that `brrrlift cargo` runs, no longer makes
   brrrlift its own inner wrapper, which started itself without end.
 - Apple silicon: a program built with the backend catches panics and drops values as they pass, as on Linux
   ([#19](https://github.com/tinkworks/brrrlift/issues/19)). It needs build `-7` or later of the 1.99.1
-  or 1.100.1 backend (`brrrlift install`), or one built with this version. Delete `target/brrrlift` after installing it:
-  cargo doesn't rebuild when only the backend changes.
+  or 1.100.1 backend (`brrrlift install`), or one built with this version.
 - macOS: backtraces of code the backend built name the right functions, files and lines, and lldb stops at a line and
   prints statics of simple types ([#39](https://github.com/tinkworks/brrrlift/issues/39)). It needs build `-8` or later, or one built
-  with this version, and a clean target folder as above.
+  with this version.
 - Apple silicon: `no_std` programs with `panic = "abort"` build again, without a `rust_eh_personality` or with an empty one
   ([#44](https://github.com/tinkworks/brrrlift/issues/44)). Builds `-7` and `-8` broke them; it needs `-9` or later, or one
   built with this version.
@@ -47,11 +50,10 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
   objects, function pointers and atomics in a program built with the backend as in one built with LLVM, where they
   showed raw bytes or a bare pointer, and gdb loads rustc's pretty printers for `Vec`, `String`, `HashMap` and the rest
   ([#49](https://github.com/tinkworks/brrrlift/issues/49)). With `debug = 1` a program now has no types and no
-  statics in its debug info, as on LLVM. It needs build `-11` or later, or one built with this version, and a clean
-  target folder as above.
+  statics in its debug info, as on LLVM. It needs build `-11` or later, or one built with this version.
 - gdb and lldb show arguments and local variables in an unoptimized program with full debuginfo built with the backend
   ([#36](https://github.com/tinkworks/brrrlift/issues/36)): the value, or that there is none. It needs a build that has
-  patch 0008, or one built with this version, and a clean target folder as above.
+  patch 0008, or one built with this version.
 
 ## [0.1.0] - 2026-12-21
 

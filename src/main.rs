@@ -6,6 +6,7 @@ mod ledger;
 mod limits;
 mod patches;
 mod plan;
+mod sweep;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -173,6 +174,10 @@ fn run(cli: Cli) -> Result<(), Fail> {
                 && let Some(dir) = own_target_dir(&vars, &args)
             {
                 claim_target_dir(&dir, mode.get(), |part, file| fs::hard_link(part, file))?;
+                // Only in the directory that is brrrlift's own: nobody else's crates are there.
+                if vars.iter().any(|(name, _)| *name == "CARGO_TARGET_DIR") && plan::target_dir_flag(&args).is_none() {
+                    note_backend(&dir, &vars)?;
+                }
             }
             let status = cargo().args(&args).envs(vars).status().map_err(|e| format!("can't run cargo: {e}"))?;
             match status.code() {
@@ -193,6 +198,16 @@ fn run(cli: Cli) -> Result<(), Fail> {
     }
 }
 
+/// `sweep::note_backend` for the backend in `vars`, saying what it tells. Its failure is said and stops no build.
+fn note_backend(dir: &Path, vars: &[(&'static str, OsString)]) -> Result<(), Fail> {
+    let backend = vars.iter().find(|(name, _)| *name == "BRRRLIFT_BACKEND").map_or(Path::new(""), |(_, path)| Path::new(path));
+    match sweep::note_backend(dir, &backend_id(backend)?) {
+        Ok(told) => told.into_iter().for_each(|t| eprintln!("brrrlift: {t}")),
+        Err(e) => eprintln!("brrrlift: can't limit what old backends leave: {e}"),
+    }
+    Ok(())
+}
+
 /// Runs rustc (or the wrapper that was set before brrrlift's, such as sccache) with the backend. With a ledger
 /// (`BRRRLIFT_LEDGER`), a compile first waits until what it needed last time fits in the memory that is free, and one
 /// the kernel kills for lack of memory runs once more, alone.
@@ -204,20 +219,16 @@ fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Under `cargo clippy` the first argument is clippy-driver, and rustc comes before `-vV`.
+    if args.last().is_some_and(|a| a == "-vV") && wrapper_mode() == Ok(plan::Mode::AllCranelift) {
+        return version(backend, rustc, args);
+    }
     // Only a compile on the backend needs `-Z`; one left on LLVM runs as plain cargo would run it.
     let on_backend = wrapped.len() > args.len();
     let args = wrapped;
-    let inner = env::var_os("BRRRLIFT_INNER_WRAPPER").filter(|w| !w.is_empty());
     // Through an inner wrapper such as sccache, rustc may run in another process tree: its peak is not measured here.
-    let measured = inner.is_none();
-    let mut command = match inner {
-        Some(inner) => {
-            let mut c = Command::new(inner);
-            c.arg(rustc);
-            c
-        }
-        None => Command::new(rustc),
-    };
+    let measured = env::var_os("BRRRLIFT_INNER_WRAPPER").is_none_or(|w| w.is_empty());
+    let mut command = through_inner_wrapper(rustc);
     // `-Z` needs it, and only rustc gets it: cargo and build scripts still see a stable compiler.
     // No ledger for it: a rustc that a proc macro starts would wait for the one it runs inside, and that one for it.
     command.args(&args).env_remove("BRRRLIFT_LEDGER");
@@ -286,6 +297,51 @@ fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
     exit_code(status)
 }
 
+/// Answers cargo's `rustc -vV` with rustc's own lines and one that names the backend by its bytes. cargo hashes all of it
+/// into every crate's fingerprint, and for a stable rustc into the crate's `-C metadata` and file names too, so another
+/// backend compiles every crate again, away from the old one's incremental files. Without a backend to read it fails.
+fn version(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
+    let mut command = through_inner_wrapper(rustc);
+    let out = match command.args(args).stderr(Stdio::inherit()).output() {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("brrrlift: can't run {}: {e}", rustc.to_string_lossy());
+            return ExitCode::FAILURE;
+        }
+    };
+    if !out.status.success() {
+        return exit_code(Ok(out.status));
+    }
+    let said = backend_id(backend).and_then(|id| {
+        let text = [out.stdout.trim_ascii_end(), format!("\nbrrrlift-backend: {id}\n").as_bytes()].concat();
+        std::io::stdout().write_all(&text).map_err(|e| format!("can't write rustc's version: {e}"))
+    });
+    match said {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("brrrlift: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The SHA-256 of the backend's file: the same bytes installed again are the same backend.
+fn backend_id(backend: &Path) -> Result<String, String> {
+    fs::read(backend).map(|bytes| sha256(&bytes)).map_err(|e| format!("can't read the backend {}: {e}", backend.display()))
+}
+
+/// `rustc`, run by the wrapper that was set before brrrlift's, if any.
+fn through_inner_wrapper(rustc: &OsString) -> Command {
+    match env::var_os("BRRRLIFT_INNER_WRAPPER").filter(|w| !w.is_empty()) {
+        Some(inner) => {
+            let mut c = Command::new(inner);
+            c.arg(rustc);
+            c
+        }
+        None => Command::new(rustc),
+    }
+}
+
 /// Starts `command` and waits for it; the ticket, if any, notes its PID while it runs. When its stderr is piped, also the
 /// thread that passes it on, which ends when nobody holds that stderr open any more.
 fn run_rustc(
@@ -330,17 +386,20 @@ fn pass_on(from: impl Read, mut to: impl Write) {
     }
 }
 
-/// `plan::wrap_args` with the mode `brrrlift cargo` passes in `BRRRLIFT_ALL_CRANELIFT`, reading `@file` arguments.
-/// Unset, every crate goes to Cranelift: that is what an older `brrrlift env`'s output, which lacks it, asked for.
+/// `plan::wrap_args` in the wrapper's mode, reading `@file` arguments.
 fn wrap_args(args: &[OsString], backend: &Path) -> Result<Vec<OsString>, String> {
-    let mode = match env::var_os("BRRRLIFT_ALL_CRANELIFT") {
-        None => plan::Mode::AllCranelift,
-        Some(value) => value
-            .to_str()
-            .and_then(plan::Mode::from_flag)
-            .ok_or_else(|| format!("BRRRLIFT_ALL_CRANELIFT is {}: 1 or 0", value.display()))?,
-    };
-    Ok(plan::wrap_args(args, backend, mode, |path| fs::read_to_string(path).ok()))
+    Ok(plan::wrap_args(args, backend, wrapper_mode()?, |path| fs::read_to_string(path).ok()))
+}
+
+/// The mode `brrrlift cargo` passes to the wrapper in `BRRRLIFT_ALL_CRANELIFT`. Unset, every crate goes to Cranelift:
+/// that is what an older `brrrlift env`'s output, which lacks it, asked for.
+fn wrapper_mode() -> Result<plan::Mode, String> {
+    match env::var_os("BRRRLIFT_ALL_CRANELIFT") {
+        None => Ok(plan::Mode::AllCranelift),
+        Some(value) => {
+            value.to_str().and_then(plan::Mode::from_flag).ok_or_else(|| format!("BRRRLIFT_ALL_CRANELIFT is {}: 1 or 0", value.display()))
+        }
+    }
 }
 
 /// What says on stderr that the default left every crate on LLVM, and why.
@@ -401,8 +460,8 @@ fn own_target_dir(vars: &[(&'static str, OsString)], args: &[OsString]) -> Optio
     (!dir.is_empty()).then(|| dir.into())
 }
 
-/// Marks the target directory `dir` with the mode, or fails if another mode built there: cargo would take that build's
-/// crates as up to date. `link` is `fs::hard_link`, which not every file system has.
+/// Marks the target directory `dir` with the mode, or fails if another mode built there: one build's crates
+/// and programs would replace or pile up beside the other's. `link` is `fs::hard_link`, which not every file system has.
 fn claim_target_dir(dir: &Path, mode: plan::Mode, link: impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), Fail> {
     if new_target_dir(dir, mode) {
         return Ok(());
@@ -585,9 +644,12 @@ fn cargo_env(
     mode: plan::Mode,
     args: &[OsString],
 ) -> Result<Vec<(&'static str, OsString)>, Fail> {
-    let backend = match mode {
-        plan::Mode::Llvm => OsString::new(),
-        plan::Mode::AllCranelift => installed(toolchain, tag)?.1.into_os_string(),
+    let (stable, backend) = match mode {
+        plan::Mode::Llvm => (true, OsString::new()),
+        plan::Mode::AllCranelift => {
+            let (rustc, path) = installed(toolchain, tag)?;
+            (rustc.is_stable(), path.into_os_string())
+        }
     };
     let me = env::current_exe().map_err(|e| format!("can't find brrrlift's own path: {e}"))?;
     let mut vars = vec![
@@ -596,6 +658,16 @@ fn cargo_env(
         ("BRRRLIFT_INNER_WRAPPER", inner_wrapper(&me)),
         ("RUSTC_WRAPPER", me.into_os_string()),
     ];
+    if mode == plan::Mode::AllCranelift {
+        // cargo keeps what `rustc -vV` said for as long as rustc and the wrapper are the same files; the backend, which
+        // the wrapper names there (`version`), is neither.
+        vars.push(("CARGO_CACHE_RUSTC_INFO", OsString::from("0")));
+        if !stable {
+            // A nightly cargo leaves `-vV` out of `-C metadata` otherwise, and rustc would take the old backend's incremental
+            // files where the new backend has the same path.
+            vars.push(("CARGO_UNSTABLE_SEPARATE_NIGHTLIES", OsString::from("true")));
+        }
+    }
     // An LLVM build and a Cranelift build never share a target directory: switching would rebuild everything.
     if mode == plan::Mode::AllCranelift && env::var_os("CARGO_TARGET_DIR").is_none() {
         vars.push(("CARGO_TARGET_DIR", OsString::from("target/brrrlift")));
