@@ -82,12 +82,20 @@ class Comparison:
 
 
 def stops(source, llvm, clif, result):
-    if [stop[:2] for stop in llvm] != [stop[:2] for stop in clif]:
-        result.errors.append("the two builds don't stop at the same places")
-        return 0
     lines = open(source).read().splitlines()
     asked = 0
-    for (function, line, theirs), (_, _, ours) in zip(llvm, clif):
+    # LLVM's debug info has frames for calls that rustc inlined, so a caller may be further out there. Every place
+    # that asks for something must be on both.
+    places = [[stop[:2] for stop in build] for build in (llvm, clif)]
+    matcher = difflib.SequenceMatcher(None, *places, autojunk=False)
+    for kind, i, j, k, m in matcher.get_opcodes():
+        for build, (function, line) in [("LLVM", at) for at in places[0][i:j]] + [("the backend", at) for at in places[1][k:m]]:
+            if kind != "equal" and "//" in lines[line - 1]:
+                result.error(function, line, f"only {build} stops here")
+            elif kind != "equal":
+                print(f"only on {build}: a frame of {function}, line {line}")
+    pairs = [(llvm[i + n], clif[k + n]) for i, k, length in matcher.get_matching_blocks() for n in range(length)]
+    for (function, line, theirs), (_, _, ours) in pairs:
         result.compare(function, line, [theirs], ours)
         if sorted(key[0] for key in theirs) != sorted(key[0] for key in ours):
             result.error(function, line, f"variables {sorted(ours)} on the backend, {sorted(theirs)} on LLVM")

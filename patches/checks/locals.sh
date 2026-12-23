@@ -46,7 +46,7 @@ compile() { # <output> <flags...>
 # More rounds than either build needs: the ones after the program's end print nothing locals.py reads.
 gdb_session() { # <stops or steps> <program>
   local args=(-ex 'set pagination off' -ex 'set debuginfod enabled off' -ex 'set print frame-arguments none'
-    -ex 'set print elements 20') show=(-ex 'echo ==variables\n' -ex 'info args' -ex 'info locals' -ex 'echo ==end\n')
+    -ex 'set print elements 20' -ex 'set print symbol off') show=(-ex 'echo ==variables\n' -ex 'info args' -ex 'info locals' -ex 'echo ==end\n')
   if [[ $1 == stops ]]; then
     args+=(-ex 'break locals::stop' -ex run)
     for ((i = 0; i < 70; i++)); do
