@@ -1,0 +1,12 @@
+name	half
+url	https://github.com/starkat99/half-rs
+commit	8cc891f3e4aad956eca7fa79b1f42f87ecd141ae
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	45 tests: 45 passed; build 16 s, tests 1 s, target 261 MB, nextest exit 0
+clif	45 tests: 45 passed; build 15 s, tests 1 s, target 269 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

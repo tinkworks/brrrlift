@@ -1,0 +1,12 @@
+name	safe_arch
+url	https://github.com/Lokathor/safe_arch
+commit	d45ee8c53c38fdddee2eade0a5ddef1a3c677b4c
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	262 tests: 262 passed; build 3 s, tests 1 s, target 33 MB, nextest exit 0
+clif	7 tests: 7 passed; build 1 s, tests 0 s, target 22 MB, nextest exit 0
+differences	255: 255 not rerun on both sides (5 and 0 of 5)
+unsupported in test binaries	0

@@ -259,7 +259,11 @@ releases need. Releases that exist now were published before the setting, so the
   `rsqrt` return the exact quotient, not the hardware's approximation, and are only held to its error bound on
   normal inputs (on a subnormal input, and for `rcp` a result too small to be normal, they differ from the hardware).
   Other `std::arch` intrinsics may still be missing: such code aborts naming the intrinsic, and the abort takes the
-  whole test binary, with every test after it.
+  whole test binary, with every test after it. [`docs/corpus.md`](docs/corpus.md) compares every tinkworks
+  repository's tests, and those of 14 widely used crates, test by test between LLVM and Cranelift: no wrong answer seen
+  (11 tests that ran out of time have none), and five causes of difference, among them `_mm_min_pd`/`_mm_max_pd` (missing from build 5, #56), `cfg(target_feature)` (only SSE2 under
+  Cranelift) and more stack per call. Build and tests together took 9%
+  longer on Cranelift over the 32 repositories (one run each, 4-CPU Xeon VM, x86_64 Linux, 2026-12-22).
 - Tests that time a panic closely can fail: Cranelift's binaries are bigger (2.6 times, for spectra's daemon tests), and the
   first backtrace of a process reads all of it (spectra's 30 ms deadline, `docs/ci-jobs.md`). `RUST_BACKTRACE=0` is the fix.
 - **Inline asm, backtraces and debuggers**: `Backends` tests them against LLVM for 1.99.1 and 1.100.1 on each host it

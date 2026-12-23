@@ -1,0 +1,12 @@
+name	num-bigint
+url	https://github.com/rust-num/num-bigint
+commit	65330056d6c00def4c6cda78c87453f4c2a76913
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	168 tests: 168 passed; build 5 s, tests 2 s, target 84 MB, nextest exit 0
+clif	168 tests: 168 passed; build 4 s, tests 3 s, target 87 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

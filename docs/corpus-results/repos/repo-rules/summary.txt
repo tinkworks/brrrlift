@@ -1,0 +1,12 @@
+name	repo-rules
+url	https://github.com/tinkworks/repo-rules
+commit	074bcd7a12abeabeab7db5211ea95e9baf43c721
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	103 tests: 98 passed, 5 failed; build 12 s, tests 2 s, target 184 MB, nextest exit 100
+clif	103 tests: 98 passed, 5 failed; build 10 s, tests 2 s, target 208 MB, nextest exit 100
+differences	0
+unsupported in test binaries	0

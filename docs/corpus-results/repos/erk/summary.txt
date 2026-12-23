@@ -1,0 +1,12 @@
+name	erk
+url	https://github.com/tinkworks/erk
+commit	3c229206c37c660ff80e24dbdf37b9dfc764338f
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	611 tests: 611 passed; build 28 s, tests 68 s, target 357 MB, nextest exit 0
+clif	611 tests: 611 passed; build 22 s, tests 87 s, target 408 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

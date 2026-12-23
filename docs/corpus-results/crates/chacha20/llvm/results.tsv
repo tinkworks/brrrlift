@@ -1,0 +1,4 @@
+chacha20::kats	chacha20test::chacha20_keystream	PASS
+chacha20::kats	chacha20_seek	PASS
+chacha20::kats	chacha20test::chacha20_encryption	PASS
+chacha20::kats	chacha20_core	PASS

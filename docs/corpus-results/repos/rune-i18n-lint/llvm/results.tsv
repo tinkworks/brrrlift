@@ -1,0 +1,2 @@
+rune-i18n-lint::cli	prints_its_version	PASS
+rune-i18n-lint::cli	checking_nothing_is_not_a_pass	PASS

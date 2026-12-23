@@ -1,0 +1,12 @@
+name	crossbeam
+url	https://github.com/crossbeam-rs/crossbeam
+commit	2920c984290229ab4e0ca0452ef09e48a82063f3
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	-p crossbeam-utils -p crossbeam-epoch
+llvm	102 tests: 102 passed; build 7 s, tests 3 s, target 146 MB, nextest exit 0
+clif	102 tests: 102 passed; build 6 s, tests 3 s, target 148 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0
