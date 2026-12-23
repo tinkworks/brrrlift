@@ -70,21 +70,26 @@ enum Cmd {
         #[arg(long)]
         tag: Option<String>,
     },
-    /// Prints the environment that makes cargo build with the backend, as `NAME=value` lines.
+    /// Prints the environment that makes cargo build as `brrrlift cargo` does, as `NAME=value` lines.
     Env {
         #[arg(long)]
         toolchain: Option<String>,
-        /// The installed release to use (default: the newest build installed).
+        /// The installed release to use, with --all-cranelift (default: the newest build installed).
         #[arg(long)]
         tag: Option<String>,
+        #[command(flatten)]
+        mode: ModeArg,
     },
-    /// Runs cargo with the backend, in its own target directory (`target/brrrlift` unless one is set).
+    /// Runs cargo: by default as it is, every crate on LLVM; with --all-cranelift on the backend, in its own target
+    /// directory (`target/brrrlift` unless one is set).
     Cargo {
         #[arg(long)]
         toolchain: Option<String>,
-        /// The installed release to use (default: the newest build installed).
+        /// The installed release to use, with --all-cranelift (default: the newest build installed).
         #[arg(long)]
         tag: Option<String>,
+        #[command(flatten)]
+        mode: ModeArg,
         /// cargo's arguments.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         args: Vec<OsString>,
@@ -92,6 +97,28 @@ enum Cmd {
     /// Prints the memory limits read here, where from, the budget they give, and whether rustcs wait for memory. Exits 3
     /// if one couldn't be read.
     Limits,
+}
+
+/// Which crates go to Cranelift.
+#[derive(clap::Args)]
+struct ModeArg {
+    /// Every crate on Cranelift, except one whose bitcode LTO reads: the fastest cold build, for builds whose tests are
+    /// short or run elsewhere (output in target/brrrlift). Without it, every crate stays on LLVM: no project measured
+    /// built and tested faster on Cranelift for sure (docs/ci-jobs.md).
+    #[arg(long, env = "BRRRLIFT_ALL_CRANELIFT", value_parser = all_cranelift, action = clap::ArgAction::SetTrue)]
+    all_cranelift: bool,
+}
+
+impl ModeArg {
+    fn get(&self) -> plan::Mode {
+        if self.all_cranelift { plan::Mode::AllCranelift } else { plan::Mode::Llvm }
+    }
+}
+
+/// `BRRRLIFT_ALL_CRANELIFT`'s value, read as the wrapper reads it: empty is off, as a workflow's `${{ ... }}` without a
+/// value sets it.
+fn all_cranelift(value: &str) -> Result<bool, String> {
+    plan::Mode::from_flag(value).map(|m| m == plan::Mode::AllCranelift).ok_or_else(|| "expected 1 or 0".into())
 }
 
 /// A failure, and the exit code it ends with.
@@ -134,18 +161,20 @@ fn run(cli: Cli) -> Result<(), Fail> {
             println!("{}", installed(toolchain.as_deref(), tag.as_deref())?.1.display());
             Ok(())
         }
-        Cmd::Env { toolchain, tag } => {
-            for (name, value) in cargo_env(toolchain.as_deref(), tag.as_deref())? {
+        Cmd::Env { toolchain, tag, mode } => {
+            for (name, value) in mode_env(toolchain.as_deref(), tag.as_deref(), mode.get(), &[])? {
                 println!("{name}={}", value.to_string_lossy());
             }
             Ok(())
         }
-        Cmd::Cargo { toolchain, tag, args } => {
-            let status = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-                .args(&args)
-                .envs(cargo_env(toolchain.as_deref(), tag.as_deref())?)
-                .status()
-                .map_err(|e| format!("can't run cargo: {e}"))?;
+        Cmd::Cargo { toolchain, tag, mode, args } => {
+            let vars = mode_env(toolchain.as_deref(), tag.as_deref(), mode.get(), &args)?;
+            if plan::compiles(&args)
+                && let Some(dir) = own_target_dir(&vars, &args)
+            {
+                claim_target_dir(&dir, mode.get(), |part, file| fs::hard_link(part, file))?;
+            }
+            let status = cargo().args(&args).envs(vars).status().map_err(|e| format!("can't run cargo: {e}"))?;
             match status.code() {
                 Some(0) => Ok(()),
                 code => Err(Fail(code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1), format!("cargo exited with {status}"))),
@@ -168,7 +197,16 @@ fn run(cli: Cli) -> Result<(), Fail> {
 /// (`BRRRLIFT_LEDGER`), a compile first waits until what it needed last time fits in the memory that is free, and one
 /// the kernel kills for lack of memory runs once more, alone.
 fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
-    let args = plan::wrap_args(args, backend);
+    let wrapped = match wrap_args(args, backend) {
+        Ok(wrapped) => wrapped,
+        Err(message) => {
+            eprintln!("brrrlift: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Only a compile on the backend needs `-Z`; one left on LLVM runs as plain cargo would run it.
+    let on_backend = wrapped.len() > args.len();
+    let args = wrapped;
     let inner = env::var_os("BRRRLIFT_INNER_WRAPPER").filter(|w| !w.is_empty());
     // Through an inner wrapper such as sccache, rustc may run in another process tree: its peak is not measured here.
     let measured = inner.is_none();
@@ -182,7 +220,10 @@ fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
     };
     // `-Z` needs it, and only rustc gets it: cargo and build scripts still see a stable compiler.
     // No ledger for it: a rustc that a proc macro starts would wait for the one it runs inside, and that one for it.
-    command.args(&args).env("RUSTC_BOOTSTRAP", "1").env_remove("BRRRLIFT_LEDGER");
+    command.args(&args).env_remove("BRRRLIFT_LEDGER");
+    if on_backend {
+        command.env("RUSTC_BOOTSTRAP", "1");
+    }
     let sys = Sys::new();
     let unit = Unit::from_args(&args);
     // The switch is read here too: `brrrlift env` may have been run before it was set.
@@ -289,6 +330,165 @@ fn pass_on(from: impl Read, mut to: impl Write) {
     }
 }
 
+/// `plan::wrap_args` with the mode `brrrlift cargo` passes in `BRRRLIFT_ALL_CRANELIFT`, reading `@file` arguments.
+/// Unset, every crate goes to Cranelift: that is what an older `brrrlift env`'s output, which lacks it, asked for.
+fn wrap_args(args: &[OsString], backend: &Path) -> Result<Vec<OsString>, String> {
+    let mode = match env::var_os("BRRRLIFT_ALL_CRANELIFT") {
+        None => plan::Mode::AllCranelift,
+        Some(value) => value
+            .to_str()
+            .and_then(plan::Mode::from_flag)
+            .ok_or_else(|| format!("BRRRLIFT_ALL_CRANELIFT is {}: 1 or 0", value.display()))?,
+    };
+    Ok(plan::wrap_args(args, backend, mode, |path| fs::read_to_string(path).ok()))
+}
+
+/// What says on stderr that the default left every crate on LLVM, and why.
+const ON_LLVM: &str = "brrrlift: every crate on LLVM, as plain cargo builds it: no project measured built and tested faster \
+                       on Cranelift for sure, and one took up to 84% longer (docs/ci-jobs.md). --all-cranelift for the fastest \
+                       cold build";
+
+/// The environment `brrrlift cargo` runs cargo with in `mode`; by default it says on stderr that every crate stays on
+/// LLVM, and refuses a `--tag`, which would pick a backend that nothing uses.
+fn mode_env(
+    toolchain: Option<&str>,
+    tag: Option<&str>,
+    mode: plan::Mode,
+    args: &[OsString],
+) -> Result<Vec<(&'static str, OsString)>, Fail> {
+    if mode == plan::Mode::Llvm {
+        if let Some(tag) = tag {
+            return Err(format!("--tag {tag} names a backend, and every crate stays on LLVM without --all-cranelift: add it").into());
+        }
+        eprintln!("{ON_LLVM}");
+    }
+    cargo_env(toolchain, tag, mode, args)
+}
+
+/// The cargo to run: `$CARGO`, else the one on the path.
+fn cargo() -> Command {
+    Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+}
+
+/// The target and build directories cargo would use for `args`, as `cargo metadata` names them; `target` and `build`
+/// stand in for `CARGO_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` when given. A cargo older than build directories names
+/// none. `None` when cargo can't say: no workspace here, or an argument it doesn't take (cargo then says so itself).
+fn cargo_dirs(
+    args: &[OsString],
+    toolchain: Option<&str>,
+    target: Option<&OsString>,
+    build: Option<&OsString>,
+) -> Option<(PathBuf, Option<PathBuf>)> {
+    let mut command = cargo();
+    command.args(plan::metadata_args(args)).stdin(Stdio::null()).stderr(Stdio::null());
+    command.envs(toolchain.map(|t| ("RUSTUP_TOOLCHAIN", t)));
+    command.envs(target.map(|t| ("CARGO_TARGET_DIR", t))).envs(build.map(|b| ("CARGO_BUILD_BUILD_DIR", b)));
+    let out = command.output().ok().filter(|o| o.status.success())?;
+    let json = String::from_utf8(out.stdout).ok()?;
+    let dir = |key| plan::top_level_string(&json, key).map(PathBuf::from);
+    Some((dir("target_directory")?, dir("build_directory")))
+}
+
+/// The name of the file in a target directory that says which mode built it.
+const MODE_FILE: &str = "brrrlift-mode";
+
+/// The target directory that is brrrlift's or the caller's own: `--target-dir`, else `CARGO_TARGET_DIR` as brrrlift sets
+/// it, else as it is set outside. `None` for cargo's config or its default, which are left alone, and for an empty one,
+/// which cargo refuses.
+fn own_target_dir(vars: &[(&'static str, OsString)], args: &[OsString]) -> Option<PathBuf> {
+    let set = || vars.iter().find(|(name, _)| *name == "CARGO_TARGET_DIR").map(|(_, dir)| dir.clone());
+    let dir = plan::target_dir_flag(args).or_else(set).or_else(|| env::var_os("CARGO_TARGET_DIR"))?;
+    (!dir.is_empty()).then(|| dir.into())
+}
+
+/// Marks the target directory `dir` with the mode, or fails if another mode built there: cargo would take that build's
+/// crates as up to date. `link` is `fs::hard_link`, which not every file system has.
+fn claim_target_dir(dir: &Path, mode: plan::Mode, link: impl Fn(&Path, &Path) -> std::io::Result<()>) -> Result<(), Fail> {
+    if new_target_dir(dir, mode) {
+        return Ok(());
+    }
+    let file = dir.join(MODE_FILE);
+    match fs::read_to_string(&file) {
+        Ok(had) if had.trim() == mode.name() => return Ok(()),
+        Ok(had) if had.trim().is_empty() => {
+            return Err(format!("{} is empty: remove it, or give this build another target directory", file.display()).into());
+        }
+        Ok(had) => {
+            return Err(format!(
+                "{} holds a build in mode {}, not {}: give each mode its own target directory, or `cargo clean` it",
+                dir.display(),
+                had.trim(),
+                mode.name()
+            )
+            .into());
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", file.display()).into()),
+        Err(_) => {}
+    }
+    // Written whole beside it, then linked into place: a stop halfway leaves no file that names a mode, and of two
+    // runs at once in different modes, one gets the directory and the other fails above.
+    fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    let part = dir.join(format!("{MODE_FILE}.{}", std::process::id()));
+    let text = format!("{}\n", mode.name());
+    fs::write(&part, &text).map_err(|e| format!("{}: {e}", part.display()))?;
+    let linked = link(&part, &file);
+    let _ = fs::remove_file(&part);
+    let exists = |e: &std::io::Error| e.kind() == std::io::ErrorKind::AlreadyExists;
+    let marked = match linked {
+        Err(e) if !exists(&e) => {
+            // No hard links here (exFAT): only the first run creates the file. A stop before it is written leaves it empty,
+            // which is refused above.
+            fs::OpenOptions::new().write(true).create_new(true).open(&file).and_then(|mut f| f.write_all(text.as_bytes()))
+        }
+        linked => linked,
+    };
+    match marked {
+        Ok(()) => Ok(()),
+        Err(e) if exists(&e) => claim_target_dir(dir, mode, link),
+        Err(e) => Err(format!("{}: {e}", file.display()).into()),
+    }
+}
+
+/// A `CACHEDIR.TAG` (<https://bford.info/cachedir/>), known by its first line: `cargo clean --target-dir` deletes no directory
+/// without one, and backup tools skip one that has it.
+const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# Created by brrrlift, for cargo's target directory.\n";
+
+/// The property list "com.apple.backupd", in hex: the value of the attribute that keeps a folder out of Time Machine.
+const BACKUP_EXCLUDED: &str = "62706c6973743030\
+                               5f1011636f6d2e6170706c652e6261636b757064\
+                               08000000000000010100000000000000010000000000000000000000000000001c";
+
+/// Makes `dir`, if there is none yet, as cargo makes a target directory (which it tags only when it makes it itself) and
+/// marked with the mode. Made beside its place and renamed, so it only ever appears whole. False when it is there
+/// already, or can't be made this way: the caller then marks it, or says what is wrong.
+fn new_target_dir(dir: &Path, mode: plan::Mode) -> bool {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else { return false };
+    if fs::symlink_metadata(dir).is_ok() {
+        return false;
+    }
+    let mut scratch = OsString::from(".");
+    scratch.push(name);
+    scratch.push(format!(".{}", std::process::id()));
+    let scratch = parent.join(scratch);
+    // One left by a run that was killed and had this PID.
+    let _ = fs::remove_dir_all(&scratch);
+    let filled = fs::create_dir_all(parent)
+        .and_then(|()| fs::create_dir(&scratch))
+        .and_then(|()| fs::write(scratch.join("CACHEDIR.TAG"), CACHEDIR_TAG))
+        .and_then(|()| fs::write(scratch.join(MODE_FILE), format!("{}\n", mode.name())));
+    if filled.is_ok() && cfg!(target_os = "macos") {
+        // As cargo does, without failing over it: Time Machine doesn't read the tag. Not with `tmutil addexclusion`, which
+        // writes the same attribute but took 11 s on a Mac (2026-12-22).
+        let exclude = ["-wx", "com.apple.metadata:com_apple_backup_excludeItem", BACKUP_EXCLUDED];
+        let _ = Command::new("/usr/bin/xattr").args(exclude).arg(&scratch).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    let placed = filled.is_ok() && fs::rename(&scratch, dir).is_ok();
+    if !placed {
+        let _ = fs::remove_dir_all(&scratch);
+    }
+    placed
+}
+
 /// Whether cargo takes this line for the notice: a JSON object whose `artifact` ends in `.rmeta`, whatever `emit` says.
 /// Before Rust 1.73 it had no `$message_type`. A quote inside a path is written `\"`, so `.rmeta"` is the path's end.
 fn is_metadata_notice(line: &[u8]) -> bool {
@@ -360,33 +560,70 @@ fn say(sys: &Sys, line: &str) {
     eprint!("{line}");
 }
 
-/// The environment `brrrlift cargo` runs cargo with. Not cargo's job count: its default follows a container's CPU quota,
-/// and memory is what the waits are for.
-fn cargo_env(toolchain: Option<&str>, tag: Option<&str>) -> Result<Vec<(&'static str, OsString)>, Fail> {
-    let (_, backend) = installed(toolchain, tag)?;
+/// The wrapper to run inside brrrlift: the `RUSTC_WRAPPER` that is set. When that is brrrlift itself (inside
+/// `brrrlift env`'s environment, or a test that `brrrlift cargo` runs), the one inside it: brrrlift as its own inner
+/// wrapper would start itself without end.
+fn inner_wrapper(me: &Path) -> OsString {
+    let is_brrrlift = |w: &OsString| {
+        let w = Path::new(w);
+        w.file_stem() == Some("brrrlift".as_ref()) || (w.file_name().is_some() && w.file_name() == me.file_name())
+    };
+    ["RUSTC_WRAPPER", "BRRRLIFT_INNER_WRAPPER"]
+        .into_iter()
+        .map(|name| env::var_os(name).unwrap_or_default())
+        .find(|w| !is_brrrlift(w))
+        .unwrap_or_default()
+}
+
+/// The environment `brrrlift cargo` runs cargo with `args` with. Not cargo's job count: its default follows a container's
+/// CPU quota, and memory is what the waits are for. brrrlift is the wrapper in both modes, for the waits; by default it
+/// adds nothing to rustc's command line, needs no backend (`BRRRLIFT_BACKEND` is empty) and leaves cargo its own target
+/// directory, as plain cargo would build there.
+fn cargo_env(
+    toolchain: Option<&str>,
+    tag: Option<&str>,
+    mode: plan::Mode,
+    args: &[OsString],
+) -> Result<Vec<(&'static str, OsString)>, Fail> {
+    let backend = match mode {
+        plan::Mode::Llvm => OsString::new(),
+        plan::Mode::AllCranelift => installed(toolchain, tag)?.1.into_os_string(),
+    };
     let me = env::current_exe().map_err(|e| format!("can't find brrrlift's own path: {e}"))?;
     let mut vars = vec![
-        ("BRRRLIFT_BACKEND", backend.into_os_string()),
+        ("BRRRLIFT_BACKEND", backend),
+        ("BRRRLIFT_ALL_CRANELIFT", OsString::from(if mode == plan::Mode::AllCranelift { "1" } else { "0" })),
+        ("BRRRLIFT_INNER_WRAPPER", inner_wrapper(&me)),
         ("RUSTC_WRAPPER", me.into_os_string()),
-        ("BRRRLIFT_INNER_WRAPPER", env::var_os("RUSTC_WRAPPER").unwrap_or_default()),
     ];
     // An LLVM build and a Cranelift build never share a target directory: switching would rebuild everything.
-    let target = env::var_os("CARGO_TARGET_DIR").map_or_else(
-        || {
-            vars.push(("CARGO_TARGET_DIR", OsString::from("target/brrrlift")));
-            PathBuf::from("target/brrrlift")
-        },
-        PathBuf::from,
-    );
+    if mode == plan::Mode::AllCranelift && env::var_os("CARGO_TARGET_DIR").is_none() {
+        vars.push(("CARGO_TARGET_DIR", OsString::from("target/brrrlift")));
+    }
+    let own = own_target_dir(&vars, args);
+    // For `cargo clean` too: it empties the build directory as well, and the configured one is the LLVM build's.
+    if mode == plan::Mode::AllCranelift
+        && let Some(dir) = &own
+        && let Some(build) = build_dir(args, toolchain, dir.as_os_str().to_owned())?
+    {
+        vars.push(("CARGO_BUILD_BUILD_DIR", build));
+    }
     let (sys, setting) = (Sys::new(), Setting::read());
     if setting != Setting::Off {
         for p in Limits::read(&sys).problems {
             eprintln!("brrrlift: {p}");
         }
     }
-    let ledger = if setting.waits(&sys) {
-        let cwd = env::current_dir().map_err(|e| format!("can't read the current directory: {e}"))?;
-        cwd.join(target).join(".brrrlift-ledger").into_os_string()
+    let ledger = if setting.waits(&sys) && plan::compiles(args) {
+        let target = own.or_else(|| Some(cargo_dirs(args, toolchain, None, None)?.0));
+        match target {
+            Some(target) => {
+                let cwd = env::current_dir().map_err(|e| format!("can't read the current directory: {e}"))?;
+                cwd.join(target).join(".brrrlift-ledger").into_os_string()
+            }
+            // No workspace here (`cargo install`): no target directory to keep it in.
+            None => home()?.join("ledger").into_os_string(),
+        }
     } else {
         // Empty, so one set outside doesn't count: rustcs start as cargo starts them.
         OsString::new()
@@ -396,6 +633,35 @@ fn cargo_env(toolchain: Option<&str>, tag: Option<&str>) -> Result<Vec<(&'static
         vars.push(("RUSTUP_TOOLCHAIN", t.into()));
     }
     Ok(vars)
+}
+
+/// `CARGO_BUILD_BUILD_DIR` for `--all-cranelift`: `target` where cargo's config names a build directory, which holds
+/// the compiled crates and which the LLVM build uses too; `None` where it names none. It is left out then because a build
+/// script that runs cargo with a target directory of its own would inherit it, and wait for the build it is part of.
+fn build_dir(args: &[OsString], toolchain: Option<&str>, target: OsString) -> Result<Option<OsString>, Fail> {
+    let build = match cargo_dirs(args, toolchain, Some(&target), None) {
+        Some((dir, Some(build))) if build != dir => build,
+        Some(_) => return Ok(None),
+        // `brrrlift env` outside a workspace: the build may be in any, so only a build directory set here is known.
+        None if args.is_empty() && env::var_os("CARGO_BUILD_BUILD_DIR").is_none() => {
+            eprintln!(
+                "brrrlift: no workspace here, so a build directory in the config of the one you build (build.build-dir) isn't \
+                 seen, and both modes would share it: run `brrrlift env` in the workspace"
+            );
+            return Ok(None);
+        }
+        // cargo can't say: never share one.
+        None => return Ok(Some(target)),
+    };
+    // `--config` on the command line wins over the variable.
+    match cargo_dirs(args, toolchain, Some(&target), Some(&target)) {
+        Some((dir, Some(now))) if now != dir && now == build => Err(format!(
+            "--config sets the build directory {}, which an LLVM build may share: leave it out with --all-cranelift",
+            build.display()
+        )
+        .into()),
+        _ => Ok(Some(target)),
+    }
 }
 
 /// The compiler `toolchain` names, or the one rustup (or `$RUSTC`) picks in this directory.
@@ -588,29 +854,15 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
     // rustc-dev to link against rustc_driver, llvm-tools for the libLLVM it links.
     step("rustup", Command::new("rustup").args(["component", "add", "rustc-dev", "llvm-tools", "--toolchain", &toolchain]))?;
 
-    // Only cg_clif's directory, at the compiler's own commit: about 10 MB and a second, not the whole tree.
-    let src = home.join("src").join(&rustc.commit);
-    if !src.join(CG_CLIF).join("Cargo.toml").is_file() {
-        fs::create_dir_all(&src).map_err(|e| format!("can't create {}: {e}", src.display()))?;
-        let git = |args: &[&str]| {
-            let mut c = Command::new("git");
-            c.arg("-C").arg(&src).args(args);
-            c
-        };
-        step("git", &mut git(&["init", "-q"]))?;
-        step("git", &mut git(&["sparse-checkout", "set", "--no-cone", &format!("/{CG_CLIF}/")]))?;
-        step("git", &mut git(&["fetch", "-q", "--depth", "1", "--filter=blob:none", RUST_REPO, &rustc.commit]))?;
-        step("git", &mut git(&["checkout", "-q", "FETCH_HEAD"]))?;
-    }
-
-    for (name, patch) in patches::PATCHES {
-        apply(&src, name, patch)?;
-    }
+    let patches = patch_list()?;
+    let key = format!("{}-{}", rustc.commit, patches::hash_of(&patches));
+    let src = patched_source(&home.join("src"), &key, &rustc.commit, &patches)?;
 
     // cg_clif's own rust-toolchain.toml names a nightly; the toolchain asked for wins. `unwinding` is upstream's
     // experimental panic=unwind support (off upstream only for its compile time, which simee's build didn't show);
-    // without it, code that catches a panic aborts. Linux and Apple silicon (`plan::unwinds`).
-    let target = home.join("target").join(&rustc.commit);
+    // without it, code that catches a panic aborts. Linux and Apple silicon (`plan::unwinds`). One target directory per
+    // source, so two builds at once of different patches never take each other's backend.
+    let target = home.join("target").join(&key);
     let unwinding = plan::unwinds(&rustc.host);
     let mut cargo = Command::new("cargo");
     cargo.args(["build", "--release", "--locked"]);
@@ -631,7 +883,7 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
     let built = target.join("release").join(plan::dylib_name(&rustc.host));
 
     // It must compile and run a program before it is installed.
-    let smoke = target.join("smoke");
+    let smoke = target.join(format!("smoke-{}", std::process::id()));
     fs::create_dir_all(&smoke).map_err(|e| format!("{}: {e}", smoke.display()))?;
     let hello = smoke.join("hello.rs");
     fs::write(&hello, plan::smoke_program(unwinding)).map_err(|e| format!("{}: {e}", hello.display()))?;
@@ -642,7 +894,9 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
         "smoke compile",
         Command::new("rustc").arg(flag).arg(&hello).arg("-o").arg(&exe).env("RUSTUP_TOOLCHAIN", &toolchain).env("RUSTC_BOOTSTRAP", "1"),
     )?;
-    let ran = Command::new(&exe).output().map_err(|e| format!("can't run the smoke program: {e}"))?;
+    let ran = Command::new(&exe).output().map_err(|e| format!("can't run the smoke program: {e}"));
+    let _ = fs::remove_dir_all(&smoke);
+    let ran = ran?;
     if String::from_utf8_lossy(&ran.stdout).trim() != plan::SMOKE_OUTPUT {
         return Err(format!("the smoke program printed {:?}", String::from_utf8_lossy(&ran.stdout)).into());
     }
@@ -650,7 +904,13 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
     let dest = rustc.backend_path(&home);
     let dir = dest.parent().ok_or("backend path has no parent")?;
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    fs::copy(&built, &dest).map_err(|e| format!("can't install {}: {e}", dest.display()))?;
+    // Copied beside it, then renamed over it: a stop halfway never leaves a backend that is only part of one.
+    let part = dir.join(format!(".{}.{}", plan::dylib_name(&rustc.host), std::process::id()));
+    let copied = fs::copy(&built, &part).and_then(|_| fs::rename(&part, &dest));
+    if let Err(e) = copied {
+        let _ = fs::remove_file(&part);
+        return Err(format!("can't install {}: {e}", dest.display()).into());
+    }
     if let Some(out) = out {
         let bytes = fs::read(&built).map_err(|e| format!("{}: {e}", built.display()))?;
         fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -667,8 +927,68 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
     Ok(())
 }
 
-/// Applies `patch` to the source at `src`, unless it is there already (a source that has it upstream, or one patched
-/// by an earlier build). A patch that neither applies nor is there fails the build: upstream changed under it.
+/// `cg_clif`'s source at `commit` with `patches/` applied, in `<srcs>/<key>`: the key names the commit and the patches'
+/// hash, so a changed patch is a new directory, fetched again, and never applied over a source an older one patched.
+/// Only `cg_clif`'s directory is fetched: about 10 MB and a second, not the whole tree. It is fetched and patched in a
+/// scratch directory and renamed into place only once complete, so a directory under its key is always a whole one:
+/// a stop halfway (or a full disk) leaves no source that looks right, and of two builds at once, the first rename wins
+/// and the other uses it.
+fn patched_source(srcs: &Path, key: &str, commit: &str, patches: &[(String, String)]) -> Result<PathBuf, Fail> {
+    let src = srcs.join(key);
+    if src.is_dir() {
+        return Ok(src);
+    }
+    let scratch = srcs.join(format!(".{key}.{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch);
+    let made = fetch_and_patch(&scratch, commit, patches).and_then(|()| match fs::rename(&scratch, &src) {
+        Ok(()) => Ok(()),
+        Err(_) if src.is_dir() => Ok(()),
+        Err(e) => Err(format!("can't move the source to {}: {e}", src.display()).into()),
+    });
+    let _ = fs::remove_dir_all(&scratch);
+    made.map(|()| src)
+}
+
+fn fetch_and_patch(dir: &Path, commit: &str, patches: &[(String, String)]) -> Result<(), Fail> {
+    fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    let git = |args: &[&str]| {
+        let mut c = Command::new("git");
+        c.arg("-C").arg(dir).args(args);
+        c
+    };
+    step("git", &mut git(&["init", "-q"]))?;
+    step("git", &mut git(&["sparse-checkout", "set", "--no-cone", &format!("/{CG_CLIF}/")]))?;
+    step("git", &mut git(&["fetch", "-q", "--depth", "1", "--filter=blob:none", RUST_REPO, commit]))?;
+    step("git", &mut git(&["checkout", "-q", "FETCH_HEAD"]))?;
+    if !dir.join(CG_CLIF).join("Cargo.toml").is_file() {
+        return Err(format!("the source fetched at {commit} has no {CG_CLIF}/Cargo.toml").into());
+    }
+    for (name, patch) in patches {
+        apply(dir, name, patch)?;
+    }
+    Ok(())
+}
+
+/// The patches `build` applies, as (name, text) in order: `patches/`, compiled in; or, for tests, the `*.patch` files
+/// of the directory `BRRRLIFT_TEST_PATCHES` names, in name order.
+fn patch_list() -> Result<Vec<(String, String)>, Fail> {
+    let Some(dir) = env::var_os("BRRRLIFT_TEST_PATCHES").filter(|d| !d.is_empty()) else {
+        return Ok(patches::PATCHES.iter().map(|(n, p)| ((*n).to_owned(), (*p).to_owned())).collect());
+    };
+    let read = |e: std::io::Error| format!("{}: {e}", Path::new(&dir).display());
+    let mut list = Vec::new();
+    for entry in fs::read_dir(&dir).map_err(read)? {
+        let path = entry.map_err(read)?.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".patch")) {
+            list.push((name.to_owned(), fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?));
+        }
+    }
+    list.sort();
+    Ok(list)
+}
+
+/// Applies `patch` to the freshly fetched source at `src`, unless upstream has it already. A patch that neither
+/// applies nor is there fails the build: upstream changed under it.
 fn apply(src: &Path, name: &str, patch: &str) -> Result<(), Fail> {
     let git = |args: &[&str]| -> Result<bool, Fail> {
         let mut child = Command::new("git")
@@ -710,7 +1030,10 @@ fn step(what: &str, command: &mut Command) -> Result<(), Fail> {
 
 #[cfg(test)]
 mod tests {
-    use super::pass_on;
+    use std::path::{Path, PathBuf};
+    use std::{fs, io};
+
+    use super::{MODE_FILE, claim_target_dir, limits, pass_on, plan::Mode};
 
     fn passed(text: &[u8]) -> String {
         let mut to = Vec::new();
@@ -748,6 +1071,32 @@ mod tests {
             assert_eq!(passed(format!("a\n{notice}\nb\n").as_bytes()), "a\nb\n");
             assert_eq!(passed(notice.as_bytes()), "");
         }
+    }
+
+    #[test]
+    fn a_target_directory_is_marked_where_there_are_no_hard_links() {
+        // What macOS says on exFAT.
+        let none = |_: &Path, _: &Path| Err(io::Error::from_raw_os_error(45));
+        let empty = |name: &str| -> PathBuf {
+            let dir = limits::tests::tmpdir().join(name);
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let dir = empty("no_hard_links");
+        assert!(claim_target_dir(&dir, Mode::Llvm, none).is_ok());
+        assert_eq!(fs::read_to_string(dir.join(MODE_FILE)).unwrap(), "llvm\n");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing else left");
+        assert!(claim_target_dir(&dir, Mode::Llvm, none).is_ok());
+        assert!(claim_target_dir(&dir, Mode::AllCranelift, none).is_err());
+        // Another run marks it between the look and the link: its mode counts.
+        let dir = empty("no_hard_links_race");
+        let raced = |_: &Path, file: &Path| {
+            fs::write(file, "all-cranelift\n")?;
+            Err(io::Error::from_raw_os_error(45))
+        };
+        assert!(claim_target_dir(&dir, Mode::Llvm, raced).is_err());
+        assert_eq!(fs::read_to_string(dir.join(MODE_FILE)).unwrap(), "all-cranelift\n");
     }
 
     #[test]

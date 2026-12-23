@@ -1,0 +1,13 @@
+[package]
+name = "run-o0"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "run-o0"
+path = "../shared/main.rs"
+
+[dependencies]
+plain = { path = "../plain" }
+opt = { path = "../opt" }

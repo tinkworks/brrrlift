@@ -1,7 +1,8 @@
 # Which CI jobs should run on Cranelift
 
 The question ([tinkworks/rust-build#325](https://github.com/tinkworks/rust-build/issues/325), "Backend"): how much does
-brrrlift save on the slowest cold Rust test builds in CI, and do the tests still pass?
+brrrlift save on the slowest cold Rust test builds in CI, and do the tests still pass? And then
+([#15](https://github.com/tinkworks/brrrlift/issues/15)): does it pay to send only some crates to Cranelift?
 
 **Answer: no job gains, so none should use it today.** Cranelift cut the build of every job that optimizes its
 dependencies, and slowed every job's tests by more than that saved, except where nothing was saved to begin with.
@@ -34,14 +35,135 @@ with and without Cranelift overlap (pgmig 549.6 to 759.0 s against 692.8 to 981.
 - **The build saving is smaller in CI than here.** These are cold builds. CI restores a dependency cache, so the build
   it repeats is shorter, and the test time that Cranelift adds is the same.
 
-An experiment, not a feature: the same desktop job where only `opt-level = 0` crates go to Cranelift (a wrapper inside
-brrrlift's that drops `-Zcodegen-backend` from a rustc call whose arguments say `opt-level=1`, `2`, `3`, `s` or `z`,
-`scripts/o0-only-wrapper.sh`, used as `RUSTC_WRAPPER=scripts/o0-only-wrapper.sh brrrlift cargo ...`: brrrlift keeps a
-wrapper you had as the inner one). Build 762.9 s (-12.8%), tests 789.8 s (-8.2%), together 1552.7 s (-10.5%), 3 runs,
-every one of them below every LLVM run's sum (1664.7 s at least). That is probably noise: the 3 runs came after all
-the others, one after another, not alternating with LLVM runs, on a machine that drifts (below), and the test part
-can't be a gain, since Cranelift's code is not faster. It is the only configuration measured here that seemed to save
-anything; it is not worth a job's extra moving parts, and it is not built into brrrlift (follow-up issue).
+An experiment that looked better (only `opt-level = 0` crates on Cranelift, -10.5% on the desktop job, 3 runs that
+didn't alternate) was measured again, alternating, below: it doesn't pay either.
+
+## Only some crates on Cranelift (2026-12-22)
+
+**Answer: no. Leaving the crates the profile optimizes on LLVM ("mixed") showed no gain in build and tests in any
+project, and made rok's 14 to 25% slower; so brrrlift's default leaves every crate on LLVM.** That is the owner's rule
+(AGENTS.md, 2026-12-22): never slower than LLVM by default. The build gets shorter on Cranelift; the tests get longer,
+by more than the build saves in rok and by about as much in the other two. Only the rebuild after a one-line edit
+was faster on all-Cranelift in every pair of ripgrep and mek (rok: 1 of 3): a mode for that is not built yet.
+
+Median, then the range of all runs, in seconds. `mixed` is every crate at `opt-level` 1 to 3, `s` or `z`, and every
+crate LTO reads, on LLVM, the rest on Cranelift (what this pull request built first and then took out of the default);
+`all-cranelift` is `brrrlift cargo --all-cranelift`. 5 rounds of ripgrep and mek, 3 of rok, each round all three in a
+rotating order (L M C, M C L, C L M), a fresh target directory each:
+
+| Workspace | Build, LLVM / mixed / all-Cranelift | Tests | Build and tests | Rebuild after a one-line edit |
+| --- | --- | --- | --- | --- |
+| ripgrep (no crate optimized) | 60.0 (38.9–66.8) / 53.9 (26.5–62.4) / 55.3 (23.3–70.7) | 20.8 (15.7–25.8) / 28.1 (16.8–35.3) / 28.4 (15.7–37.9) | 80.8 (54.6–92.6) / 82.0 (43.3–97.7) / 84.8 (39.0–108.6) | 11.3 (8.8–12.3) / 10.1 (6.0–12.5) / 10.2 (6.7–11.4) |
+| mek (4 crates optimized of 422: ring, rustls, argon2, blake2) | 456.3 (222.5–586.3) / 436.6 (249.3–458.1) / 398.2 (210.3–426.8) | 309.3 (151.9–337.1) / 343.0 (182.2–371.2) / 326.2 (164.9–368.3) | 765.6 (374.4–923.4) / 785.8 (431.5–829.3) / 752.3 (375.2–795.1) | 212.0 (86.3–215.6) / 173.5 (83.2–201.9) / 169.9 (79.0–184.8) |
+| rok (cranelift-codegen, cranelift-frontend, regalloc2, blake3, sha2 at 3) | 123.7 (123.6–135.4) / 140.9 (130.0–152.9) / 87.1 (84.6–102.0) | 246.9 (227.9–271.3) / 309.8 (309.1–321.3) / 547.7 (543.2–577.2) | 370.6 (351.5–406.7) / 462.0 (439.8–462.2) / 645.2 (632.3–664.3) | 39.2 (36.7–52.1) / 50.2 (40.3–54.4) / 41.8 (37.0–46.1) |
+
+The machine's speed moved by a factor of 2 to 4 during the runs (the hash check below took 2.6 to 10.4 s; ripgrep's
+last round and mek's last all ran in its fast state), so the ranges are wide. Each run against LLVM's in the same
+round says more:
+
+| Against LLVM in the same round | Build | Tests | Build and tests | Rebuild |
+| --- | --- | --- | --- | --- |
+| ripgrep, mixed | -32 to -4%, faster 5 of 5 | +7 to +41%, faster 0 of 5 | -21 to +7%, faster 2 of 5 | -32 to +2%, faster 4 of 5 |
+| ripgrep, all-Cranelift | -40 to +6%, 4 of 5 | 0 to +47%, 0 of 5 | -29 to +17%, 2 of 5 | -30 to -2%, 5 of 5 |
+| mek, mixed | -26 to +12%, 4 of 5 | -9 to +35%, 1 of 5 | -19 to +15%, 2 of 5 | -45 to +2%, 4 of 5 |
+| mek, all-Cranelift | -32 to -2%, 5 of 5 | -36 to +35%, 1 of 5 | -30 to +12%, 3 of 5 | -49 to -4%, 5 of 5 |
+| rok, mixed | +5 to +14%, 0 of 3 | +14 to +36%, 0 of 3 | **+14 to +25%, 0 of 3** | -4 to +39%, 1 of 3 |
+| rok, all-Cranelift | -36 to -17%, 3 of 3 | **+113 to +138%, 0 of 3** | **+63 to +84%, 0 of 3** | -29 to +26%, 1 of 3 |
+
+Whether the ranges overlap, build and tests together: ripgrep, all three overlap; mek, all three overlap; rok, they
+don't: mixed (439.8–462.2) is above every LLVM run (351.5–406.7), and all-Cranelift (632.3–664.3) above both. Tests
+alone: rok's three ranges are apart, ripgrep's and mek's overlap (only through each one's fast last round; paired,
+Cranelift's tests were slower in 17 of their 20 runs, one equal). Build alone: rok's all-Cranelift (84.6–102.0) is below
+LLVM's (123.6–135.4); every other build range overlaps LLVM's. The rebuild ranges all overlap.
+
+The same question on an Apple silicon Mac (mek at `dbf4f54`, M3 Max, rustc 1.100.1, backend build 5, 2026-12-22,
+load 24 to 48, two rounds; not run here): cold `cargo nextest run --workspace --no-run`, then the tests: LLVM 52.9
+and 50.9 s, all-Cranelift 53.0 and 51.8 s, mixed 54.5 and 52.0 s; a rebuild after a one-line edit gained nothing (4.7
+to 5.0 s against 4.6 to 4.9 s). Where the build is short against the tests, as there, Cranelift has less to win.
+
+Why mixed doesn't pay: in these workspaces the code the tests run most is the workspace's own, at `opt-level = 0`, and
+mixed puts it on Cranelift as before; what it keeps on LLVM is the few optimized crates, whose build it then doesn't
+save. In rok that is the reverse of a gain: its optimized dependencies are what Cranelift built fastest (all-Cranelift
+build -17 to -36%), and its own crate's code, which the tests run, is slower on Cranelift (mixed tests +14 to +36%).
+
+### Tests that fail only on Cranelift
+
+Neither is a miscompile: each test has a limit, of stack or of time, that Cranelift's code crosses and LLVM's doesn't. On LLVM every test passed in every
+run.
+
+- **rok, a stack overflow**: `lower::tests::an_inferred_type_may_be_no_deeper` aborts (SIGABRT, "has overflowed its
+  stack") in every mixed and all-Cranelift run, 6 of 6. It recurses as deep as a type may be, and Cranelift's frames
+  are larger than LLVM's at `opt-level = 0`. A program that recurses close to its stack's limit on LLVM can overflow on
+  Cranelift.
+- **mek, a time budget**: `mek-fake tests::any_universe_keeps_the_rules`, a property test with 30 s to generate its
+  cases, ends `TooSlow` in 4 of 5 mixed and 3 of 5 all-Cranelift runs; on LLVM it took 25.4 s of the 30 in the warm-up
+  run and passed in 5 of 5. (On the Mac, two rounds, no test failed.)
+
+### Do the two kinds of crates fit together in one program
+
+Yes, except LTO. `tests/mixed-backends` is a workspace whose crates at `opt-level = 2` and `0` call each other both
+ways: generic functions and closures, `#[inline]`, `#[inline(always)]` and `#[inline(never)]` functions and function
+pointers, statics (and their address from either side), `thread_local!` (const and lazy, on a second thread too),
+`i128` by value in the Rust and C ABI and in a `repr(C)` struct, floats in a struct, `Vec` by value, `dyn Trait`, SIMD
+`__m128` (Rust ABI), `__m128i` (C ABI) and `__m256d` (`target_feature`) by value, panics caught across the border with
+frames of both crates between (drops counted), a panic with a value downcast on the other side, `resume_unwind`, and a
+build script and a proc macro of each kind. Built mixed, all-Cranelift and LLVM, both binaries print the same 64 lines.
+`the_two_back_ends_fit_together_in_one_program` (`tests/cli.rs`) runs it in the Backends workflow on every Linux build.
+
+**LTO doesn't fit.** Under `lto = "fat"` or `"thin"` cargo asks the libraries for bitcode (`-C linker-plugin-lto`) and
+the final crate for LTO. Cranelift writes no bitcode: a Cranelift crate under LTO fails (`error: LTO is not supported
+by rustc_codegen_cranelift`), and an LLVM crate that reads a Cranelift crate's library fails (`failed to get bitcode
+from object file for LTO (Can't find section .llvmbc)`). Before this change `brrrlift cargo` failed on every LTO
+profile. Now a crate whose bitcode is wanted (`-C lto`, `-C linker-plugin-lto`, or no `-C embed-bitcode=no`, which
+cargo passes to every crate outside LTO) stays on LLVM, also with `--all-cranelift`: an LTO profile builds, with only
+its build scripts and proc macros on Cranelift.
+
+### Where the time goes
+
+One cold `cargo test --workspace --locked --no-run --timings` of mek, LLVM and mixed, with every link timed by a
+linker that wraps `cc` (2026-12-23, the machine in its fast state: 128.4 s and 123.7 s). From cargo's timing report
+(libraries report a frontend and a codegen section):
+
+| | LLVM | mixed |
+| --- | --- | --- |
+| Libraries, frontend (parsing to MIR: no back end does it) | 182.2 s | 187.0 s |
+| Libraries, codegen | 125.0 s | 111.6 s (-11%) |
+| Binaries, tests, build scripts run (no sections) | 192.7 s | 185.0 s |
+| Links, 71 (41 of them test binaries) | 12.1 s | 16.1 s (+33%) |
+| brrrlift's wrapper | none | 2.5 ms a rustc call (500 calls to `/bin/true`, 4.88 ms through it against 2.41 ms), 359 calls: 0.9 s of CPU |
+
+So what remains is the frontend, which no back end changes, and codegen, where Cranelift saved 11%; links got
+slower, Cranelift's objects being bigger (target directories 2.7 GB against 2.1 GB). The wrapper costs nothing that
+shows. **The largest thing brrrlift could improve next is not in the build: it is the tests, slower on Cranelift's
+code in 23 of 26 paired runs, by up to 138%, against a build saving of at most 40%.** Within the build, the link
+(+4.0 s here) is next. The one place where Cranelift won every pair, the rebuild after an edit (-2 to -49%
+all-Cranelift, ripgrep and mek), is where a later mode could start: it is the owner's second goal.
+
+### How they were measured
+
+2026-12-22 19:34 to 2026-12-23 00:55 UTC, one VM: x86_64, 4 vCPU Intel Xeon @ 2.40 GHz, Linux 6.1. RAM was 3.85 GiB
+until about 17:20 UTC and 7.85 GiB from then on (the VM was resized while the session ran; every measured run came
+after). The 1-minute load before a run: 2.8 to 4.8 (the previous run's build). Every run: `docs/modes-runs.tsv`, with
+its exit codes, target size and hash check. A warm-up round of each workspace came first and is not counted (three of
+them were lost to a missing `zstd`, nextest's `fail-fast` default and a flag nextest refuses with `--no-run`).
+
+Each run is `scripts/measure-job.sh <llvm|mixed|clif> <run> '<build>' '<tests>' <file>` in the workspace, with this
+pull request's brrrlift before the mixed default was taken out (`clif` was `--all-cranelift`, `mixed` the default,
+which kept the same crates on LLVM as `scripts/o0-only-wrapper.sh` does for cargo's arguments, and LTO's too), rustc
+1.100.1 and backend build `rustc-1.100.1-5`. With today's brrrlift, `measure-job.sh mixed` runs that wrapper inside
+`--all-cranelift`. The rebuild appends one line of code to the file and runs the build
+command again. Incremental compilation was off: this machine's `~/.cargo/config.toml` sets `incremental = false`, and
+rok's `ci` profile too.
+
+| Workspace | At | Build command (tests: the same without `--no-run`) | File edited |
+| --- | --- | --- | --- |
+| ripgrep | `BurntSushi/ripgrep` `3e85c6c` | `cargo test --workspace --locked --no-run` | `crates/core/main.rs` |
+| mek | `tinkworks/mek` `dbf4f54` | `cargo nextest run --locked --workspace --config-file <copy> --no-run`; tests with `--no-fail-fast` | `crates/mek-core/src/lib.rs` |
+| rok | `tinkworks/rok` `d39ba6b4865002587339914018c62684e2a0d0e8` | `cargo nextest run --locked --cargo-profile ci --profile ci --config-file <copy> --no-run` | `src/lib.rs` |
+
+The `<copy>` is the repository's own `.config/nextest.toml` with `slow-timeout` raised from 3 periods of 10 s to 20 of
+60 s, for every variant: on this VM 22 of rok's tests ran past 30 s on LLVM, and a timeout would have cut exactly the
+time being measured. mek's e2e tests need `zstd` on PATH.
 
 ## Machine, commands, dates
 
@@ -54,7 +176,7 @@ copy of the config for these runs, for both backends. No other change to any job
 Each run: `scripts/measure-job.sh <llvm|clif> <run> '<build command>' '<test command>'` (this repository), in the
 directory the CI step runs in. A fresh target directory, deleted after. The build command is the CI command with
 `--no-run`; the test command is the CI command, which then finds everything built. Under `clif` the commands start
-with `brrrlift cargo`. brrrlift at `main` as of `60a900f`, with patch 0002 for the two simee jobs; pgmig, spectra and tot ran before
+with `brrrlift cargo`, which then put every crate on Cranelift (today: `brrrlift cargo --all-cranelift`). brrrlift at `main` as of `60a900f`, with patch 0002 for the two simee jobs; pgmig, spectra and tot ran before
 patch 0002 existed and were not rerun (it only adds intrinsics; those three did not abort on one). The toolchains installed with `rustup
 toolchain install <version> --profile minimal` and nothing else (`rustc-dev` is needed to build the backend, not to
 use it). simee's jobs link with mold, as CI does (`CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=scripts/ci/mold-cc.sh`),
@@ -208,25 +330,28 @@ macOS, Windows and arm64 were not run. Doc tests are compiled by rustdoc and not
 
 ## What each job would need
 
-None of them should switch. If one is made a non-required lane anyway, its steps (the backend is per host, so these
-are for x86_64 Linux):
+None of them should switch. `brrrlift cargo` alone now leaves every crate on LLVM, so a lane that wants Cranelift
+asks for it with `--all-cranelift`. If one is made a non-required lane anyway, its steps (the backend is per host, so
+these are for x86_64 Linux):
 
 ```yaml
 - run: cargo install --locked brrrlift --version <version>   # or `cargo binstall`, `RELEASING.md`
 - run: brrrlift install --tag <tag>   # for the toolchain in rust-toolchain.toml; 1.99.1 and 1.100.1: `-5` or later (patch 0002)
-- run: brrrlift cargo <the job's cargo command>
+- run: brrrlift cargo --all-cranelift <the job's cargo command>
 ```
 
-- **simee, Post-merge desktop Linux**: `cd desktop && brrrlift cargo test --locked --profile ci`. mold's
-  `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` passes through. `rust-cache` `workspaces: desktop -> target/brrrlift`
-  with its own `shared-key`.
-- **simee CI, every workspace test**: `brrrlift cargo nextest run --locked --workspace --features ... --cargo-profile ci
-  --hide-progress-bar --test-threads "$TEST_THREADS"`. Its Fly runners use `CARGO_INCREMENTAL=1`: Cranelift doesn't
-  change that.
-- **pgmig**: `brrrlift cargo nextest run --locked --workspace --cargo-profile ci --profile ci -E "${TEST:-all()}"`.
-- **spectra, test-linux**: `RUST_BACKTRACE=0 brrrlift cargo nextest run --locked --cargo-profile ci --profile ci
-  --hide-progress-bar --no-tests=warn` (without it, the test above fails).
-- **tot, Properties**: `brrrlift cargo test --locked --workspace --lib --profile ci -- props model` in both steps.
+- **simee, Post-merge desktop Linux**: `cd desktop && brrrlift cargo --all-cranelift test --locked --profile ci`.
+  mold's `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` passes through. `rust-cache` `workspaces: desktop ->
+  target/brrrlift` with its own `shared-key`.
+- **simee CI, every workspace test**: `brrrlift cargo --all-cranelift nextest run --locked --workspace --features ...
+  --cargo-profile ci --hide-progress-bar --test-threads "$TEST_THREADS"`. Its Fly runners use `CARGO_INCREMENTAL=1`:
+  Cranelift doesn't change that.
+- **pgmig**: `brrrlift cargo --all-cranelift nextest run --locked --workspace --cargo-profile ci --profile ci -E
+  "${TEST:-all()}"`.
+- **spectra, test-linux**: `RUST_BACKTRACE=0 brrrlift cargo --all-cranelift nextest run --locked --cargo-profile ci
+  --profile ci --hide-progress-bar --no-tests=warn` (without it, the test above fails).
+- **tot, Properties**: `brrrlift cargo --all-cranelift test --locked --workspace --lib --profile ci -- props model` in
+  both steps.
 
 ### arm64
 
@@ -239,7 +364,7 @@ git clone --depth 1 https://github.com/tinkworks/brrrlift /tmp/b && cp /tmp/b/sc
 brrrlift install --tag <tag>   # the first rustc-1.99.1 release built with patch 0002
 cd desktop     # simee's Post-merge desktop Linux step
 for i in 1 2 3; do
-  for v in llvm clif; do
+  for v in llvm clif; do   # `clif` runs `brrrlift cargo --all-cranelift`
     ../measure-job.sh "$v" "$i" 'cargo test --locked --profile ci --no-run' 'cargo test --locked --profile ci --no-fail-fast'
   done
 done

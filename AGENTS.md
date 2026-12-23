@@ -12,6 +12,10 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
 - A new dependency needs a reason: `default-features = false`, only the features used, one version
   of every crate (`deny.toml`).
 - No `unsafe`.
+- **2026-12-22, the owner: pursue all three goals; the first is the default.** (1) Never slower than LLVM, build and
+  tests together. (2) The fastest rebuild after an edit: not built yet. (3) The fastest cold build, every crate on
+  Cranelift, as a setting: `--all-cranelift`. Our reading of (1), from `docs/ci-jobs.md`: no crate goes to Cranelift
+  by default.
 - Unit tests live in the module. `tests/cli.rs` runs the built binary. Tests write only under
   `CARGO_TARGET_TMPDIR`.
 - A number in the README names the machine, the date and the command that reproduces it.
@@ -19,8 +23,9 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
 ## Map
 
 - `src/plan.rs`: the decisions, no I/O: reading `rustc -vV`, where a backend lives and what a release calls it,
-  the wrapper's rustc arguments, `SHA256SUMS`. Must not break: a backend is keyed by the compiler's full commit,
-  and is only ever loaded into that compiler.
+  the wrapper's rustc arguments (which crates stay on LLVM), `SHA256SUMS`. Must not break: a backend is keyed by the
+  compiler's full commit, and is only ever loaded into that compiler; which back end builds a crate is a function of
+  its rustc command line and the mode alone, and each mode has its own target and build directory (cargo can't tell them apart).
 - `src/main.rs`: the commands, and the `RUSTC_WRAPPER` mode (cargo runs `brrrlift <rustc> <args>`).
   Must not break: `RUSTC_BOOTSTRAP` goes to rustc only, never to cargo or build scripts.
 - `src/limits.rs`: what memory a build may use: the limits of the process's cgroup (v2 and v1, every parent) and the
@@ -32,7 +37,8 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
 - `scripts/check-memory-limit.py`: both on real Linux, in CI's `rust` job: a cgroup limit, real cargo and rustc, real
   out-of-memory kills, each also with brrrlift's memory handling off, where the build must fail.
 - `src/patches.rs`, `patches/`: what brrrlift changes in upstream's source, each until upstream has it. A patch
-  that is in the source already is skipped; one that neither applies nor is there fails the build.
+  that is in the source already is skipped; one that neither applies nor is there fails the build. The patched source
+  is keyed by the commit and the patches' hash, and only ever appears whole.
 - `patches/checks/x86-intrinsics.rs`: runs each intrinsic a patch adds or changes, built with LLVM and with the backend; `Backends` compares
   the two outputs.
 - `docs/memory.md`, `scripts/measure-memory.py`, `scripts/gen-link-workspace.py`: peak memory, Cranelift against
@@ -48,9 +54,11 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
 - `patches/checks/locals.sh`, `locals.rs`, `locals.py`: arguments and local variables, stopped at calls and stepped
   through, in gdb and lldb on LLVM's build and the backend's. Must not break: a variable shows its value or that it has
   none, never bytes that aren't its value; and debug info doesn't grow with the square of a function's `let`s.
-- `docs/ci-jobs.md`, `scripts/measure-job.sh`: which CI jobs gain from Cranelift, measured, and the script that measures a job
-  (`scripts/o0-only-wrapper.sh` is the experiment's wrapper).
-- `tests/cli.rs`: the binary against a fake rustc and cargo, releases from `file://`.
+- `docs/ci-jobs.md`, `scripts/measure-job.sh`: which CI jobs and modes gain from Cranelift, measured, and the script
+  that measures a job (`scripts/o0-only-wrapper.sh` is the mixed experiment's wrapper).
+- `tests/cli.rs`: the binary against a fake rustc and cargo, releases from `file://`; real cargo for switching modes.
+- `tests/mixed-backends/`: a workspace whose LLVM and Cranelift crates call each other; Backends runs it against the
+  real backend (`the_two_back_ends_fit_together_in_one_program`).
 - `toolchains.txt`: the stable toolchains with a published backend.
 - `.github/workflows/backends.yml`: builds and publishes them per host.
 
@@ -58,7 +66,7 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
 
 1. First `Backends` run on main, then `brrrlift install` on a Mac (aarch64-apple-darwin never built here yet).
 2. Consumers: mek machines (backend file per toolchain in the image), ci-setup (fetch it keyed with the
-   toolchain), a non-required simee lane (`brrrlift cargo nextest run`).
+   toolchain), a non-required simee lane (`brrrlift cargo --all-cranelift nextest run`).
 3. CLI releases through rust-build's `releases.py add`, so `cargo binstall brrrlift` works.
 4. Send `patches/` upstream to rust-lang/rustc_codegen_cranelift, and drop each once a pinned toolchain has it.
 

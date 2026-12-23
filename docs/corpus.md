@@ -145,7 +145,7 @@ crates in `scripts/corpus-crates.txt` (each at a release tag, `CORPUS_LIST=scrip
 1. A shallow fetch of the commit and its submodules, and the toolchain the repository pins (`rust-toolchain.toml`), or
    1.100.1 for a crate.
 2. `cargo nextest run --workspace --no-fail-fast --retries 0` on LLVM, then the same under `brrrlift cargo --tag
-   rustc-<version>-5` (build 5, the first with patch 0002; `brrrlift build` where a toolchain has no release), each in
+   rustc-<version>-5` (today: `brrrlift cargo --all-cranelift`, as `scripts/corpus.sh` runs it) (build 5, the first with patch 0002; `brrrlift build` where a toolchain has no release), each in
    its own target directory. Each test's result is read from nextest's status lines (`PASS`, `FAIL`, `SIGABRT`,
    `TIMEOUT`, ...) and checked against nextest's own count of the tests it started, so a line it did not read can't
    pass for a result.

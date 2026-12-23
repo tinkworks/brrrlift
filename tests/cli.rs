@@ -16,7 +16,7 @@ mod unix {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Output};
+    use std::process::{Command, Output, Stdio};
 
     use sha2::{Digest, Sha256};
 
@@ -41,7 +41,7 @@ mod unix {
             script(&dir.join("rustc"), &rustc);
             script(
                 &dir.join("cargo"),
-                "#!/bin/sh\necho \"JOBS=${CARGO_BUILD_JOBS-unset} WRAPPER=$RUSTC_WRAPPER BACKEND=$BRRRLIFT_BACKEND TARGET=$CARGO_TARGET_DIR ARGS=$*\"\nexit 3\n",
+                "#!/bin/sh\necho \"JOBS=${CARGO_BUILD_JOBS-unset} WRAPPER=$RUSTC_WRAPPER BACKEND=$BRRRLIFT_BACKEND TARGET=$CARGO_TARGET_DIR ALL=$BRRRLIFT_ALL_CRANELIFT ARGS=$*\"\nexit 3\n",
             );
             fake_cgroup(&dir.join("sys"), 3 << 30);
             fs::create_dir_all(dir.join("cargo-home")).unwrap();
@@ -71,7 +71,8 @@ mod unix {
                 .env_remove("CARGO_BUILD_JOBS")
                 .env_remove("BRRRLIFT_MEMORY_BUDGET")
                 .env_remove("RUSTC_WRAPPER")
-                .env_remove("BRRRLIFT_BACKEND");
+                .env_remove("BRRRLIFT_BACKEND")
+                .env_remove("BRRRLIFT_ALL_CRANELIFT");
             c
         }
 
@@ -136,7 +137,7 @@ mod unix {
     #[test]
     fn no_backend_is_exit_2() {
         let w = World::new("no_backend", "1.99.1");
-        for args in [&["path"][..], &["env"], &["cargo", "build"]] {
+        for args in [&["path"][..], &["env", "--all-cranelift"], &["cargo", "--all-cranelift", "build"]] {
             let out = w.run(args);
             assert_eq!(out.status.code(), Some(2), "{args:?}");
             assert!(text(&out.stderr).contains("no backend for rustc 1.99.1"), "{}", text(&out.stderr));
@@ -155,17 +156,18 @@ mod unix {
         let out = w.run(&["path"]);
         assert_eq!(text(&out.stdout).trim(), w.installed().display().to_string());
 
-        let env = text(&w.run(&["env"]).stdout);
+        let env = text(&w.run(&["env", "--all-cranelift"]).stdout);
         assert!(env.contains(&format!("BRRRLIFT_BACKEND={}", w.installed().display())), "{env}");
-        assert!(env.contains("CARGO_TARGET_DIR=target/brrrlift"), "{env}");
+        assert!(env.contains("CARGO_TARGET_DIR=target/brrrlift\n"), "{env}");
+        assert!(env.contains("BRRRLIFT_ALL_CRANELIFT=1\n"), "{env}");
         assert!(env.contains(&format!("BRRRLIFT_LEDGER={}", w.dir.join("target/brrrlift/.brrrlift-ledger").display())), "{env}");
 
         // cargo's own exit code comes back.
-        let out = w.run(&["cargo", "build", "--release"]);
+        let out = w.run(&["cargo", "--all-cranelift", "build", "--release"]);
         assert_eq!(out.status.code(), Some(3));
         let said = text(&out.stdout);
         assert!(said.contains(&format!("WRAPPER={}", env!("CARGO_BIN_EXE_brrrlift"))), "{said}");
-        assert!(said.contains("TARGET=target/brrrlift ARGS=build --release"), "{said}");
+        assert!(said.contains("TARGET=target/brrrlift ALL=1 ARGS=build --release"), "{said}");
     }
 
     /// Builds 1 to `n` of 1.99.1, each with its own bytes.
@@ -196,7 +198,7 @@ mod unix {
         assert_eq!(fs::read(w.installed_from("rustc-1.99.1-3")).unwrap(), b"build 3");
         let pinned = w.run(&["path", "--tag", "rustc-1.99.1"]);
         assert_eq!(text(&pinned.stdout).trim(), w.installed().display().to_string());
-        let env = text(&w.run(&["env", "--tag", "rustc-1.99.1"]).stdout);
+        let env = text(&w.run(&["env", "--all-cranelift", "--tag", "rustc-1.99.1"]).stdout);
         assert!(env.contains(&format!("BRRRLIFT_BACKEND={}", w.installed().display())), "{env}");
         // A build that is not installed is exit 2.
         assert_eq!(w.run(&["path", "--tag", "rustc-1.99.1-2"]).status.code(), Some(2));
@@ -286,372 +288,713 @@ mod unix {
         assert!(text(&out.stderr).contains("run `brrrlift build`"), "{}", text(&out.stderr));
     }
 
+    /// brrrlift as `brrrlift cargo` or `env` runs, with the fake cargo and rustc, `all` in `BRRRLIFT_ALL_CRANELIFT`
+    /// (`None`: unset) and `target` in `CARGO_TARGET_DIR`.
+    fn as_cargo(w: &World, args: &[&str], all: Option<&str>, target: Option<&str>) -> Output {
+        let mut c = w.command(args, &std::env::var("PATH").unwrap());
+        if let Some(a) = all {
+            c.env("BRRRLIFT_ALL_CRANELIFT", a);
+        }
+        if let Some(t) = target {
+            c.env("CARGO_TARGET_DIR", t);
+        }
+        c.output().unwrap()
+    }
+
+    #[test]
+    fn by_default_every_crate_stays_on_llvm_and_brrrlift_says_so() {
+        // No backend installed: the default needs none.
+        let w = World::new("default_llvm", "1.99.1");
+        let me = env!("CARGO_BIN_EXE_brrrlift");
+        // Empty is what a workflow's `${{ ... }}` without a value sets.
+        for all in [None, Some("0"), Some("false"), Some("")] {
+            let out = as_cargo(&w, &["cargo", "build"], all, None);
+            assert_eq!(out.status.code(), Some(3), "cargo's own code: {}", text(&out.stderr));
+            // The wrapper is brrrlift's, for the memory waits, with no backend; cargo's own target directory.
+            assert!(text(&out.stdout).contains(&format!("WRAPPER={me} BACKEND= TARGET= ALL=0 ARGS=build")), "{}", text(&out.stdout));
+            assert!(text(&out.stderr).contains("every crate on LLVM"), "{}", text(&out.stderr));
+        }
+        assert!(!w.dir.join("target/brrrlift").exists(), "brrrlift's Cranelift directory is not used");
+        let mut c = w.command(&["env"], &std::env::var("PATH").unwrap());
+        let out = c.env("RUSTC_WRAPPER", "sccache").output().unwrap();
+        let env = text(&out.stdout);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        for want in
+            ["BRRRLIFT_BACKEND=\n", "BRRRLIFT_ALL_CRANELIFT=0\n", "BRRRLIFT_INNER_WRAPPER=sccache\n", &format!("RUSTC_WRAPPER={me}\n")]
+        {
+            assert!(env.contains(want), "{want} in {env}");
+        }
+        assert!(!env.contains("CARGO_TARGET_DIR"), "{env}");
+        assert!(text(&out.stderr).contains("every crate on LLVM"), "{}", text(&out.stderr));
+    }
+
+    #[test]
+    fn all_cranelift_builds_in_its_own_target_directory_and_tells_the_wrapper() {
+        let w = World::new("all_cranelift", "1.99.1");
+        let bytes = b"not really a backend";
+        w.release(bytes, &sha256(bytes));
+        assert!(w.run(&["install"]).status.success());
+        for (args, all) in
+            [(&["cargo", "--all-cranelift", "build"][..], None), (&["cargo", "build"], Some("1")), (&["cargo", "build"], Some("true"))]
+        {
+            let said = text(&as_cargo(&w, args, all, None).stdout);
+            assert!(said.contains("TARGET=target/brrrlift ALL=1 ARGS=build"), "{args:?} {all:?}: {said}");
+        }
+        assert_eq!(fs::read_to_string(w.dir.join("target/brrrlift/brrrlift-mode")).unwrap(), "all-cranelift\n");
+        // A value that is neither: an error, and cargo never runs.
+        let out = as_cargo(&w, &["cargo", "build"], Some("fast"), None);
+        assert!(!out.status.success() && text(&out.stdout).is_empty(), "cargo never ran: {}", text(&out.stdout));
+        assert!(text(&out.stderr).contains("fast"), "{}", text(&out.stderr));
+    }
+
+    #[test]
+    fn a_target_directory_of_your_own_holds_one_mode() {
+        let w = World::new("own_target", "1.99.1");
+        let bytes = b"not really a backend";
+        w.release(bytes, &sha256(bytes));
+        assert!(w.run(&["install"]).status.success());
+        let cargo = |args: &[&str], target: Option<&str>| as_cargo(&w, args, None, target);
+        // The fake cargo exits 3: the claim comes first, and a refusal is brrrlift's 1 before cargo runs.
+        assert_eq!(cargo(&["cargo", "build"], Some("mine")).status.code(), Some(3));
+        let out = cargo(&["cargo", "--all-cranelift", "build"], Some("mine"));
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stderr).contains("mine holds a build in mode llvm, not all-cranelift"), "{}", text(&out.stderr));
+        assert!(text(&out.stdout).is_empty(), "cargo never ran: {}", text(&out.stdout));
+        assert_eq!(cargo(&["cargo", "build"], Some("mine")).status.code(), Some(3), "the same mode again is fine");
+        // The other way round: LLVM would take Cranelift's crates as up to date.
+        assert_eq!(cargo(&["cargo", "--all-cranelift", "build"], Some("clif")).status.code(), Some(3));
+        let out = cargo(&["cargo", "build"], Some("clif"));
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stderr).contains("clif holds a build in mode all-cranelift, not llvm"), "{}", text(&out.stderr));
+        // `--target-dir` is the directory cargo uses, over the variable; after `--`, it is the program's.
+        assert_eq!(cargo(&["cargo", "--all-cranelift", "build", "--target-dir", "theirs"], Some("mine")).status.code(), Some(3));
+        assert_eq!(cargo(&["cargo", "build", "--target-dir=theirs"], None).status.code(), Some(1));
+        assert_eq!(cargo(&["cargo", "--all-cranelift", "run", "--", "--target-dir", "mine"], Some("theirs")).status.code(), Some(3));
+        // What compiles nothing neither marks a directory nor is refused: `cargo clean` is what the refusal advises.
+        assert_eq!(cargo(&["cargo", "--version"], Some("untouched")).status.code(), Some(3));
+        assert!(!w.dir.join("untouched").exists());
+        assert_eq!(cargo(&["cargo", "clean"], Some("clif")).status.code(), Some(3));
+        // An empty name is cargo's to refuse; nothing is written here.
+        assert_eq!(cargo(&["cargo", "build"], Some("")).status.code(), Some(3));
+        assert!(!w.dir.join("brrrlift-mode").exists());
+        // A file left half written by a stop is no claim of either mode.
+        fs::create_dir_all(w.dir.join("half")).unwrap();
+        fs::write(w.dir.join("half/brrrlift-mode"), "").unwrap();
+        let out = cargo(&["cargo", "build"], Some("half"));
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    }
+
+    #[test]
+    fn a_tag_without_all_cranelift_is_an_error() {
+        let w = World::new("tag_llvm", "1.99.1");
+        for args in [&["cargo", "--tag", "rustc-1.99.1-2", "build"][..], &["env", "--tag", "rustc-1.99.1-2"]] {
+            let out = w.run(args);
+            assert_eq!(out.status.code(), Some(1), "{args:?}");
+            assert!(text(&out.stderr).contains("--all-cranelift"), "{}", text(&out.stderr));
+            assert!(text(&out.stdout).is_empty(), "cargo never ran: {}", text(&out.stdout));
+        }
+    }
+
+    /// Inside `brrrlift env`'s environment, brrrlift as its own inner wrapper would start itself without end.
+    #[test]
+    fn brrrlift_is_never_its_own_inner_wrapper() {
+        let w = World::new("inner", "1.99.1");
+        let me = env!("CARGO_BIN_EXE_brrrlift");
+        for (wrapper, inner, want) in [
+            (me, "sccache", "sccache"),
+            ("/another/copy/of/brrrlift", "sccache", "sccache"),
+            (me, me, ""),
+            (me, "", ""),
+            // The caller's own, set after brrrlift's: what brrrlift ran inside before doesn't count.
+            ("sccache", "old", "sccache"),
+            ("", "old", ""),
+        ] {
+            let mut c = w.command(&["env"], &std::env::var("PATH").unwrap());
+            let out = c.env("RUSTC_WRAPPER", wrapper).env("BRRRLIFT_INNER_WRAPPER", inner).output().unwrap();
+            let env = text(&out.stdout);
+            assert!(env.contains(&format!("BRRRLIFT_INNER_WRAPPER={want}\n")), "{wrapper} {inner}: {env}");
+        }
+    }
+
+    /// A workspace `ws` of `root` and its member `dep`, with nothing else in them, under a fresh `name`.
+    fn small_workspace(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = fs::remove_dir_all(&dir);
+        let package = |name| format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n");
+        for (path, contents) in [
+            ("ws/Cargo.toml", package("root") + "[workspace]\nmembers = [\"dep\"]\n"),
+            ("ws/src/lib.rs", String::new()),
+            ("ws/dep/Cargo.toml", package("dep")),
+            ("ws/dep/src/lib.rs", String::new()),
+        ] {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        dir
+    }
+
+    /// `program` in `cwd` with none of cargo's or brrrlift's directories and settings from outside.
+    fn clean_command(program: &str, args: &[&str], cwd: &Path) -> Command {
+        let mut c = Command::new(program);
+        c.args(args).current_dir(cwd);
+        for name in [
+            "BRRRLIFT_ALL_CRANELIFT",
+            "BRRRLIFT_BACKEND",
+            "BRRRLIFT_INNER_WRAPPER",
+            "BRRRLIFT_LEDGER",
+            "BRRRLIFT_MEMORY_BUDGET",
+            "CARGO_BUILD_BUILD_DIR",
+            "CARGO_BUILD_TARGET_DIR",
+            "CARGO_TARGET_DIR",
+            "RUSTC_WRAPPER",
+        ] {
+            c.env_remove(name);
+        }
+        c
+    }
+
+    /// cargo deletes a directory named to it only with the `CACHEDIR.TAG` it writes when it makes the directory itself:
+    /// brrrlift, which makes it first, must write it too.
+    #[test]
+    fn cargo_cleans_a_target_directory_that_brrrlift_made() {
+        let dir = small_workspace("cachedir_tag");
+        let ws = dir.join("ws");
+        let out = clean_command(env!("CARGO_BIN_EXE_brrrlift"), &["cargo", "build"], &ws)
+            .env("CARGO_TARGET_DIR", "a/own")
+            .env("BRRRLIFT_HOME", dir.join("home"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(fs::read_to_string(ws.join("a/own/brrrlift-mode")).unwrap(), "llvm\n");
+        assert_eq!(fs::read_dir(ws.join("a")).unwrap().count(), 1, "no scratch directory left");
+        if cfg!(target_os = "macos") {
+            let out = Command::new("/usr/bin/xattr").arg(ws.join("a/own")).output().unwrap();
+            assert!(text(&out.stdout).contains("com_apple_backup_excludeItem"), "Time Machine leaves it out, as cargo's own");
+        }
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let out = clean_command(&cargo, &["clean", "--target-dir", "a/own"], &ws).output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(!ws.join("a/own").exists());
+    }
+
+    /// The ledger is where the build is, from any folder of the workspace, so a peak recorded once is found again.
+    #[test]
+    fn the_ledger_is_in_the_target_directory_cargo_uses() {
+        let dir = small_workspace("ledger_place");
+        let ws = dir.join("ws");
+        let said = |args: &[&str], cwd: &Path, var: Option<(&str, &Path)>| -> String {
+            let mut c = clean_command(env!("CARGO_BIN_EXE_brrrlift"), args, cwd);
+            c.env("BRRRLIFT_HOME", dir.join("home")).env("BRRRLIFT_MEMORY_BUDGET", "4GiB");
+            let out = c.envs(var).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+            text(&out.stdout)
+        };
+        said(&["cargo", "build"], &ws.join("dep"), None);
+        assert!(ws.join("target/.brrrlift-ledger").is_dir());
+        assert!(!ws.join("dep/target").exists(), "none in the member's folder");
+        let env = said(&["env"], &ws.join("dep"), Some(("CARGO_BUILD_TARGET_DIR", &dir.join("configured"))));
+        assert!(env.contains(&format!("BRRRLIFT_LEDGER={}\n", dir.join("configured/.brrrlift-ledger").display())), "{env}");
+        // The flag, and a workspace named from outside it, where `cargo metadata` needs the same argument.
+        said(&["cargo", "build", "--target-dir", "flag"], &ws, None);
+        assert!(ws.join("flag/.brrrlift-ledger").is_dir());
+        fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        fs::remove_dir_all(ws.join("target")).unwrap();
+        said(&["cargo", "build", "--manifest-path", "../ws/Cargo.toml"], &dir.join("elsewhere"), None);
+        assert!(ws.join("target/.brrrlift-ledger").is_dir());
+        assert_eq!(fs::read_dir(dir.join("elsewhere")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn without_a_workspace_the_ledger_is_under_brrrlifts_home() {
+        // The fake cargo knows no `metadata`.
+        let w = World::new("ledger_home", "1.99.1");
+        let mut c = w.command(&["env"], &std::env::var("PATH").unwrap());
+        let env = text(&c.env("BRRRLIFT_MEMORY_BUDGET", "4GiB").output().unwrap().stdout);
+        assert!(env.contains(&format!("BRRRLIFT_LEDGER={}\n", w.dir.join("home/ledger").display())), "{env}");
+    }
+
+    /// Runs brrrlift as cargo runs a `RUSTC_WRAPPER`, around the fake rustc, with `all` in `BRRRLIFT_ALL_CRANELIFT`
+    /// (`None`: unset) and `args` after the rustc; returns the arguments the rustc got.
+    fn as_wrapper(w: &World, all: Option<&str>, args: &[&str]) -> Output {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_brrrlift"));
+        c.arg(w.dir.join("rustc"))
+            .args(args)
+            .current_dir(&w.dir)
+            .env("BRRRLIFT_BACKEND", "/b/lib.so")
+            .env_remove("BRRRLIFT_INNER_WRAPPER")
+            .env_remove("RUSTC_BOOTSTRAP");
+        match all {
+            Some(a) => c.env("BRRRLIFT_ALL_CRANELIFT", a),
+            None => c.env_remove("BRRRLIFT_ALL_CRANELIFT"),
+        };
+        c.output().unwrap()
+    }
+
+    #[test]
+    fn as_rustc_wrapper_it_keeps_lto_crates_on_llvm() {
+        let w = World::new("wrapper_mode", "1.99.1");
+        let clif = "-Zcodegen-backend=/b/lib.so";
+        let o2 = ["--crate-name", "x", "lib.rs", "-C", "opt-level=2", "-C", "embed-bitcode=no"];
+        let lto = ["--crate-name", "x", "main.rs", "-C", "lto=fat"];
+        let said = |all, args: &[&str]| {
+            let out = as_wrapper(&w, all, args);
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            text(&out.stdout)
+        };
+        assert!(said(Some("1"), &o2).contains(clif), "optimized or not");
+        assert!(said(None, &o2).contains(clif), "unset is what an older `brrrlift env` meant: every crate");
+        assert!(!said(Some("1"), &lto).contains(clif));
+        assert!(said(Some("0"), &o2).starts_with("BOOTSTRAP= ARGS="), "no backend, so no `-Z` and no bootstrap");
+        assert!(said(Some("1"), &lto).starts_with("BOOTSTRAP= ARGS="), "the same for a crate LTO reads");
+        assert!(said(Some("1"), &o2).starts_with("BOOTSTRAP=1 ARGS="));
+        // What cargo writes to a file when the command line is too long.
+        fs::write(w.dir.join("args"), "--crate-name\nx\n-Clto=thin\n").unwrap();
+        let out = said(Some("1"), &["@args", "main.rs"]);
+        assert!(!out.contains(clif) && out.contains("ARGS=@args main.rs"), "the file is read, and passed on as it was: {out}");
+        let out = as_wrapper(&w, Some("fast"), &o2);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stderr).contains("BRRRLIFT_ALL_CRANELIFT is fast"), "{}", text(&out.stderr));
+        assert!(text(&out.stdout).is_empty(), "rustc never ran");
+    }
+
     #[test]
     fn as_rustc_wrapper_it_adds_the_backend_and_bootstrap() {
         let w = World::new("wrapper", "1.99.1");
         let out = Command::new(env!("CARGO_BIN_EXE_brrrlift"))
             .arg(w.dir.join("rustc"))
-            .args(["--crate-name", "x", "lib.rs"])
+            // A compile as cargo starts one outside LTO.
+            .args(["--crate-name", "x", "lib.rs", "-C", "embed-bitcode=no"])
             .env("BRRRLIFT_BACKEND", "/b/lib.so")
             .env_remove("BRRRLIFT_INNER_WRAPPER")
+            .env_remove("BRRRLIFT_ALL_CRANELIFT")
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", text(&out.stderr));
-        assert_eq!(text(&out.stdout).trim(), "BOOTSTRAP=1 ARGS=--crate-name x lib.rs -Zcodegen-backend=/b/lib.so");
+        assert_eq!(text(&out.stdout).trim(), "BOOTSTRAP=1 ARGS=--crate-name x lib.rs -C embed-bitcode=no -Zcodegen-backend=/b/lib.so");
     }
 
-    /// `brrrlift` as cargo's `RUSTC_WRAPPER` for a compile of crate `x`, with the ledger under `w` and pretend
-    /// cgroups under `w/sys`.
-    fn wrapper(w: &World, rustc: &str) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_brrrlift"));
-        c.arg(w.dir.join(rustc))
-            .args(["--crate-name", "x", "-C", "extra-filename=-0f0f", "lib.rs"])
-            .env("BRRRLIFT_BACKEND", "/b/lib.so")
-            .env("BRRRLIFT_LEDGER", w.dir.join("ledger"))
-            .env("BRRRLIFT_TEST_SYSROOT", w.dir.join("sys"))
-            .env("DIR", &w.dir)
-            .env_remove("BRRRLIFT_INNER_WRAPPER")
-            .env_remove("BRRRLIFT_MEMORY_BUDGET");
-        c
-    }
-
-    /// A fake rustc that counts its runs in `runs`; the first `$KILLS` runs are killed with SIGKILL, and with `$OOM`
-    /// the pretend cgroup counts each as an out-of-memory kill. `$FAIL` makes it fail as a compile error does.
-    const COUNTING_RUSTC: &str = "#!/bin/sh\nn=$(cat \"$DIR/runs\" 2>/dev/null || echo 0); n=$((n+1)); echo $n > \"$DIR/runs\"\n\
-        [ -n \"$FAIL\" ] && exit 1\n\
-        if [ \"$n\" -le \"${KILLS:-0}\" ]; then\n\
-          [ -n \"$OOM\" ] && printf 'oom 0\\noom_kill %s\\n' \"$n\" > \"$DIR/sys/sys/fs/cgroup/ci/job/memory.events\"\n\
-          kill -9 $$\n\
-        fi\necho built\n";
-
-    fn runs(w: &World) -> String {
-        fs::read_to_string(w.dir.join("runs")).unwrap_or_default().trim().to_owned()
-    }
-
-    #[test]
-    fn a_rustc_killed_for_lack_of_memory_runs_again_alone_once() {
-        let w = World::new("oom_retry", "1.99.1");
-        script(&w.dir.join("counting"), COUNTING_RUSTC);
-        let out = wrapper(&w, "counting").env("KILLS", "1").env("OOM", "1").output().unwrap();
-        assert!(out.status.success(), "{}", text(&out.stderr));
-        assert_eq!(runs(&w), "2");
-        assert_eq!(text(&out.stdout).trim(), "built");
-        assert!(text(&out.stderr).contains("brrrlift: x was killed for lack of memory: running it again, alone"), "{}", text(&out.stderr));
-        // What it took is its estimate next time, and its place in the ledger is gone.
-        let peak: u64 = fs::read_to_string(w.dir.join("ledger/peak/x-0f0f")).unwrap().trim().parse().unwrap();
-        assert!(peak > 0);
-        assert_eq!(fs::read_dir(w.dir.join("ledger/run")).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn its_lines_go_to_cargos_own_stderr_when_that_is_a_pipe_so_cargo_doesnt_replay_them() {
-        use std::io::Read as _;
-        let w = World::new("cargo_stderr", "1.99.1");
-        script(&w.dir.join("counting"), COUNTING_RUSTC);
-        // This test is the wrapper's parent, as cargo is: its pretend stderr is a FIFO, held open to read.
-        let fd = w.dir.join(format!("sys/proc/{}/fd", std::process::id()));
-        fs::create_dir_all(&fd).unwrap();
-        assert!(Command::new("mkfifo").arg(fd.join("2")).status().unwrap().success());
-        let mut pipe = fs::OpenOptions::new().read(true).write(true).open(fd.join("2")).unwrap();
-        let out = wrapper(&w, "counting").env("KILLS", "1").env("OOM", "1").output().unwrap();
-        assert!(out.status.success());
-        // Not through the wrapper's stderr, which cargo reads, stores and replays.
-        assert_eq!(text(&out.stderr), "");
-        let mut buf = [0; 200];
-        let n = pipe.read(&mut buf).unwrap();
-        assert_eq!(text(&buf[..n]), "brrrlift: x was killed for lack of memory: running it again, alone\n");
-    }
-
-    #[test]
-    fn with_nobody_reading_cargos_stderr_the_line_goes_through_cargo_and_nothing_waits() {
-        let w = World::new("cargo_stderr_gone", "1.99.1");
-        script(&w.dir.join("counting"), COUNTING_RUSTC);
-        let fd = w.dir.join(format!("sys/proc/{}/fd", std::process::id()));
-        fs::create_dir_all(&fd).unwrap();
-        assert!(Command::new("mkfifo").arg(fd.join("2")).status().unwrap().success());
-        let out = wrapper(&w, "counting").env("KILLS", "1").env("OOM", "1").output().unwrap();
-        assert!(out.status.success());
-        assert_eq!(text(&out.stderr), "brrrlift: x was killed for lack of memory: running it again, alone\n");
-    }
-
-    #[test]
-    fn a_second_run_doesnt_tell_cargo_again_that_the_metadata_is_written() {
-        let w = World::new("oom_notice", "1.99.1");
-        let notice = r#"{"$message_type":"artifact","artifact":"/t/libx.rmeta","emit":"metadata"}"#;
-        let link = r#"{"$message_type":"artifact","artifact":"/t/libx.rlib","emit":"link"}"#;
-        script(
-            &w.dir.join("noticing"),
-            &COUNTING_RUSTC.replacen('\n', &format!("\necho '{notice}' >&2\n"), 1).replace("echo built", &format!("echo '{link}' >&2")),
-        );
-        let out = wrapper(&w, "noticing").env("KILLS", "1").env("OOM", "1").output().unwrap();
-        assert!(out.status.success(), "{}", text(&out.stderr));
-        assert_eq!(runs(&w), "2");
-        // cargo panics at a second notice for one crate.
-        let err = text(&out.stderr);
-        assert_eq!(err.matches(notice).count(), 1, "{err}");
-        assert_eq!(err.matches(link).count(), 1, "{err}");
-    }
-
-    #[test]
-    fn a_process_that_keeps_a_second_runs_stderr_open_holds_no_other_rustc_back() {
-        use std::io::{BufRead as _, Write as _};
-        let w = World::new("oom_lingering", "1.99.1");
-        // Held open to write here: `cat` ends when this test does, whatever it ends with.
-        assert!(Command::new("mkfifo").arg(w.dir.join("late")).status().unwrap().success());
-        let mut late = fs::OpenOptions::new().read(true).write(true).open(w.dir.join("late")).unwrap();
-        script(
-            &w.dir.join("leaving"),
-            &COUNTING_RUSTC.replace("echo built", "head -n 1 \"$DIR/late\" >&2 &\nprintf half >&2; echo built; exit 3"),
-        );
-        let mut first = wrapper(&w, "leaving")
-            .env("KILLS", "1")
-            .env("OOM", "1")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut line = String::new();
-        std::io::BufReader::new(first.stdout.take().unwrap()).read_line(&mut line).unwrap();
-        assert_eq!(line, "built\n");
-        // Its second run was alone, so the next rustc starts only once its place is given up: else this never ends.
-        assert!(wrapper(&w, "rustc").output().unwrap().status.success());
-        assert!(first.try_wait().unwrap().is_none());
-        late.write_all(b" and late\n").unwrap();
-        let out = first.wait_with_output().unwrap();
-        assert_eq!(out.status.code(), Some(3));
-        // What that process says still reaches cargo, as without brrrlift.
-        assert!(text(&out.stderr).ends_with("half and late\n"), "{}", text(&out.stderr));
-    }
-
-    #[test]
-    fn a_kill_behind_an_inner_wrapper_leaves_no_estimate_that_nothing_would_replace() {
-        let w = World::new("oom_inner", "1.99.1");
-        script(&w.dir.join("counting"), COUNTING_RUSTC);
-        script(&w.dir.join("inner"), "#!/bin/sh\nexec \"$@\"\n");
-        let out =
-            wrapper(&w, "counting").env("BRRRLIFT_INNER_WRAPPER", w.dir.join("inner")).env("KILLS", "1").env("OOM", "1").output().unwrap();
-        assert!(out.status.success(), "{}", text(&out.stderr));
-        assert_eq!(runs(&w), "2");
-        assert!(!w.dir.join("ledger/peak/x-0f0f").exists());
-    }
-
-    #[test]
-    fn a_rustc_killed_for_lack_of_memory_twice_fails_the_build() {
-        let w = World::new("oom_twice", "1.99.1");
-        script(&w.dir.join("counting"), COUNTING_RUSTC);
-        let out = wrapper(&w, "counting").env("KILLS", "2").env("OOM", "1").output().unwrap();
-        assert_eq!(out.status.code(), Some(137), "{}", text(&out.stderr));
-        assert_eq!(runs(&w), "2");
-        assert!(text(&out.stderr).contains("x was killed for lack of memory again, running alone"), "{}", text(&out.stderr));
-        // A failed compile leaves the raised estimate: next time it runs alone from the start.
-        // The budget: the pretend 3 GiB limit less a tenth.
-        let budget = (3u64 << 30) - (3u64 << 30) / 100 * 10;
-        assert_eq!(fs::read_to_string(w.dir.join("ledger/peak/x-0f0f")).unwrap().trim(), budget.to_string());
-    }
-
-    #[test]
-    fn any_other_failure_is_never_run_again() {
-        let w = World::new("no_retry", "1.99.1");
-        script(&w.dir.join("counting"), COUNTING_RUSTC);
-        // Killed, but not for memory: the cgroup counted no kill.
-        let out = wrapper(&w, "counting").env("KILLS", "1").output().unwrap();
-        assert_eq!(out.status.code(), Some(137));
-        assert_eq!(runs(&w), "1");
-        fs::remove_file(w.dir.join("runs")).unwrap();
-        let out = wrapper(&w, "counting").env("FAIL", "1").output().unwrap();
-        assert_eq!(out.status.code(), Some(1));
-        assert_eq!(runs(&w), "1");
-        assert_eq!(text(&out.stderr), "");
-        // Nothing is recorded for a compile that didn't finish.
-        assert!(!w.dir.join("ledger/peak/x-0f0f").exists());
-    }
-
-    #[test]
-    fn rustc_gets_no_ledger_so_one_it_starts_never_waits_for_it() {
-        let w = World::new("nested", "1.99.1");
-        script(&w.dir.join("nested"), "#!/bin/sh\necho \"ledger=$BRRRLIFT_LEDGER\"\n");
-        let out = wrapper(&w, "nested").output().unwrap();
-        assert!(out.status.success(), "{}", text(&out.stderr));
-        assert_eq!(text(&out.stdout).trim(), "ledger=");
-    }
-
-    #[test]
-    fn a_budget_of_off_leaves_every_rustc_to_cargo() {
-        let w = World::new("off", "1.99.1");
-        let bytes = b"not really a backend";
-        w.release(bytes, &sha256(bytes));
-        assert!(w.run(&["install"]).status.success());
-        let out = w.command(&["env"], &std::env::var("PATH").unwrap()).env("BRRRLIFT_MEMORY_BUDGET", "off").output().unwrap();
-        assert!(text(&out.stdout).contains("BRRRLIFT_LEDGER=\n"), "{}", text(&out.stdout));
-        // An environment printed before the switch was set doesn't turn it on again.
-        script(&w.dir.join("counting"), COUNTING_RUSTC);
-        let out = wrapper(&w, "counting").env("BRRRLIFT_MEMORY_BUDGET", "off").output().unwrap();
-        assert_eq!(text(&out.stdout).trim(), "built");
-        assert!(!w.dir.join("ledger").exists());
-        let out = w.command(&["limits"], "").env("BRRRLIFT_MEMORY_BUDGET", "off").output().unwrap();
-        assert!(out.status.success(), "{}", text(&out.stderr));
-        assert!(text(&out.stdout).contains("waits: off (BRRRLIFT_MEMORY_BUDGET=off)\n"), "{}", text(&out.stdout));
-    }
-
-    /// A fake rustc that prints `started`, then runs until the file `release` is there, then leaves `done-<pid>`.
-    const HOLDING_RUSTC: &str = "#!/bin/sh\necho started\nwhile [ ! -e \"$DIR/release\" ]; do sleep 0.05; done\ntouch \"$DIR/done\"\n";
-    /// A fake rustc that says whether the holding one had finished when it ran.
-    const AFTER_RUSTC: &str = "#!/bin/sh\nif [ -e \"$DIR/done\" ]; then echo after; else echo before; fi\n";
-
-    #[test]
-    fn a_rustc_that_does_not_fit_waits_says_so_and_runs_when_the_other_ends() {
-        use std::io::{BufRead as _, BufReader};
-        use std::process::Stdio;
-        let w = World::new("wait", "1.99.1");
-        script(&w.dir.join("holding"), HOLDING_RUSTC);
-        script(&w.dir.join("after"), AFTER_RUSTC);
-        // 1 GiB less a tenth is free: one rustc without a record (0.5 GiB) fits, two don't.
-        fake_cgroup(&w.dir.join("sys"), 1 << 30);
-        let mut first = wrapper(&w, "holding").stdout(Stdio::piped()).spawn().unwrap();
-        let mut line = String::new();
-        BufReader::new(first.stdout.take().unwrap()).read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "started");
-        let mut second = wrapper(&w, "after").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        let mut err = BufReader::new(second.stderr.take().unwrap());
-        line.clear();
-        err.read_line(&mut line).unwrap();
-        assert!(line.starts_with("brrrlift: holding x: it needs 0.5 GiB, 0.4 GiB free, 1 rustcs running"), "{line}");
-        fs::write(w.dir.join("release"), "").unwrap();
-        assert!(first.wait().unwrap().success());
-        let out = second.wait_with_output().unwrap();
-        assert!(out.status.success());
-        assert_eq!(text(&out.stdout).trim(), "after");
-    }
-
-    #[test]
-    fn what_a_running_rustc_holds_already_is_not_counted_as_still_to_come() {
-        use std::io::{BufRead as _, BufReader};
-        use std::process::Stdio;
-        use std::sync::mpsc;
-        use std::time::Duration;
-        let w = World::new("rss", "1.99.1");
-        // It says it holds 400 MiB, in the pretend /proc of its own PID, before it says it started.
-        let status = "mkdir -p \"$DIR/sys/proc/$$\"\necho 'VmRSS: 409600 kB' > \"$DIR/sys/proc/$$/status\"\n";
-        script(&w.dir.join("holding"), &HOLDING_RUSTC.replacen('\n', &format!("\n{status}"), 1));
-        script(&w.dir.join("after"), AFTER_RUSTC);
-        // As above, two rustcs without a record don't fit; with 400 of the first one's 512 MiB there already, they do.
-        fake_cgroup(&w.dir.join("sys"), 1 << 30);
-        let mut first = wrapper(&w, "holding").stdout(Stdio::piped()).spawn().unwrap();
-        let mut line = String::new();
-        BufReader::new(first.stdout.take().unwrap()).read_line(&mut line).unwrap();
-        let mut second = wrapper(&w, "after").stdout(Stdio::piped()).spawn().unwrap();
-        let mut out = BufReader::new(second.stdout.take().unwrap());
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut line = String::new();
-            let _ = out.read_line(&mut line);
-            let _ = tx.send(line);
-        });
-        let ran = rx.recv_timeout(Duration::from_secs(30));
-        fs::write(w.dir.join("release"), "").unwrap();
-        assert!(first.wait().unwrap().success());
-        assert!(second.wait().unwrap().success());
-        assert_eq!(ran.as_deref(), Ok("before\n"), "it waited for the first to end");
-    }
-
-    #[test]
-    fn a_killed_wrappers_place_is_freed_and_its_pid_is_not_trusted() {
-        use std::io::{BufRead as _, BufReader};
-        use std::process::Stdio;
-        let w = World::new("killed_wrapper", "1.99.1");
-        script(&w.dir.join("holding"), HOLDING_RUSTC);
-        script(&w.dir.join("after"), AFTER_RUSTC);
-        let mut first = wrapper(&w, "holding").stdout(Stdio::piped()).spawn().unwrap();
-        let mut line = String::new();
-        BufReader::new(first.stdout.take().unwrap()).read_line(&mut line).unwrap();
-        // The wrapper is killed and its rustc runs on: the entry stays, with nobody holding its lock.
-        first.kill().unwrap();
-        first.wait().unwrap();
-        let left: Vec<_> = fs::read_dir(w.dir.join("ledger/run")).unwrap().collect();
-        assert_eq!(left.len(), 1);
-        // Even naming a PID that is alive (this test's), it is taken for what it is: left behind.
-        let left = left[0].as_ref().unwrap().path();
-        fs::write(&left, format!("running shared {} {} x\n", 2u64 << 30, std::process::id())).unwrap();
-        let out = wrapper(&w, "after").output().unwrap();
-        assert!(out.status.success());
-        assert_eq!(text(&out.stderr), "");
-        assert_eq!(text(&out.stdout).trim(), "before");
-        assert!(!left.exists());
-        fs::write(w.dir.join("release"), "").unwrap();
-    }
-
-    #[test]
-    fn a_ledger_that_cant_be_used_runs_rustc_without_admission_and_says_so() {
-        let w = World::new("bad_ledger", "1.99.1");
-        script(&w.dir.join("counting"), COUNTING_RUSTC);
-        fs::create_dir_all(w.dir.join("ledger")).unwrap();
-        fs::write(w.dir.join("ledger/run"), "not a directory").unwrap();
-        let out = wrapper(&w, "counting").output().unwrap();
-        assert!(out.status.success());
-        assert_eq!(text(&out.stdout).trim(), "built");
-        assert!(text(&out.stderr).contains("ledger/run is not a directory: x runs without waiting for memory"), "{}", text(&out.stderr));
-    }
-
-    #[test]
-    fn limits_prints_what_it_read_and_fails_when_it_couldnt() {
-        let w = World::new("limits", "1.99.1");
-        let out = w.run(&["limits"]);
-        assert!(out.status.success(), "{}", text(&out.stderr));
-        let said = text(&out.stdout);
-        assert!(said.contains("memory.max: 3.0 GiB at /sys/fs/cgroup/ci, 0.0 GiB in use\n"), "{said}");
-        assert!(said.contains("budget: 2.7 GiB free now"), "{said}");
-        assert!(
-            said.contains("waits: on: a rustc starts when what its crate needed last time fits (0.5 GiB without a record)\n"),
-            "{said}"
-        );
-        let cpus = std::thread::available_parallelism().unwrap();
-        assert!(said.contains(&format!("jobs: cargo's own count, {cpus} here")), "{said}");
-        fs::remove_file(w.dir.join("sys/proc/meminfo")).unwrap();
-        fs::write(w.dir.join("sys/sys/fs/cgroup/ci/memory.max"), "lots").unwrap();
-        let out = w.run(&["limits"]);
-        assert_eq!(out.status.code(), Some(3));
-        assert!(text(&out.stdout).contains("problem: can't read /proc/meminfo"), "{}", text(&out.stdout));
-        let out = w.command(&["limits"], "").env("BRRRLIFT_MEMORY_BUDGET", "lots").output().unwrap();
-        assert_eq!(out.status.code(), Some(3));
-        assert!(text(&out.stdout).contains("BRRRLIFT_MEMORY_BUDGET=lots is not off or a size"), "{}", text(&out.stdout));
-    }
-
-    #[test]
-    fn the_job_count_is_cargos_own_however_little_memory_there_is() {
-        let w = World::new("jobs", "1.99.1");
-        let bytes = b"not really a backend";
-        w.release(bytes, &sha256(bytes));
-        assert!(w.run(&["install"]).status.success());
-        fake_cgroup(&w.dir.join("sys"), 1 << 30);
-        assert!(!text(&w.run(&["env"]).stdout).contains("CARGO_BUILD_JOBS"));
-        assert!(text(&w.run(&["cargo", "build"]).stdout).starts_with("JOBS=unset "));
-        let out = w.command(&["cargo", "build"], &std::env::var("PATH").unwrap()).env("CARGO_BUILD_JOBS", "3").output().unwrap();
-        assert!(text(&out.stdout).starts_with("JOBS=3 "));
-        // A limit that can't be read is said when the build starts.
-        fs::write(w.dir.join("sys/sys/fs/cgroup/ci/memory.max"), "lots").unwrap();
-        let out = w.run(&["env"]);
-        assert!(text(&out.stderr).contains("memory.max holds \"lots\", not a number or max"), "{}", text(&out.stderr));
-    }
-
-    /// Off Linux nothing is read, so without a budget no rustc waits.
-    #[cfg(not(target_os = "linux"))]
-    #[test]
-    fn off_linux_rustcs_wait_only_with_a_budget() {
-        let w = World::new("not_linux", "1.99.1");
-        let bytes = b"not really a backend";
-        w.release(bytes, &sha256(bytes));
-        assert!(w.run(&["install"]).status.success());
-        let path = std::env::var("PATH").unwrap();
-        let ask = |budget: &str, arg: &str| {
-            let mut c = w.command(&[arg], &path);
-            text(&c.env_remove("BRRRLIFT_TEST_SYSROOT").env("BRRRLIFT_MEMORY_BUDGET", budget).output().unwrap().stdout)
-        };
-        for none in ["", "lots"] {
-            assert!(ask(none, "env").contains("BRRRLIFT_LEDGER=\n"), "{none}");
+    /// `tests/mixed-backends` copied to a fresh `name` under the scratch directory, so cargo's lock file and output
+    /// stay there.
+    fn mixed_workspace(name: &str) -> PathBuf {
+        fn copy(from: &Path, to: &Path) {
+            fs::create_dir_all(to).unwrap();
+            for entry in fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    copy(&entry.path(), &to.join(entry.file_name()));
+                } else {
+                    fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+                }
+            }
         }
-        assert!(ask("6G", "env").contains(".brrrlift-ledger\n"));
-        assert!(ask("", "limits").contains("waits: off here unless BRRRLIFT_MEMORY_BUDGET is a size, such as 6G\n"));
-        assert!(ask("6G", "limits").contains("budget: 6.0 GiB (BRRRLIFT_MEMORY_BUDGET)\nwaits: on"));
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = fs::remove_dir_all(&dir);
+        copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mixed-backends"), &dir.join("ws"));
+        dir
+    }
+
+    /// The real rustc's `release-commit9/host` directory under a brrrlift home, as `rustc -vV` in `dir` names it.
+    fn real_rustc_dir(dir: &Path) -> PathBuf {
+        let out = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())).arg("-vV").current_dir(dir).output().unwrap();
+        let vv = text(&out.stdout);
+        let field = |name: &str| vv.lines().find_map(|l| l.strip_prefix(name)).unwrap().trim().to_owned();
+        let (release, commit, host) = (field("release: "), field("commit-hash: "), field("host: "));
+        PathBuf::from(format!("{release}-{}", &commit[..9])).join(host)
+    }
+
+    /// Real cargo and rustc in `ws`, through a brrrlift with a pretend backend, and an inner wrapper that logs whether
+    /// each crate got the backend flag, then drops it, so LLVM builds everything and no backend is needed.
+    struct Switch {
+        dir: PathBuf,
+        ws: PathBuf,
+    }
+
+    impl Switch {
+        fn new(dir: PathBuf) -> Self {
+            let ws = dir.join("ws");
+            let backend = dir
+                .join("home")
+                .join(real_rustc_dir(&ws))
+                .join(format!("librustc_codegen_cranelift.{}", if cfg!(target_os = "macos") { "dylib" } else { "so" }));
+            fs::create_dir_all(backend.parent().unwrap()).unwrap();
+            fs::write(&backend, "never loaded").unwrap();
+            script(
+                &dir.join("log-and-drop"),
+                "#!/bin/sh\nrustc=$1; shift\ncrate=; flag=llvm; prev=\n\
+             for a in \"$@\"; do [ \"$prev\" = --crate-name ] && crate=$a; case $a in -Zcodegen-backend=*) flag=cranelift ;; esac; prev=$a; done\n\
+             [ -n \"$crate\" ] && [ \"$crate\" != ___ ] && echo \"$crate $flag\" >>\"$LOG\"\n\
+             for a in \"$@\"; do shift; case $a in -Zcodegen-backend=*) ;; *) set -- \"$@\" \"$a\" ;; esac; done\n\
+             exec \"$rustc\" \"$@\"\n",
+            );
+            Self { dir, ws }
+        }
+
+        /// The default builds in cargo's configured directory (here `llvm`), `--all-cranelift` in `ws/target/brrrlift`.
+        fn run(&self, args: &[&str]) -> Output {
+            clean_command(env!("CARGO_BIN_EXE_brrrlift"), args, &self.ws)
+                .env("BRRRLIFT_HOME", self.dir.join("home"))
+                .env("RUSTC_WRAPPER", self.dir.join("log-and-drop"))
+                .env("CARGO_BUILD_TARGET_DIR", self.dir.join("llvm"))
+                .env("LOG", self.dir.join("log"))
+                .output()
+                .unwrap()
+        }
+
+        /// Which crates rustc compiled, and on which back end, sorted.
+        fn build(&self, args: &[&str]) -> Vec<String> {
+            let log = self.dir.join("log");
+            let _ = fs::remove_file(&log);
+            let out = self.run(&[&["cargo"], args, &["build", "--quiet"]].concat());
+            assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+            let mut lines: Vec<String> = fs::read_to_string(&log).unwrap_or_default().lines().map(String::from).collect();
+            lines.sort();
+            lines
+        }
+    }
+
+    /// cargo doesn't know which back end built a crate: switching the mode must never reuse the other one's.
+    #[test]
+    fn switching_the_mode_rebuilds_what_it_must() {
+        let s = Switch::new(mixed_workspace("switching"));
+        let crates = ["build_script_build", "build_script_build", "opt", "plain", "pm_opt", "pm_plain", "run_o0", "run_o2"];
+        let on = |backend: &str| crates.iter().map(|c| format!("{c} {backend}")).collect::<Vec<_>>();
+        assert_eq!(s.build(&[]), on("llvm"), "the default");
+        assert_eq!(s.build(&[]), [""; 0], "nothing to do");
+        assert_eq!(s.build(&["--all-cranelift"]), on("cranelift"), "every crate again, none taken from the LLVM build");
+        assert_eq!(s.build(&[]), [""; 0], "back: the LLVM build is still there, and still right");
+        assert_eq!(s.build(&["--all-cranelift"]), [""; 0], "and so is the Cranelift one");
+        // A command-line change is one cargo sees: `plain` (and its build script) and what depends on it are built
+        // again; the proc macros and `opt`'s build script are not.
+        let o2 = s.build(&["--all-cranelift", "--config", "profile.dev.package.plain.opt-level=2"]);
+        assert_eq!(o2, ["build_script_build cranelift", "opt cranelift", "plain cranelift", "run_o0 cranelift", "run_o2 cranelift"]);
+    }
+
+    /// With one build directory in cargo's config, the compiled crates of both modes would be in it.
+    #[test]
+    fn a_configured_build_directory_is_not_shared_between_the_modes() {
+        let s = Switch::new(small_workspace("build_dir"));
+        let ws = &s.ws;
+        let on = |backend: &str| vec![format!("root {backend}")];
+        // Without a configured build directory brrrlift sets none: a build script that runs cargo with a target
+        // directory of its own would inherit it, and wait for the outer build's lock.
+        let env = text(&s.run(&["env", "--all-cranelift"]).stdout);
+        assert!(env.contains("CARGO_TARGET_DIR=") && !env.contains("CARGO_BUILD_BUILD_DIR"), "{env}");
+        fs::create_dir_all(ws.join(".cargo")).unwrap();
+        fs::write(ws.join(".cargo/config.toml"), "[build]\nbuild-dir = \"one-build-dir\"\n").unwrap();
+        assert_eq!(s.build(&["--all-cranelift"]), on("cranelift"));
+        assert!(!ws.join("one-build-dir").exists(), "the configured one is the LLVM build's");
+        assert_eq!(s.build(&[]), on("llvm"), "none taken from the Cranelift build");
+        assert!(ws.join("one-build-dir").is_dir());
+        assert_eq!(s.build(&["--all-cranelift"]), [""; 0]);
+        assert_eq!(s.build(&[]), [""; 0]);
+        // Beside the configured one, at a path that isn't in its shortest form.
+        let out = s.run(&["cargo", "--all-cranelift", "build", "--quiet", "--target-dir", "../ws/flag"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(ws.join("flag/debug/build").is_dir(), "the compiled crates are there too");
+        assert!(s.run(&["cargo", "--all-cranelift", "clean", "--quiet"]).status.success());
+        assert!(!ws.join("target/brrrlift").exists());
+        assert_eq!(s.build(&[]), [""; 0], "the LLVM build is still there");
+        // One on the command line wins over what brrrlift sets: refused.
+        let out = s.run(&["cargo", "--all-cranelift", "build", "--config", "build.build-dir='mine'"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stderr).contains("--config sets the build directory"), "{}", text(&out.stderr));
+        assert!(!ws.join("mine").exists());
+    }
+
+    /// `brrrlift env` printed outside a workspace can't know of a configured build directory. It sets none, so that no
+    /// build script waits for the build it is part of, and says so; one in the environment it does know.
+    #[test]
+    fn env_outside_a_workspace_sets_no_build_directory_and_says_so() {
+        let w = World::new("env_outside", "1.99.1");
+        let bytes = b"not really a backend";
+        w.release(bytes, &sha256(bytes));
+        assert!(w.run(&["install"]).status.success());
+        // The fake cargo's `metadata` fails, as the real one's does without a workspace.
+        let env = |build: Option<&str>| {
+            let mut c = w.command(&["env", "--all-cranelift"], &std::env::var("PATH").unwrap());
+            c.env_remove("CARGO_BUILD_BUILD_DIR").envs(build.map(|b| ("CARGO_BUILD_BUILD_DIR", b)));
+            let out = c.output().unwrap();
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            (text(&out.stdout), text(&out.stderr))
+        };
+        let (out, err) = env(None);
+        assert!(!out.contains("CARGO_BUILD_BUILD_DIR"), "{out}");
+        assert!(err.contains("no workspace here"), "{err}");
+        let (out, err) = env(Some("shared"));
+        assert!(out.contains("CARGO_BUILD_BUILD_DIR=target/brrrlift\n"), "{out}");
+        assert!(!err.contains("no workspace here"), "{err}");
+    }
+
+    /// Crates of the two back ends in one program: generics, inlining, statics, thread-locals, `i128`, SIMD vectors
+    /// and `Vec` by value, panics caught across the border, proc macros and build scripts of each kind, and LTO. Each
+    /// build must print what LLVM's prints: `--all-cranelift`, and a mixed build, where an inner wrapper takes the
+    /// backend off every crate at `opt-level = 2` (the workspace's `opt`, `pm-opt` and `run-o2`). Needs the real
+    /// backend for the toolchain in `BRRRLIFT_TOOLCHAIN` (default: the one rustup picks) installed under
+    /// `BRRRLIFT_HOME`; the Backends workflow runs it after it builds one.
+    #[test]
+    #[ignore = "needs an installed backend: the Backends workflow runs it"]
+    fn the_two_back_ends_fit_together_in_one_program() {
+        let dir = mixed_workspace("fit");
+        let ws = dir.join("ws");
+        script(
+            &dir.join("o2-on-llvm"),
+            "#!/bin/sh\nrustc=$1; shift\ncase \" $* \" in *\" opt-level=2 \"*)\n\
+             for a in \"$@\"; do shift; case $a in -Zcodegen-backend=*) ;; *) set -- \"$@\" \"$a\" ;; esac; done ;;\nesac\n\
+             exec \"$rustc\" \"$@\"\n",
+        );
+        let toolchain = std::env::var("BRRRLIFT_TOOLCHAIN").ok();
+        // `llvm`: plain cargo; `cranelift`: `brrrlift cargo --all-cranelift`; `mixed`: the same with `o2-on-llvm`.
+        let cargo = |setup: &str, args: &[&str]| -> Output {
+            let mut c;
+            if setup == "llvm" {
+                c = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+                c.env_remove("RUSTC_WRAPPER");
+            } else {
+                c = Command::new(env!("CARGO_BIN_EXE_brrrlift"));
+                c.arg("cargo");
+                if let Some(t) = &toolchain {
+                    c.args(["--toolchain", t]);
+                }
+                c.arg("--all-cranelift");
+                if setup == "mixed" {
+                    c.env("RUSTC_WRAPPER", dir.join("o2-on-llvm"));
+                } else {
+                    c.env_remove("RUSTC_WRAPPER");
+                }
+            }
+            if let Some(t) = &toolchain {
+                c.env("RUSTUP_TOOLCHAIN", t);
+            }
+            c.env("CARGO_TARGET_DIR", dir.join(format!("target-{setup}")));
+            c.args(args).current_dir(&ws).env_remove("BRRRLIFT_ALL_CRANELIFT").output().unwrap()
+        };
+        for profile in ["dev", "fat", "thin"] {
+            for bin in ["run-o0", "run-o2"] {
+                let args = ["run", "--quiet", "--profile", profile, "--bin", bin];
+                let llvm = cargo("llvm", &args);
+                assert!(llvm.status.success(), "LLVM {profile} {bin}: {}", text(&llvm.stderr));
+                let lines = text(&llvm.stdout);
+                assert!(lines.lines().count() > 40 && lines.ends_with("ok\n"), "{lines}");
+                for setup in ["cranelift", "mixed"] {
+                    let out = cargo(setup, &args);
+                    assert!(out.status.success(), "{setup} {profile} {bin}: {}", text(&out.stderr));
+                    assert_eq!(text(&out.stdout), lines, "{setup} {profile} {bin}");
+                }
+            }
+        }
+        // Which back end built each library, by the compiler's note in its objects (ELF hosts only).
+        if cfg!(target_os = "linux") {
+            // Wherever this cargo keeps a library it didn't copy out (`run` doesn't), `lib<crate>-<hash>.rlib`.
+            fn rlibs(dir: &Path, krate: &str, found: &mut Vec<PathBuf>) {
+                for entry in fs::read_dir(dir).unwrap().map(Result::unwrap) {
+                    let name = entry.file_name().into_string().unwrap();
+                    if entry.file_type().unwrap().is_dir() {
+                        rlibs(&entry.path(), krate, found);
+                    } else if name.starts_with(&format!("lib{krate}-")) && entry.path().extension().is_some_and(|e| e == "rlib") {
+                        found.push(entry.path());
+                    }
+                }
+            }
+            let comment = |setup: &str, profile: &str, krate: &str| {
+                let mut found = Vec::new();
+                rlibs(&dir.join(format!("target-{setup}/{profile}")), krate, &mut found);
+                assert_eq!(found.len(), 1, "{setup} {profile} {krate}: {found:?}");
+                let out = Command::new("readelf").args(["-p", ".comment"]).arg(&found[0]).output().unwrap();
+                // Outside LTO, every object has the compiler's note; under LTO, LLVM's bitcode has none to read.
+                assert!(profile != "debug" || text(&out.stdout).contains("rustc version"), "{}", text(&out.stderr));
+                text(&out.stdout).contains("with cranelift")
+            };
+            assert!(!comment("llvm", "debug", "plain") && !comment("llvm", "debug", "opt"));
+            assert!(comment("mixed", "debug", "plain") && !comment("mixed", "debug", "opt"));
+            assert!(comment("cranelift", "debug", "plain") && comment("cranelift", "debug", "opt"));
+            // Under LTO the libraries hold LLVM's bitcode, and its objects only: nothing names Cranelift.
+            assert!(!comment("cranelift", "fat", "plain") && !comment("cranelift", "thin", "opt"));
+        }
+    }
+
+    /// `brrrlift build` against fake rustup, rustc and cargo, and a git whose `fetch` does nothing and whose `checkout`
+    /// copies `upstream/`, with the patches of `patches/` (`BRRRLIFT_TEST_PATCHES`). Everything else, `git apply`
+    /// above all, is the real git. The fake cargo "builds" a backend whose bytes are the SHA-256 of the patched file.
+    struct Builder {
+        dir: PathBuf,
+    }
+
+    const LIB: &str = "compiler/rustc_codegen_cranelift/src/lib.rs";
+    const UPSTREAM: &str = "fn a() {}\nfn b() {}\nfn c() {}\n";
+
+    /// A patch that adds `line` after `fn b`.
+    fn patch(line: &str) -> String {
+        format!(
+            "diff --git a/{LIB} b/{LIB}\n--- a/{LIB}\n+++ b/{LIB}\n@@ -1,3 +1,4 @@\n fn a() {{}}\n fn b() {{}}\n+{line}\n fn c() {{}}\n"
+        )
+    }
+
+    /// What `patch(line)` makes of `UPSTREAM`.
+    fn patched(line: &str) -> String {
+        format!("fn a() {{}}\nfn b() {{}}\n{line}\nfn c() {{}}\n")
+    }
+
+    impl Builder {
+        fn new(name: &str) -> Self {
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+            let _ = fs::remove_dir_all(&dir);
+            for d in ["bin", "home", "patches", "upstream/compiler/rustc_codegen_cranelift/src"] {
+                fs::create_dir_all(dir.join(d)).unwrap();
+            }
+            fs::write(dir.join("upstream/compiler/rustc_codegen_cranelift/Cargo.toml"), "[package]\n").unwrap();
+            fs::write(dir.join("upstream").join(LIB), UPSTREAM).unwrap();
+            fs::write(dir.join("patches/0001-b-and-a-half.patch"), patch("fn b_and_a_half() {}")).unwrap();
+            let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+                .map(|p| p.join("git"))
+                .find(|p| p.is_file())
+                .expect("git on PATH");
+            script(
+                &dir.join("bin/git"),
+                &format!(
+                    "#!/bin/sh\necho \"git $*\" >>{d}/log\n\
+                     case \"$*\" in\n\
+                     *' fetch '*) exit 0 ;;\n\
+                     *' checkout '*)\n\
+                       [ -n \"$FAKE_SLOW\" ] && sleep 1\n\
+                       [ -n \"$FAKE_FULL\" ] && {{ echo 'error: No space left on device' >&2; exit 128; }}\n\
+                       if [ -n \"$FAKE_STOP\" ]; then mkdir -p \"$2/compiler/rustc_codegen_cranelift\"; \
+                         cp {d}/upstream/compiler/rustc_codegen_cranelift/Cargo.toml \"$2/compiler/rustc_codegen_cranelift/\"; kill -9 $PPID; exit 1; fi\n\
+                       cp -R {d}/upstream/. \"$2/\"; exit 0 ;;\n\
+                     esac\nexec {git} \"$@\"\n",
+                    d = dir.display(),
+                    git = real_git.display()
+                ),
+            );
+            script(&dir.join("bin/rustup"), "#!/bin/sh\n[ \"$1 $2\" = 'show active-toolchain' ] && echo 'fake (default)'\nexit 0\n");
+            script(
+                &dir.join("bin/rustc"),
+                &format!(
+                    "#!/bin/sh\n[ \"$1\" = -vV ] && printf 'rustc 1.99.1\\ncommit-hash: {COMMIT}\\nhost: {HOST}\\nrelease: 1.99.1\\n' && exit 0\n\
+                     while [ $# -gt 0 ]; do [ \"$1\" = -o ] && printf '#!/bin/sh\\necho brrr 42\\n' >\"$2\" && chmod +x \"$2\"; shift; done\n"
+                ),
+            );
+            script(
+                &dir.join("bin/cargo"),
+                &format!(
+                    "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = --manifest-path ] && src=$(dirname \"$2\"); shift; done\n\
+                     echo \"cargo $src\" >>{d}/log\nmkdir -p \"$CARGO_TARGET_DIR/release\"\n\
+                     sha256sum <\"$src/src/lib.rs\" | cut -c1-64 >\"$CARGO_TARGET_DIR/release/librustc_codegen_cranelift.so\"\n",
+                    d = dir.display()
+                ),
+            );
+            Self { dir }
+        }
+
+        fn command(&self, env: &[(&str, &str)]) -> Command {
+            let path = format!("{}:{}", self.dir.join("bin").display(), std::env::var("PATH").unwrap());
+            let mut c = Command::new(env!("CARGO_BIN_EXE_brrrlift"));
+            c.arg("build")
+                .current_dir(&self.dir)
+                .env("PATH", path)
+                .env("RUSTC", self.dir.join("bin/rustc"))
+                .env("BRRRLIFT_HOME", self.dir.join("home"))
+                .env("BRRRLIFT_TEST_PATCHES", self.dir.join("patches"))
+                .envs(env.iter().copied());
+            c
+        }
+
+        fn build(&self, env: &[(&str, &str)]) -> Output {
+            self.command(env).output().unwrap()
+        }
+
+        /// The sources under `home/src`, by name, scratch directories (`.`) too.
+        fn sources(&self) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(self.dir.join("home/src"))
+                .map_or_else(|_| Vec::new(), |d| d.map(|e| e.unwrap().file_name().into_string().unwrap()).collect());
+            names.sort();
+            names
+        }
+
+        /// What the installed backend was built from: the SHA-256 of the patched file.
+        fn built_from(&self) -> String {
+            let backend = self.dir.join("home").join(format!("1.99.1-{}", &COMMIT[..9])).join(HOST).join("librustc_codegen_cranelift.so");
+            fs::read_to_string(backend).unwrap_or_default().trim().to_owned()
+        }
+
+        fn fetches(&self) -> usize {
+            fs::read_to_string(self.dir.join("log")).unwrap_or_default().matches(" fetch ").count()
+        }
+    }
+
+    /// Issue 15's steps: `brrrlift build`, a patch file changes, `brrrlift build` again.
+    #[test]
+    fn a_changed_patch_applies_to_a_freshly_fetched_source() {
+        let b = Builder::new("build_changed_patch");
+        let out = b.build(&[]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(b.built_from(), sha256(patched("fn b_and_a_half() {}").as_bytes()));
+
+        fs::write(b.dir.join("patches/0001-b-and-a-half.patch"), patch("fn b_and_three_quarters() {}")).unwrap();
+        let out = b.build(&[]);
+        assert!(out.status.success(), "the old source, patched by the old patch, takes the new one nowhere: {}", text(&out.stderr));
+        assert_eq!(b.built_from(), sha256(patched("fn b_and_three_quarters() {}").as_bytes()));
+        let sources = b.sources();
+        assert_eq!(sources.len(), 2, "one per set of patches, each whole: {sources:?}");
+        assert!(sources.iter().all(|s| s.len() == 40 + 1 + 12 && s.starts_with(&format!("{COMMIT}-"))), "{sources:?}");
+        assert_eq!(fs::read_to_string(b.dir.join("home/src").join(&sources[0]).join(LIB)).unwrap().lines().count(), 4);
+        for source in &sources {
+            assert!(b.dir.join("home/target").join(source).is_dir(), "and a cargo target directory each: {source}");
+        }
+
+        // The same patches again: the source is reused, not fetched.
+        let fetches = b.fetches();
+        assert!(b.build(&[]).status.success());
+        assert_eq!(b.fetches(), fetches);
+    }
+
+    #[test]
+    fn a_patch_upstream_has_is_skipped_and_one_that_fits_nowhere_fails() {
+        let b = Builder::new("build_upstream_has_it");
+        fs::write(b.dir.join("upstream").join(LIB), patched("fn b_and_a_half() {}")).unwrap();
+        let out = b.build(&[]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(b.built_from(), sha256(patched("fn b_and_a_half() {}").as_bytes()), "applied once, not twice");
+
+        fs::write(b.dir.join("upstream").join(LIB), "fn x() {}\n").unwrap();
+        fs::write(b.dir.join("patches/0002-other.patch"), patch("fn other() {}")).unwrap();
+        let out = b.build(&[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stderr).contains("neither applies to this source nor is in it"), "{}", text(&out.stderr));
+        assert_eq!(b.sources().len(), 1, "no source is left for the patches that failed: {:?}", b.sources());
+    }
+
+    #[test]
+    fn a_build_stopped_halfway_leaves_no_source_that_looks_right() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let b = Builder::new("build_stopped");
+        // Killed while git writes the tree, after cg_clif's Cargo.toml was there.
+        let out = b.build(&[("FAKE_STOP", "1")]);
+        assert_eq!(out.status.signal(), Some(9), "{}", text(&out.stderr));
+        assert!(b.sources().iter().all(|s| s.starts_with('.')), "only a scratch directory: {:?}", b.sources());
+        assert_eq!(b.built_from(), "", "nothing installed");
+        // A full disk: an error, and nothing left.
+        let out = b.build(&[("FAKE_FULL", "1")]);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        assert!(b.sources().iter().all(|s| s.starts_with('.')), "{:?}", b.sources());
+        // The next build fetches again and builds the whole source.
+        let out = b.build(&[]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(b.built_from(), sha256(patched("fn b_and_a_half() {}").as_bytes()));
+    }
+
+    #[test]
+    fn two_builds_at_once_both_install_the_whole_backend() {
+        let b = Builder::new("build_twice");
+        let children: Vec<_> =
+            (0..2).map(|_| b.command(&[("FAKE_SLOW", "1")]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()).collect();
+        for child in children {
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "{}", text(&out.stderr));
+        }
+        assert_eq!(b.sources().iter().filter(|s| !s.starts_with('.')).count(), 1, "{:?}", b.sources());
+        assert_eq!(b.built_from(), sha256(patched("fn b_and_a_half() {}").as_bytes()));
     }
 
     /// The publish script against a fake `gh` that lists `existing` releases (`tag draft`) and logs every call.
@@ -942,7 +1285,7 @@ exit 0
     const FAKE_BRRRLIFT: &str = r#"#!/bin/sh
 case "$1" in
 path) echo "/backends/${FAKE_BACKEND:-rustc-1.100.1-4}/librustc_codegen_cranelift.so" ;;
-cargo) shift; FAKE_IN_CLIF=1 exec cargo "$@" ;;
+cargo) shift; [ "$1" = --all-cranelift ] || exit 65; shift; FAKE_IN_CLIF=1 exec cargo "$@" ;;
 *) exit 64 ;;
 esac
 "#;

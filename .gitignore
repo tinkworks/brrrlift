@@ -1,3 +1,4 @@
 /target
 /corpus-out/
+__pycache__/
 /corpus-crates-out/

@@ -2,6 +2,19 @@
 
 Builds and installs upstream's Cranelift codegen backend for each pinned Rust toolchain, and runs cargo with it.
 
+## Which mode is for whom
+
+| | Who it's for | Measured (`docs/ci-jobs.md`) |
+| --- | --- | --- |
+| `brrrlift cargo ...` (the default) | everyone: never slower than LLVM, the owner's rule (2026-12-22) | every crate stays on LLVM, in cargo's own target directory, and brrrlift says so. Sending only the crates the profile doesn't optimize to Cranelift showed no gain in build and tests in any project (the ranges overlap), and made rok's 14 to 25% slower |
+| `brrrlift cargo --all-cranelift ...` (`BRRRLIFT_ALL_CRANELIFT=1`) | a cold build whose tests are short or run elsewhere | the fastest cold build: rok -36 to -17%, mek -32 to -2%, ripgrep -40 to +6% against LLVM in the same round; but the tests were slower in 11 of those 13 runs (one equal, one faster), rok's by 113 to 138%, so build and tests together gained in no project for sure and rok's took 63 to 84% longer |
+
+Measured on a 4 vCPU Xeon VM, x86_64 Linux, 2026-12-22, ripgrep and mek 5 rounds, rok 3, LLVM, mixed and
+all-Cranelift alternating, cold build then tests (`scripts/measure-job.sh`, every run in `docs/modes-runs.tsv`). The
+rebuild after a one-line edit was faster with `--all-cranelift` in all 10 pairs of ripgrep and mek (-2 to -49%), not in
+rok's: a mode for that loop is not built yet. [`docs/corpus.md`](docs/corpus.md) agrees from the other side: over 32
+repositories, all-Cranelift build and tests took 9% longer.
+
 Upstream's backend, [`rustc_codegen_cranelift`](https://github.com/rust-lang/rustc_codegen_cranelift), ships
 only as a nightly rustup component. brrrlift builds it from the exact rust-lang/rust commit your pinned stable
 compiler was built from, links it against that compiler's `rustc-dev`, and loads it into that compiler. No fork: the
@@ -20,7 +33,7 @@ target dir each, 2026-12-19; method and every run in tinkworks/mek's `docs/brrrl
 | One-line change, rebuild | 6.9 to 25.4 s | within noise |
 | `cargo check`, clippy | unchanged: no code is generated | |
 
-It pays where much code is generated: cold builds and first test builds. Not the incremental loop. In CI it did not
+It pays where much code is generated: cold builds and first test builds, now `--all-cranelift`. In CI it did not
 pay: the tests run slower than the build got faster.
 
 ## In CI
@@ -54,7 +67,8 @@ rustcs as it would by itself (one per CPU, a container's CPU quota included); a 
   exits 3 if something couldn't be read; a build says it too. A limit whose use can't be read leaves no room; one that
   can't be read itself is left out, and the others decide; with no memory read at all one rustc runs at a time.
 - **What a rustc needs.** What that crate's rustc, or the link it ran, took at its peak last time, recorded in a ledger
-  under the target directory (`BRRRLIFT_LEDGER`, which `env` prints). Without a record 0.5 GiB: in a simulation of the
+  under the target directory that cargo uses (`BRRRLIFT_LEDGER`, which `env` prints; under `$BRRRLIFT_HOME` in the
+  default mode where `cargo metadata` finds no workspace). Without a record 0.5 GiB: in a simulation of the
   recorded cold builds, none of them then waits with 0.8 GiB available per CPU
   ([`docs/memory.md`](docs/memory.md), "What a crate without a record needs").
 - **When it starts.** When what it needs fits beside what the running rustcs still grow to, or when no rustc runs.
@@ -83,7 +97,7 @@ brrrlift sees that limit, the retry needs a cgroup to count kills in, and a buil
 not the machine and the jobs beside it.
 
 Measured on the shape of the build in [#31](https://github.com/tinkworks/brrrlift/issues/31): a cold
-`brrrlift cargo test --no-run` of a generated workspace (`scripts/gen-link-workspace.py`: dependencies at
+`brrrlift cargo test --no-run` (every crate on Cranelift then, `--all-cranelift` today) of a generated workspace (`scripts/gen-link-workspace.py`: dependencies at
 `opt-level = 2`, four large crates at `opt-level = 0` with line tables, 14 test binaries that link them all), on a 4
 vCPU Xeon @ 2.40GHz VM, x86_64 Linux 6.1, 7.85 GiB, no swap, 2026-12-22, rustc 1.100.1 and backend `rustc-1.100.1-5`.
 Commands, every run and the load are in [`docs/memory.md`](docs/memory.md):
@@ -125,14 +139,14 @@ cargo binstall brrrlift            # or: cargo install brrrlift (from 0.1.0)
 cd your-repo                       # its rust-toolchain.toml picks the compiler
 brrrlift install                   # prebuilt backend for a stable toolchain, SHA-256 checked
 brrrlift build                     # or build it here from source (needs git; ~2.5 min on 4 vCPU)
-brrrlift cargo build --workspace   # cargo, with every rustc call on Cranelift
-brrrlift cargo nextest run
+brrrlift cargo --all-cranelift build --workspace   # cargo, with every rustc call on Cranelift
+brrrlift cargo nextest run         # the default: every crate on LLVM, with the memory waits
 ```
 
 ```console
 $ brrrlift build
 /home/u/.cache/brrrlift/1.99.1-58cf8f9c3/x86_64-unknown-linux-gnu/librustc_codegen_cranelift.so
-$ brrrlift cargo build --workspace
+$ brrrlift cargo --all-cranelift build --workspace
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 25s
 $ readelf -p .comment target/brrrlift/debug/simee | grep cranelift
   [    2e]  rustc version 1.99.1 (58cf8f9c3 2026-10-13) with cranelift 0.134.0
@@ -140,19 +154,27 @@ $ readelf -p .comment target/brrrlift/debug/simee | grep cranelift
 
 | Command | |
 | --- | --- |
-| `brrrlift build [--toolchain T] [--out DIR]` | fetches only `compiler/rustc_codegen_cranelift` at the compiler's commit (about 10 MB, a second), applies `patches/`, adds `rustc-dev` and `llvm-tools`, builds it (with `unwinding` on Linux and Apple silicon), compiles and runs a smoke program (which catches a panic where it unwinds), installs it. `--out` also writes the release asset and its `SHA256SUMS` line |
+| `brrrlift build [--toolchain T] [--out DIR]` | fetches only `compiler/rustc_codegen_cranelift` at the compiler's commit (about 10 MB, a second) into a directory of its own for that commit and these patches, and again when a patch changed, applies `patches/`, adds `rustc-dev` and `llvm-tools`, builds it (with `unwinding` on Linux and Apple silicon), compiles and runs a smoke program (which catches a panic where it unwinds), installs it. `--out` also writes the release asset and its `SHA256SUMS` line |
 | `brrrlift install [--toolchain T] [--tag TAG]` | downloads the newest build for the toolchain from this repository's releases (or `TAG`, such as `rustc-1.100.1-5`), checks the SHA-256, installs it |
 | `brrrlift path [--tag TAG]` | the installed backend for this directory's compiler: the newest build installed, or `TAG` |
-| `brrrlift env [--tag TAG]` | the `NAME=value` environment that makes cargo use it, for CI and other tools |
-| `brrrlift cargo [--tag TAG] ARGS...` | runs cargo with that environment |
+| `brrrlift env [--all-cranelift [--tag TAG]]` | the `NAME=value` environment that makes cargo build as `brrrlift cargo` does, for CI and other tools |
+| `brrrlift cargo [--all-cranelift [--tag TAG]] ARGS...` | runs cargo with that environment: every crate on LLVM, or on the backend |
 | `brrrlift limits` | the memory limits read here, where from, the budget, and whether rustcs wait ("Memory" above) |
 
-How `cargo` uses it: brrrlift sets itself as `RUSTC_WRAPPER` and adds `-Zcodegen-backend=<backend>` to each rustc
-call, with `RUSTC_BOOTSTRAP=1` for rustc only (cargo and build scripts still see a stable compiler). A
-`RUSTC_WRAPPER` you already had (sccache) still runs, inside it; rustc may then run outside brrrlift's process tree, so
-its peak isn't recorded and each crate keeps the 0.5 GiB estimate. Your `RUSTFLAGS` and `.cargo/config.toml`
-rustflags are untouched. Output goes to `target/brrrlift` unless `CARGO_TARGET_DIR` is set, so switching between
-LLVM and Cranelift never rebuilds the other.
+How `cargo --all-cranelift` uses it: brrrlift sets itself as `RUSTC_WRAPPER` and adds `-Zcodegen-backend=<backend>`
+to each rustc call, with `RUSTC_BOOTSTRAP=1` for rustc only (cargo and build scripts still see a stable compiler); a
+crate whose bitcode LTO reads (`-C lto`, `-C linker-plugin-lto`, or no `-C embed-bitcode=no`, also in an `@file`)
+stays on LLVM, as Cranelift writes none, so an LTO profile builds. A `RUSTC_WRAPPER` you already had (sccache) still
+runs, inside it; rustc may then run outside brrrlift's process tree, so its peak isn't recorded and each crate keeps
+the 0.5 GiB estimate. Your `RUSTFLAGS` and `.cargo/config.toml` rustflags are untouched. Output goes to `target/brrrlift`
+unless `CARGO_TARGET_DIR` is set, so switching between LLVM and Cranelift never rebuilds the other: cargo can't tell
+which back end built a crate. A build directory that cargo's config names (`build.build-dir`) isn't used with
+`--all-cranelift`, because the LLVM build's crates are there; `brrrlift env` sees one in a workspace's config only when
+run in that workspace, and says so where there is none. A target directory you name (`CARGO_TARGET_DIR`, `--target-dir`) is marked with the mode that first built in it (`brrrlift-mode`), and `brrrlift cargo` refuses it in the
+other mode. It can't see a directory set only in `.cargo/config.toml`, one that plain `cargo` built in, a build started
+with `brrrlift env`, or one by brrrlift 0.1.0. Without `--all-cranelift`, brrrlift is still
+the wrapper, for the memory waits ("Memory" above), but adds nothing to rustc's command line or environment, needs no
+backend, and leaves cargo its own target directory: what it builds is what plain cargo builds.
 
 Backends install under `$BRRRLIFT_HOME`, else `$XDG_CACHE_HOME/brrrlift`, else `~/.cache/brrrlift`, by compiler
 (release and commit), host and release tag, so two builds of one backend sit side by side. `path`, `env` and `cargo`
@@ -208,7 +230,7 @@ curl -fsSL "https://github.com/tinkworks/brrrlift/releases/download/$tag/SHA256S
 # <sha256>  librustc_codegen_cranelift-x86_64-unknown-linux-gnu.so
 url=https://github.com/tinkworks/brrrlift/releases/download/$tag/librustc_codegen_cranelift-x86_64-unknown-linux-gnu.so
 curl -fsSL -o backend.so "$url" && echo "<sha256>  backend.so" | sha256sum -c -
-brrrlift install --tag "$tag"    # or let brrrlift fetch and check it, then `brrrlift cargo --tag "$tag" ...`
+brrrlift install --tag "$tag"    # or let brrrlift fetch and check it, then `brrrlift cargo --all-cranelift --tag "$tag" ...`
 ```
 
 Pin a tag `-2` or later, for 1.99.1 and 1.100.1 `-5` or later (on Apple silicon `-8`: `-7` is the first that catches panics, `-8` the first with right backtraces, `-9` the first that builds `no_std` programs with `panic = "abort"`), never "the newest". Their builds `-2` to `-4` can't be replaced either, but lack the x86 patch (0002), so a program that uses
@@ -275,6 +297,9 @@ releases need. Releases that exist now were published before the setting, so the
   (11 tests that ran out of time have none), and five causes of difference, among them `_mm_min_pd`/`_mm_max_pd` (missing from build 5, #56), `cfg(target_feature)` (only SSE2 under
   Cranelift) and more stack per call. Build and tests together took 9%
   longer on Cranelift over the 32 repositories (one run each, 4-CPU Xeon VM, x86_64 Linux, 2026-12-22).
+- Deep recursion can overflow the stack on Cranelift where it doesn't on LLVM: its frames are larger (rok's
+  `an_inferred_type_may_be_no_deeper`, 6 of 6 Cranelift runs). So can a test with a time budget its code only just
+  meets on LLVM (mek's 30 s property test, `docs/ci-jobs.md`).
 - Tests that time a panic closely can fail: Cranelift's binaries are bigger (2.6 times, for spectra's daemon tests), and the
   first backtrace of a process reads all of it (spectra's 30 ms deadline, `docs/ci-jobs.md`). `RUST_BACKTRACE=0` is the fix.
 - **Inline asm, backtraces and debuggers**: `Backends` tests them against LLVM for 1.99.1 and 1.100.1 on each host it

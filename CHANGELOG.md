@@ -4,15 +4,32 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ## [Unreleased]
 
+### Changed
+
+- `brrrlift cargo` and `env` leave every crate on LLVM by default, in cargo's own target directory, need no backend,
+  and say so on stderr (brrrlift stays the wrapper, for the memory waits, and adds nothing to rustc's command line).
+  No project measured built and tested faster on Cranelift for sure, and rok took up to 84% longer
+  (`docs/ci-jobs.md`). `--tag`, which picks a backend, is an error without `--all-cranelift`.
+- `brrrlift build` keys the source it fetches by the compiler's commit and the patches' hash, and fetches and patches
+  it in a scratch directory renamed into place when complete: a changed patch no longer fails on a source an older
+  one patched, and a stop halfway leaves nothing that looks like a source.
+
 ### Added
 
 - Linux: `brrrlift cargo` and `brrrlift env` fit a build to its container's memory: a rustc waits until what that crate
   took last time fits, and one that the kernel kills for lack of memory runs once more, alone
   ([#31](https://github.com/tinkworks/brrrlift/issues/31)). `BRRRLIFT_MEMORY_BUDGET=off` turns it off.
 - `brrrlift limits`: prints the memory limits it read and whether rustcs wait.
+- `--all-cranelift` (`BRRRLIFT_ALL_CRANELIFT=1`): every crate on Cranelift, in `target/brrrlift`, as `brrrlift cargo`
+  did before; except a crate whose bitcode LTO reads, which stays on LLVM, so an LTO profile builds instead of
+  failing. A target directory of your own is marked with the mode that built it, and `brrrlift cargo` refuses to use
+  it in the other. A build directory in cargo's config (`build.build-dir`) isn't used in this mode: the LLVM build's
+  crates are there.
 
 ### Fixed
 
+- `brrrlift cargo` or `env` inside a `brrrlift env` environment, or in a test that `brrrlift cargo` runs, no longer makes
+  brrrlift its own inner wrapper, which started itself without end.
 - Apple silicon: a program built with the backend catches panics and drops values as they pass, as on Linux
   ([#19](https://github.com/tinkworks/brrrlift/issues/19)). It needs build `-7` or later of the 1.99.1
   or 1.100.1 backend (`brrrlift install`), or one built with this version. Delete `target/brrrlift` after installing it:
@@ -22,11 +39,10 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
   with this version, and a clean target folder as above.
 - Apple silicon: `no_std` programs with `panic = "abort"` build again, without a `rust_eh_personality` or with an empty one
   ([#44](https://github.com/tinkworks/brrrlift/issues/44)). Builds `-7` and `-8` broke them; it needs `-9` or later, or one
-  built with this version. If `brrrlift build` then says that patch 0004 neither applies nor is in the source, an
-  unreleased version patched it: delete `src` in `~/.cache/brrrlift` (or in `$BRRRLIFT_HOME`).
+  built with this version.
 - Linux: `no_std` programs with `panic = "abort"` build, without a `rust_eh_personality` or with an empty one, as on Apple
   silicon ([#52](https://github.com/tinkworks/brrrlift/issues/52)). It needs a build later than `-12` that has this fix, or
-  one built with this version; if patch 0004 then doesn't apply, delete `src` as above.
+  one built with this version.
 - gdb and lldb show structs, enums (`Option` too), unions, references, raw pointers, `Box`, `&str`, slices, trait
   objects, function pointers and atomics in a program built with the backend as in one built with LLVM, where they
   showed raw bytes or a bare pointer, and gdb loads rustc's pretty printers for `Vec`, `String`, `HashMap` and the rest
