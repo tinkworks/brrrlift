@@ -57,7 +57,13 @@ diff --git a/compiler/rustc_codegen_cranelift/src/base.rs b/compiler/rustc_codeg
 diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/line_info.rs b/compiler/rustc_codegen_cranelift/src/debuginfo/line_info.rs
 --- a/compiler/rustc_codegen_cranelift/src/debuginfo/line_info.rs
 +++ b/compiler/rustc_codegen_cranelift/src/debuginfo/line_info.rs
-@@ -143,4 +143,7 @@ pub(crate) fn add_source_file(&mut self, tcx: TyCtxt<'_>, source_file: &SourceFi
+@@ -14,4 +14,5 @@
+ use crate::debuginfo::FunctionDebugContext;
+ use crate::debuginfo::emit::address_for_func;
++use crate::debuginfo::variables::StartsLine;
+ use crate::prelude::*;
+ 
+@@ -143,4 +144,7 @@ pub(crate) fn add_source_file(&mut self, tcx: TyCtxt<'_>, source_file: &SourceFi
  impl FunctionDebugContext {
      pub(crate) fn add_dbg_loc(&mut self, file_id: FileId, line: u64, column: u64) -> SourceLoc {
 +        if let Some(variables) = &mut self.variables {
@@ -65,7 +71,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/line_info.rs b/compi
 +        }
          let (index, _) = self.source_loc_set.insert_full((file_id, line, column));
          SourceLoc::new(u32::try_from(index).unwrap())
-@@ -166,7 +169,31 @@ pub(super) fn create_debug_lines(
+@@ -166,7 +170,29 @@ pub(super) fn create_debug_lines(
  
          let mut func_end = 0;
 +        let mut last_row = None;
@@ -78,18 +84,16 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/line_info.rs b/compi
 +            {
 +                // These locations also tell statements apart. One row for all of a line in a block, as
 +                // without them.
-+                let (source_loc, block, entered) = variables.position(loc);
++                let (source_loc, block, starts) = variables.position(loc);
 +                let same = last_row == Some((start, block, source_loc));
-+                // A breakpoint is at each place where a line starts in a scope, and the code of a line that
-+                // goes on into another block or column starts none, unless other lines jump there.
-+                let goes_on = !entered
-+                    && last_row.is_some_and(|(last_end, _, last)| {
-+                        last_end == start && (last.0, last.1) == (source_loc.0, source_loc.1)
-+                    });
++                let goes_on = last_row.is_some_and(|(last_end, _, last)| {
++                    last_end == start && (last.0, last.1) == (source_loc.0, source_loc.1)
++                });
 +                last_row = Some((end, block, source_loc));
 +                if !same {
 +                    debug_context.dwarf.unit.line_program.row().address_offset = u64::from(start);
-+                    debug_context.dwarf.unit.line_program.row().is_statement = !goes_on;
++                    debug_context.dwarf.unit.line_program.row().is_statement =
++                        starts == StartsLine::Yes || starts == StartsLine::AfterAnother && !goes_on;
 +                    create_row_for_span(debug_context, source_loc);
 +                    debug_context.dwarf.unit.line_program.row().is_statement = true;
 +                }
@@ -97,7 +101,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/line_info.rs b/compi
 +            }
              debug_context.dwarf.unit.line_program.row().address_offset = u64::from(start);
              if !loc.is_default() {
-@@ -176,5 +203,4 @@ pub(super) fn create_debug_lines(
+@@ -176,5 +202,4 @@ pub(super) fn create_debug_lines(
                  create_row_for_span(debug_context, self.function_source_loc);
              }
 -            func_end = end;
@@ -157,7 +161,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs b/compi
 new file mode 100644
 --- /dev/null
 +++ b/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs
-@@ -0,0 +1,1511 @@
+@@ -0,0 +1,1531 @@
 +//! Debuginfo for arguments and local variables: `DW_TAG_formal_parameter` and `DW_TAG_variable` in
 +//! their lexical scopes, with full debuginfo only, as from the LLVM backend.
 +//!
@@ -219,7 +223,7 @@ new file mode 100644
 +/// What one function may cost: steps through blocks and points for variables that hold several values, and
 +/// steps through code for all of them. Past it a variable has no place. Only generated functions with
 +/// thousands of variables get there.
-+const WORK_LIMIT: usize = 20_000_000;
++const WORK_LIMIT: usize = 2_000_000;
 +
 +/// How deep scopes may be nested: each `let` is one in the scope before it, and gimli writes them by
 +/// recursion. A function with deeper ones has no variables, as one without full debuginfo.
@@ -236,6 +240,8 @@ new file mode 100644
 +    returns: bool,
 +    /// Whether code of another line comes here by a jump.
 +    entered: bool,
++    /// Whether it is nothing but a jump, and all of its block.
++    jump: bool,
 +}
 +
 +/// An SSA variable was assigned `value`, or read and found to hold it.
@@ -745,6 +751,8 @@ new file mode 100644
 +                        cold: func.layout.is_cold(block),
 +                        returns: false,
 +                        entered: false,
++                        jump: func.dfg.insts[inst].opcode() == Opcode::Jump
++                            && func.layout.first_inst(block) == Some(inst),
 +                    });
 +                }
 +                let run = self.runs.len() - 1;
@@ -1092,6 +1100,17 @@ new file mode 100644
 +    }
 +}
 +
++/// Whether code is where its line starts. A breakpoint on a line is set at each such place in a scope.
++#[derive(PartialEq)]
++pub(super) enum StartsLine {
++    /// Code of another line comes here by a jump.
++    Yes,
++    /// If the code before it is of another line.
++    AfterAnother,
++    /// It only jumps on from the same line, as to the code that a panic runs.
++    No,
++}
++
 +enum Change {
 +    Start(usize, u32),
 +    End(usize, u32, bool),
@@ -1363,11 +1382,16 @@ new file mode 100644
 +        SourceLoc::new(u32::try_from(self.source_locs.len() - 1).unwrap())
 +    }
 +
-+    /// The source position of code with this location, its block, and whether code of another line jumps to
-+    /// it.
-+    pub(super) fn position(&self, loc: SourceLoc) -> (SourcePosition, u32, bool) {
++    /// The source position of code with this location, its block, and whether a debugger stops there for
++    /// its line.
++    pub(super) fn position(&self, loc: SourceLoc) -> (SourcePosition, u32, StartsLine) {
 +        let run = self.run(loc).unwrap();
-+        (run.position, run.block, run.entered)
++        let starts = match run {
++            Run { entered: true, .. } => StartsLine::Yes,
++            Run { jump: true, .. } => StartsLine::No,
++            _ => StartsLine::AfterAnother,
++        };
++        (run.position, run.block, starts)
 +    }
 +
 +    /// Writes the entries for the function's variables and their scopes, as children of `function`.
@@ -1486,7 +1510,7 @@ new file mode 100644
 +                Place::Const(_) | Place::Memory { base: Base::Anywhere | Base::Slot(_), .. }
 +            );
 +            let covered = |from, to| from >= to || in_memory && gap(from, to);
-+            found.sort_unstable_by_key(|found| found.start);
++            found.sort_by_key(|found| found.start);
 +            found.dedup_by(|next, last| {
 +                let joins = covered(last.end, next.start) && next.same_place(last);
 +                if joins {
