@@ -1,4 +1,4 @@
-//! At `opt-level = 2` (the workspace's profile): on LLVM in brrrlift's default setting. It calls `plain` from here.
+//! At `opt-level = 2` (the workspace's profile): on LLVM in the mixed build. It calls `plain` from here.
 
 include!("../../shared/api.rs");
 include!("../../shared/exercise.rs");

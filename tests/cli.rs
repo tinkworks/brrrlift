@@ -306,7 +306,8 @@ mod unix {
         // No backend installed: the default needs none.
         let w = World::new("default_llvm", "1.99.1");
         let me = env!("CARGO_BIN_EXE_brrrlift");
-        for all in [None, Some("0"), Some("false")] {
+        // Empty is what a workflow's `${{ ... }}` without a value sets.
+        for all in [None, Some("0"), Some("false"), Some("")] {
             let out = as_cargo(&w, &["cargo", "build"], all, None);
             assert_eq!(out.status.code(), Some(3), "cargo's own code: {}", text(&out.stderr));
             // The wrapper is brrrlift's, for the memory waits, with no backend; cargo's own target directory.
@@ -357,23 +358,160 @@ mod unix {
         assert_eq!(cargo(&["cargo", "build"], Some("mine")).status.code(), Some(3));
         let out = cargo(&["cargo", "--all-cranelift", "build"], Some("mine"));
         assert_eq!(out.status.code(), Some(1));
-        assert!(text(&out.stderr).contains("mine holds a llvm build, not all-cranelift"), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("mine holds a build in mode llvm, not all-cranelift"), "{}", text(&out.stderr));
         assert!(text(&out.stdout).is_empty(), "cargo never ran: {}", text(&out.stdout));
         assert_eq!(cargo(&["cargo", "build"], Some("mine")).status.code(), Some(3), "the same mode again is fine");
         // The other way round: LLVM would take Cranelift's crates as up to date.
         assert_eq!(cargo(&["cargo", "--all-cranelift", "build"], Some("clif")).status.code(), Some(3));
         let out = cargo(&["cargo", "build"], Some("clif"));
         assert_eq!(out.status.code(), Some(1));
-        assert!(text(&out.stderr).contains("clif holds a all-cranelift build, not llvm"), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("clif holds a build in mode all-cranelift, not llvm"), "{}", text(&out.stderr));
         // `--target-dir` is the directory cargo uses, over the variable; after `--`, it is the program's.
         assert_eq!(cargo(&["cargo", "--all-cranelift", "build", "--target-dir", "theirs"], Some("mine")).status.code(), Some(3));
         assert_eq!(cargo(&["cargo", "build", "--target-dir=theirs"], None).status.code(), Some(1));
         assert_eq!(cargo(&["cargo", "--all-cranelift", "run", "--", "--target-dir", "mine"], Some("theirs")).status.code(), Some(3));
+        // What compiles nothing neither marks a directory nor is refused: `cargo clean` is what the refusal advises.
+        assert_eq!(cargo(&["cargo", "--version"], Some("untouched")).status.code(), Some(3));
+        assert!(!w.dir.join("untouched").exists());
+        assert_eq!(cargo(&["cargo", "clean"], Some("clif")).status.code(), Some(3));
+        // An empty name is cargo's to refuse; nothing is written here.
+        assert_eq!(cargo(&["cargo", "build"], Some("")).status.code(), Some(3));
+        assert!(!w.dir.join("brrrlift-mode").exists());
         // A file left half written by a stop is no claim of either mode.
         fs::create_dir_all(w.dir.join("half")).unwrap();
         fs::write(w.dir.join("half/brrrlift-mode"), "").unwrap();
         let out = cargo(&["cargo", "build"], Some("half"));
         assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    }
+
+    #[test]
+    fn a_tag_without_all_cranelift_is_an_error() {
+        let w = World::new("tag_llvm", "1.99.1");
+        for args in [&["cargo", "--tag", "rustc-1.99.1-2", "build"][..], &["env", "--tag", "rustc-1.99.1-2"]] {
+            let out = w.run(args);
+            assert_eq!(out.status.code(), Some(1), "{args:?}");
+            assert!(text(&out.stderr).contains("--all-cranelift"), "{}", text(&out.stderr));
+            assert!(text(&out.stdout).is_empty(), "cargo never ran: {}", text(&out.stdout));
+        }
+    }
+
+    /// Inside `brrrlift env`'s environment, brrrlift as its own inner wrapper would start itself without end.
+    #[test]
+    fn brrrlift_is_never_its_own_inner_wrapper() {
+        let w = World::new("inner", "1.99.1");
+        let me = env!("CARGO_BIN_EXE_brrrlift");
+        for (wrapper, inner, want) in [
+            (me, "sccache", "sccache"),
+            ("/another/copy/of/brrrlift", "sccache", "sccache"),
+            (me, me, ""),
+            (me, "", ""),
+            // The caller's own, set after brrrlift's: what brrrlift ran inside before doesn't count.
+            ("sccache", "old", "sccache"),
+            ("", "old", ""),
+        ] {
+            let mut c = w.command(&["env"], &std::env::var("PATH").unwrap());
+            let out = c.env("RUSTC_WRAPPER", wrapper).env("BRRRLIFT_INNER_WRAPPER", inner).output().unwrap();
+            let env = text(&out.stdout);
+            assert!(env.contains(&format!("BRRRLIFT_INNER_WRAPPER={want}\n")), "{wrapper} {inner}: {env}");
+        }
+    }
+
+    /// A workspace `ws` of `root` and its member `dep`, with nothing else in them, under a fresh `name`.
+    fn small_workspace(name: &str) -> PathBuf {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = fs::remove_dir_all(&dir);
+        let package = |name| format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n");
+        for (path, contents) in [
+            ("ws/Cargo.toml", package("root") + "[workspace]\nmembers = [\"dep\"]\n"),
+            ("ws/src/lib.rs", String::new()),
+            ("ws/dep/Cargo.toml", package("dep")),
+            ("ws/dep/src/lib.rs", String::new()),
+        ] {
+            let path = dir.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        dir
+    }
+
+    /// `program` in `cwd` with none of cargo's or brrrlift's directories and settings from outside.
+    fn clean_command(program: &str, args: &[&str], cwd: &Path) -> Command {
+        let mut c = Command::new(program);
+        c.args(args).current_dir(cwd);
+        for name in [
+            "BRRRLIFT_ALL_CRANELIFT",
+            "BRRRLIFT_BACKEND",
+            "BRRRLIFT_INNER_WRAPPER",
+            "BRRRLIFT_LEDGER",
+            "BRRRLIFT_MEMORY_BUDGET",
+            "CARGO_BUILD_BUILD_DIR",
+            "CARGO_BUILD_TARGET_DIR",
+            "CARGO_TARGET_DIR",
+            "RUSTC_WRAPPER",
+        ] {
+            c.env_remove(name);
+        }
+        c
+    }
+
+    /// cargo deletes a directory named to it only with the `CACHEDIR.TAG` it writes when it makes the directory itself:
+    /// brrrlift, which makes it first, must write it too.
+    #[test]
+    fn cargo_cleans_a_target_directory_that_brrrlift_made() {
+        let dir = small_workspace("cachedir_tag");
+        let ws = dir.join("ws");
+        let out = clean_command(env!("CARGO_BIN_EXE_brrrlift"), &["cargo", "build"], &ws)
+            .env("CARGO_TARGET_DIR", "a/own")
+            .env("BRRRLIFT_HOME", dir.join("home"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(fs::read_to_string(ws.join("a/own/brrrlift-mode")).unwrap(), "llvm\n");
+        assert_eq!(fs::read_dir(ws.join("a")).unwrap().count(), 1, "no scratch directory left");
+        if cfg!(target_os = "macos") {
+            let out = Command::new("/usr/bin/xattr").arg(ws.join("a/own")).output().unwrap();
+            assert!(text(&out.stdout).contains("com_apple_backup_excludeItem"), "Time Machine leaves it out, as cargo's own");
+        }
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let out = clean_command(&cargo, &["clean", "--target-dir", "a/own"], &ws).output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(!ws.join("a/own").exists());
+    }
+
+    /// The ledger is where the build is, from any folder of the workspace, so a peak recorded once is found again.
+    #[test]
+    fn the_ledger_is_in_the_target_directory_cargo_uses() {
+        let dir = small_workspace("ledger_place");
+        let ws = dir.join("ws");
+        let said = |args: &[&str], cwd: &Path, var: Option<(&str, &Path)>| -> String {
+            let mut c = clean_command(env!("CARGO_BIN_EXE_brrrlift"), args, cwd);
+            c.env("BRRRLIFT_HOME", dir.join("home")).env("BRRRLIFT_MEMORY_BUDGET", "4GiB");
+            let out = c.envs(var).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+            text(&out.stdout)
+        };
+        said(&["cargo", "build"], &ws.join("dep"), None);
+        assert!(ws.join("target/.brrrlift-ledger").is_dir());
+        assert!(!ws.join("dep/target").exists(), "none in the member's folder");
+        let env = said(&["env"], &ws.join("dep"), Some(("CARGO_BUILD_TARGET_DIR", &dir.join("configured"))));
+        assert!(env.contains(&format!("BRRRLIFT_LEDGER={}\n", dir.join("configured/.brrrlift-ledger").display())), "{env}");
+        // The flag, and a workspace named from outside it, where `cargo metadata` needs the same argument.
+        said(&["cargo", "build", "--target-dir", "flag"], &ws, None);
+        assert!(ws.join("flag/.brrrlift-ledger").is_dir());
+        fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        fs::remove_dir_all(ws.join("target")).unwrap();
+        said(&["cargo", "build", "--manifest-path", "../ws/Cargo.toml"], &dir.join("elsewhere"), None);
+        assert!(ws.join("target/.brrrlift-ledger").is_dir());
+        assert_eq!(fs::read_dir(dir.join("elsewhere")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn without_a_workspace_the_ledger_is_under_brrrlifts_home() {
+        // The fake cargo knows no `metadata`.
+        let w = World::new("ledger_home", "1.99.1");
+        let mut c = w.command(&["env"], &std::env::var("PATH").unwrap());
+        let env = text(&c.env("BRRRLIFT_MEMORY_BUDGET", "4GiB").output().unwrap().stdout);
+        assert!(env.contains(&format!("BRRRLIFT_LEDGER={}\n", w.dir.join("home/ledger").display())), "{env}");
     }
 
     /// Runs brrrlift as cargo runs a `RUSTC_WRAPPER`, around the fake rustc, with `all` in `BRRRLIFT_ALL_CRANELIFT`
@@ -465,59 +603,103 @@ mod unix {
         PathBuf::from(format!("{release}-{}", &commit[..9])).join(host)
     }
 
-    /// cargo doesn't know which back end built a crate: switching the mode must never reuse the other one's. Real
-    /// cargo and rustc, and an inner wrapper that logs whether each crate got the backend flag, then drops it, so
-    /// LLVM builds everything and no backend is needed.
-    #[test]
-    fn switching_the_mode_rebuilds_what_it_must() {
-        let dir = mixed_workspace("switching");
-        let ws = dir.join("ws");
-        let backend = dir.join("home").join(real_rustc_dir(&ws)).join("librustc_codegen_cranelift.so");
-        fs::create_dir_all(backend.parent().unwrap()).unwrap();
-        fs::write(&backend, "never loaded").unwrap();
-        script(
-            &dir.join("log-and-drop"),
-            "#!/bin/sh\nrustc=$1; shift\ncrate=; flag=llvm; prev=\n\
+    /// Real cargo and rustc in `ws`, through a brrrlift with a pretend backend, and an inner wrapper that logs whether
+    /// each crate got the backend flag, then drops it, so LLVM builds everything and no backend is needed.
+    struct Switch {
+        dir: PathBuf,
+        ws: PathBuf,
+    }
+
+    impl Switch {
+        fn new(dir: PathBuf) -> Self {
+            let ws = dir.join("ws");
+            let backend = dir
+                .join("home")
+                .join(real_rustc_dir(&ws))
+                .join(format!("librustc_codegen_cranelift.{}", if cfg!(target_os = "macos") { "dylib" } else { "so" }));
+            fs::create_dir_all(backend.parent().unwrap()).unwrap();
+            fs::write(&backend, "never loaded").unwrap();
+            script(
+                &dir.join("log-and-drop"),
+                "#!/bin/sh\nrustc=$1; shift\ncrate=; flag=llvm; prev=\n\
              for a in \"$@\"; do [ \"$prev\" = --crate-name ] && crate=$a; case $a in -Zcodegen-backend=*) flag=cranelift ;; esac; prev=$a; done\n\
              [ -n \"$crate\" ] && [ \"$crate\" != ___ ] && echo \"$crate $flag\" >>\"$LOG\"\n\
              for a in \"$@\"; do shift; case $a in -Zcodegen-backend=*) ;; *) set -- \"$@\" \"$a\" ;; esac; done\n\
              exec \"$rustc\" \"$@\"\n",
-        );
-        let log = dir.join("log");
-        // Each build: which crates rustc compiled, and on which back end, sorted. The default builds in cargo's
-        // configured directory (here `llvm`), `--all-cranelift` in `ws/target/brrrlift`.
-        let build = |args: &[&str]| -> Vec<String> {
-            let _ = fs::remove_file(&log);
-            let out = Command::new(env!("CARGO_BIN_EXE_brrrlift"))
-                .arg("cargo")
-                .args(args)
-                .args(["build", "--quiet"])
-                .current_dir(&ws)
-                .env("BRRRLIFT_HOME", dir.join("home"))
-                .env("RUSTC_WRAPPER", dir.join("log-and-drop"))
-                .env("CARGO_BUILD_TARGET_DIR", dir.join("llvm"))
-                .env("LOG", &log)
-                .env_remove("CARGO_TARGET_DIR")
-                .env_remove("BRRRLIFT_ALL_CRANELIFT")
-                .env_remove("BRRRLIFT_BACKEND")
+            );
+            Self { dir, ws }
+        }
+
+        /// The default builds in cargo's configured directory (here `llvm`), `--all-cranelift` in `ws/target/brrrlift`.
+        fn run(&self, args: &[&str]) -> Output {
+            clean_command(env!("CARGO_BIN_EXE_brrrlift"), args, &self.ws)
+                .env("BRRRLIFT_HOME", self.dir.join("home"))
+                .env("RUSTC_WRAPPER", self.dir.join("log-and-drop"))
+                .env("CARGO_BUILD_TARGET_DIR", self.dir.join("llvm"))
+                .env("LOG", self.dir.join("log"))
                 .output()
-                .unwrap();
+                .unwrap()
+        }
+
+        /// Which crates rustc compiled, and on which back end, sorted.
+        fn build(&self, args: &[&str]) -> Vec<String> {
+            let log = self.dir.join("log");
+            let _ = fs::remove_file(&log);
+            let out = self.run(&[&["cargo"], args, &["build", "--quiet"]].concat());
             assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
             let mut lines: Vec<String> = fs::read_to_string(&log).unwrap_or_default().lines().map(String::from).collect();
             lines.sort();
             lines
-        };
+        }
+    }
+
+    /// cargo doesn't know which back end built a crate: switching the mode must never reuse the other one's.
+    #[test]
+    fn switching_the_mode_rebuilds_what_it_must() {
+        let s = Switch::new(mixed_workspace("switching"));
         let crates = ["build_script_build", "build_script_build", "opt", "plain", "pm_opt", "pm_plain", "run_o0", "run_o2"];
         let on = |backend: &str| crates.iter().map(|c| format!("{c} {backend}")).collect::<Vec<_>>();
-        assert_eq!(build(&[]), on("llvm"), "the default");
-        assert_eq!(build(&[]), [""; 0], "nothing to do");
-        assert_eq!(build(&["--all-cranelift"]), on("cranelift"), "every crate again, none taken from the LLVM build");
-        assert_eq!(build(&[]), [""; 0], "back: the LLVM build is still there, and still right");
-        assert_eq!(build(&["--all-cranelift"]), [""; 0], "and so is the Cranelift one");
+        assert_eq!(s.build(&[]), on("llvm"), "the default");
+        assert_eq!(s.build(&[]), [""; 0], "nothing to do");
+        assert_eq!(s.build(&["--all-cranelift"]), on("cranelift"), "every crate again, none taken from the LLVM build");
+        assert_eq!(s.build(&[]), [""; 0], "back: the LLVM build is still there, and still right");
+        assert_eq!(s.build(&["--all-cranelift"]), [""; 0], "and so is the Cranelift one");
         // A command-line change is one cargo sees: `plain` (and its build script) and what depends on it are built
         // again; the proc macros and `opt`'s build script are not.
-        let o2 = build(&["--all-cranelift", "--config", "profile.dev.package.plain.opt-level=2"]);
+        let o2 = s.build(&["--all-cranelift", "--config", "profile.dev.package.plain.opt-level=2"]);
         assert_eq!(o2, ["build_script_build cranelift", "opt cranelift", "plain cranelift", "run_o0 cranelift", "run_o2 cranelift"]);
+    }
+
+    /// With one build directory in cargo's config, the compiled crates of both modes would be in it.
+    #[test]
+    fn a_configured_build_directory_is_not_shared_between_the_modes() {
+        let s = Switch::new(small_workspace("build_dir"));
+        let ws = &s.ws;
+        let on = |backend: &str| vec![format!("root {backend}")];
+        // Without a configured build directory brrrlift sets none: a build script that runs cargo with a target
+        // directory of its own would inherit it, and wait for the outer build's lock.
+        let env = text(&s.run(&["env", "--all-cranelift"]).stdout);
+        assert!(env.contains("CARGO_TARGET_DIR=") && !env.contains("CARGO_BUILD_BUILD_DIR"), "{env}");
+        fs::create_dir_all(ws.join(".cargo")).unwrap();
+        fs::write(ws.join(".cargo/config.toml"), "[build]\nbuild-dir = \"one-build-dir\"\n").unwrap();
+        assert_eq!(s.build(&["--all-cranelift"]), on("cranelift"));
+        assert!(!ws.join("one-build-dir").exists(), "the configured one is the LLVM build's");
+        assert_eq!(s.build(&[]), on("llvm"), "none taken from the Cranelift build");
+        assert!(ws.join("one-build-dir").is_dir());
+        assert_eq!(s.build(&["--all-cranelift"]), [""; 0]);
+        assert_eq!(s.build(&[]), [""; 0]);
+        // Beside the configured one, at a path that isn't in its shortest form.
+        let out = s.run(&["cargo", "--all-cranelift", "build", "--quiet", "--target-dir", "../ws/flag"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(ws.join("flag/debug/build").is_dir(), "the compiled crates are there too");
+        assert!(s.run(&["cargo", "--all-cranelift", "clean", "--quiet"]).status.success());
+        assert!(!ws.join("target/brrrlift").exists());
+        assert_eq!(s.build(&[]), [""; 0], "the LLVM build is still there");
+        // One on the command line wins over what brrrlift sets: refused.
+        let out = s.run(&["cargo", "--all-cranelift", "build", "--config", "build.build-dir='mine'"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stderr).contains("--config sets the build directory"), "{}", text(&out.stderr));
+        assert!(!ws.join("mine").exists());
     }
 
     /// Crates of the two back ends in one program: generics, inlining, statics, thread-locals, `i128`, SIMD vectors
@@ -732,6 +914,9 @@ mod unix {
         assert_eq!(sources.len(), 2, "one per set of patches, each whole: {sources:?}");
         assert!(sources.iter().all(|s| s.len() == 40 + 1 + 12 && s.starts_with(&format!("{COMMIT}-"))), "{sources:?}");
         assert_eq!(fs::read_to_string(b.dir.join("home/src").join(&sources[0]).join(LIB)).unwrap().lines().count(), 4);
+        for source in &sources {
+            assert!(b.dir.join("home/target").join(source).is_dir(), "and a cargo target directory each: {source}");
+        }
 
         // The same patches again: the source is reused, not fetched.
         let fetches = b.fetches();

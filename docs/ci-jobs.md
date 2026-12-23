@@ -44,7 +44,7 @@ didn't alternate) was measured again, alternating, below: it doesn't pay either.
 project, and made rok's 14 to 25% slower; so brrrlift's default leaves every crate on LLVM.** That is the owner's rule
 (AGENTS.md, 2026-12-22): never slower than LLVM by default. The build gets shorter on Cranelift; the tests get longer,
 by more than the build saves in rok and by about as much in the other two. Only the rebuild after a one-line edit
-was faster on all-Cranelift in every pair of ripgrep and mek (rok: 1 of 3), which is later work.
+was faster on all-Cranelift in every pair of ripgrep and mek (rok: 1 of 3): a mode for that is not built yet.
 
 Median, then the range of all runs, in seconds. `mixed` is every crate at `opt-level` 1 to 3, `s` or `z`, and every
 crate LTO reads, on LLVM, the rest on Cranelift (what this pull request built first and then took out of the default);
@@ -134,10 +134,10 @@ linker that wraps `cc` (2026-12-23, the machine in its fast state: 128.4 s and 1
 
 So what remains is the frontend, which no back end changes, and codegen, where Cranelift saved 11%; links got
 slower, Cranelift's objects being bigger (target directories 2.7 GB against 2.1 GB). The wrapper costs nothing that
-shows. **The largest thing brrrlift could improve next is not in the build: it is the tests, slower by +7 to +138% on
-Cranelift's code, against a build saving of at most 40%.** Within the build, the link (+4.0 s here) is next. The one
-place where Cranelift won every pair, the rebuild after an edit (-2 to -49% all-Cranelift, ripgrep and mek), is where
-a later mode could start: it is the owner's third goal.
+shows. **The largest thing brrrlift could improve next is not in the build: it is the tests, slower on Cranelift's
+code in 23 of 26 paired runs, by up to 138%, against a build saving of at most 40%.** Within the build, the link
+(+4.0 s here) is next. The one place where Cranelift won every pair, the rebuild after an edit (-2 to -49%
+all-Cranelift, ripgrep and mek), is where a later mode could start: it is the owner's second goal.
 
 ### How they were measured
 
@@ -267,11 +267,13 @@ every lane width at 128 and 256 bits, `rcp`/`rsqrt` at both widths). It also fix
 `max.ps`, which the 256-bit ones share: they used Cranelift's `fmin`/`fmax`, which return NaN for a NaN operand and order
 -0 below +0, where x86's `minps`/`maxps` return the second operand if either is NaN or both are zero (`max(NaN, 0.0)`
 is `0.0`, `max(0.0, -0.0)` is `-0.0`). The patch compares and selects instead, lane by lane. Upstream has no arm for the
-`pd` or scalar (`ss`, `sd`) forms, so those abort as unsupported rather than give a wrong answer. The patch applies to
+`pd` or scalar (`ss`, `sd`) forms, so those abort as unsupported rather than give a wrong answer (patch 0007 adds
+them, [#56](https://github.com/tinkworks/brrrlift/issues/56)). The patch applies to
 the 1.99.1 and 1.100.1 sources.
 
 `patches/checks/x86-intrinsics.rs` calls each intrinsic the patch adds or changes and prints every lane of every result
-as bits: the Cranelift build's 947 lines must be byte-identical to LLVM's. The inputs are pseudo-random and edges:
+as bits: the Cranelift build's 947 lines (as of patch 0002; patch 0007's checks added more) must be byte-identical to
+LLVM's. The inputs are pseudo-random and edges:
 shift counts of 0, the lane width and more, and for `min` and `max` at 128 and 256 bits every pair of NaN (two
 payloads, and a signaling one), +0, -0, 1, -1 and the infinities, so NaN in either operand and in both, and both
 orders of +0 and -0. `rcp` and `rsqrt` are not compared bit for bit: the patch returns the exact quotient, not the

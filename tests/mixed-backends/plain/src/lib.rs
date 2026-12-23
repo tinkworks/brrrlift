@@ -1,4 +1,4 @@
-//! At `opt-level = 0`: on Cranelift in brrrlift's default setting.
+//! At `opt-level = 0`: on Cranelift in the mixed build.
 
 include!("../../shared/api.rs");
 include!(concat!(env!("OUT_DIR"), "/built.rs"));

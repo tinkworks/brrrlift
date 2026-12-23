@@ -1,0 +1,83 @@
+diff --git a/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs b/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs
+index 34c52fc..ca86589 100644
+--- a/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs
++++ b/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs
+@@ -1359,6 +1359,78 @@ fn select4(
+             ret.write_cvalue_transmute(fx, res);
+         }
+ 
++        "llvm.x86.rdtscp" => {
++            // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=__rdtscp
++            // The counter as `rdtsc` above, and IA32_TSC_AUX (ecx) as the second field.
++
++            let tsc_place = CPlace::new_stack_slot(
++                fx,
++                fx.layout_of(Ty::new_tup(fx.tcx, &[fx.tcx.types.u32, fx.tcx.types.u32])),
++            );
++            let eax_place = tsc_place.place_field(fx, FieldIdx::new(0));
++            let edx_place = tsc_place.place_field(fx, FieldIdx::new(1));
++            let aux_place = ret.place_field(fx, FieldIdx::new(1));
++            codegen_inline_asm_inner(
++                fx,
++                &[InlineAsmTemplatePiece::String("rdtscp".into())],
++                &[
++                    CInlineAsmOperand::Out {
++                        reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::ax)),
++                        late: true,
++                        place: Some(eax_place),
++                    },
++                    CInlineAsmOperand::Out {
++                        reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::dx)),
++                        late: true,
++                        place: Some(edx_place),
++                    },
++                    CInlineAsmOperand::Out {
++                        reg: InlineAsmRegOrRegClass::Reg(InlineAsmReg::X86(X86InlineAsmReg::cx)),
++                        late: true,
++                        place: Some(aux_place),
++                    },
++                ],
++                InlineAsmOptions::NOSTACK | InlineAsmOptions::NOMEM,
++            );
++            let tsc = tsc_place.to_cvalue(fx);
++            ret.place_field(fx, FieldIdx::new(0)).write_cvalue_transmute(fx, tsc);
++        }
++
++        "llvm.x86.sse2.min.pd"
++        | "llvm.x86.avx.min.pd.256"
++        | "llvm.x86.sse2.max.pd"
++        | "llvm.x86.avx.max.pd.256" => {
++            // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_min_pd
++            // `a < b ? a : b` (`>` for max), lane by lane: the second operand if either is NaN or both are zero, as
++            // x86's `min.ps` and `max.ps`. Not Cranelift's `fmin`, which returns NaN for a NaN operand and orders -0
++            // below +0.
++            intrinsic_args!(fx, args => (a, b); intrinsic);
++
++            let cc = if intrinsic.contains(".max.") { FloatCC::GreaterThan } else { FloatCC::LessThan };
++            simd_pair_for_each_lane(fx, a, b, ret, &|fx, _lane_ty, _res_lane_ty, a_lane, b_lane| {
++                let a_wins = fx.bcx.ins().fcmp(cc, a_lane, b_lane);
++                fx.bcx.ins().select(a_wins, a_lane, b_lane)
++            });
++        }
++
++        "llvm.x86.sse.min.ss"
++        | "llvm.x86.sse2.min.sd"
++        | "llvm.x86.sse.max.ss"
++        | "llvm.x86.sse2.max.sd" => {
++            // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_min_sd
++            // Lane 0 as the packed forms compute it; the other lanes are `a`'s.
++            intrinsic_args!(fx, args => (a, b); intrinsic);
++
++            let cc = if intrinsic.contains(".max.") { FloatCC::GreaterThan } else { FloatCC::LessThan };
++            let a_lane = a.value_lane(fx, 0).load_scalar(fx);
++            let b_lane = b.value_lane(fx, 0).load_scalar(fx);
++            let a_wins = fx.bcx.ins().fcmp(cc, a_lane, b_lane);
++            let res_lane = fx.bcx.ins().select(a_wins, a_lane, b_lane);
++            let lane_layout = fx.layout_of(a.layout().ty.simd_size_and_type(fx.tcx).1);
++            ret.write_cvalue(fx, a);
++            ret.place_lane(fx, 0).write_cvalue(fx, CValue::by_val(res_lane, lane_layout));
++        }
++
+         "llvm.x86.vcvtps2ph.128" => {
+             // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_cvtps_ph
+             intrinsic_args!(fx, args => (a, _imm8); intrinsic);

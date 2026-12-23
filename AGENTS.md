@@ -12,9 +12,10 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
 - A new dependency needs a reason: `default-features = false`, only the features used, one version
   of every crate (`deny.toml`).
 - No `unsafe`.
-- **2026-12-22 — brrrlift is never slower than LLVM by default.** The default sends a crate to Cranelift only where
-  that pays; the fastest cold build (every crate on Cranelift, `--all-cranelift`) is a mode you ask for, and the
-  fastest rebuild after an edit is later work.
+- **2026-12-22, the owner: pursue all three goals; the first is the default.** (1) Never slower than LLVM, build and
+  tests together. (2) The fastest rebuild after an edit: not built yet. (3) The fastest cold build, every crate on
+  Cranelift, as a setting: `--all-cranelift`. Our reading of (1), from `docs/ci-jobs.md`: no crate goes to Cranelift
+  by default.
 - Unit tests live in the module. `tests/cli.rs` runs the built binary. Tests write only under
   `CARGO_TARGET_TMPDIR`.
 - A number in the README names the machine, the date and the command that reproduces it.
@@ -24,7 +25,7 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
 - `src/plan.rs`: the decisions, no I/O: reading `rustc -vV`, where a backend lives and what a release calls it,
   the wrapper's rustc arguments (which crates stay on LLVM), `SHA256SUMS`. Must not break: a backend is keyed by the
   compiler's full commit, and is only ever loaded into that compiler; which back end builds a crate is a function of
-  its rustc command line and the mode alone, and each mode has its own target directory (cargo can't tell them apart).
+  its rustc command line and the mode alone, and each mode has its own target and build directory (cargo can't tell them apart).
 - `src/main.rs`: the commands, and the `RUSTC_WRAPPER` mode (cargo runs `brrrlift <rustc> <args>`).
   Must not break: `RUSTC_BOOTSTRAP` goes to rustc only, never to cargo or build scripts.
 - `src/limits.rs`: what memory a build may use: the limits of the process's cgroup (v2 and v1, every parent) and the

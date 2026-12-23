@@ -1,5 +1,5 @@
-# Crates of the two back ends in one program: in brrrlift's default setting (`--optimized llvm`), the crates the profile
-# optimizes stay on LLVM (`opt`, `pm-opt`, `run-o2`) and the rest go to Cranelift (`plain`, `pm-plain`, `run-o0`). Both
+# Crates of the two back ends in one program: in the mixed build of `tests/cli.rs`, the crates the
+# profile optimizes stay on LLVM (`opt`, `pm-opt`, `run-o2`) and the rest go to Cranelift (`plain`, `pm-plain`, `run-o0`). Both
 # libraries compile the same `shared/api.rs`, and each side calls the other's through `shared/exercise.rs`. Every build
 # of it must print the same lines: `tests/cli.rs`, `the_two_back_ends_fit_together_in_one_program`.
 [workspace]

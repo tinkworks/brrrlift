@@ -12,7 +12,7 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
 Measured on a 4 vCPU Xeon VM, x86_64 Linux, 2026-12-22, ripgrep and mek 5 rounds, rok 3, LLVM, mixed and
 all-Cranelift alternating, cold build then tests (`scripts/measure-job.sh`, every run in `docs/modes-runs.tsv`). The
 rebuild after a one-line edit was faster with `--all-cranelift` in all 10 pairs of ripgrep and mek (-2 to -49%), not in
-rok's: a mode for that loop is later work. [`docs/corpus.md`](docs/corpus.md) agrees from the other side: over 32
+rok's: a mode for that loop is not built yet. [`docs/corpus.md`](docs/corpus.md) agrees from the other side: over 32
 repositories, all-Cranelift build and tests took 9% longer.
 
 Upstream's backend, [`rustc_codegen_cranelift`](https://github.com/rust-lang/rustc_codegen_cranelift), ships
@@ -67,7 +67,8 @@ rustcs as it would by itself (one per CPU, a container's CPU quota included); a 
   exits 3 if something couldn't be read; a build says it too. A limit whose use can't be read leaves no room; one that
   can't be read itself is left out, and the others decide; with no memory read at all one rustc runs at a time.
 - **What a rustc needs.** What that crate's rustc, or the link it ran, took at its peak last time, recorded in a ledger
-  under the target directory (`BRRRLIFT_LEDGER`, which `env` prints). Without a record 0.5 GiB: in a simulation of the
+  under the target directory that cargo uses (`BRRRLIFT_LEDGER`, which `env` prints; under `$BRRRLIFT_HOME` in the
+  default mode where `cargo metadata` finds no workspace). Without a record 0.5 GiB: in a simulation of the
   recorded cold builds, none of them then waits with 0.8 GiB available per CPU
   ([`docs/memory.md`](docs/memory.md), "What a crate without a record needs").
 - **When it starts.** When what it needs fits beside what the running rustcs still grow to, or when no rustc runs.
@@ -153,11 +154,11 @@ $ readelf -p .comment target/brrrlift/debug/simee | grep cranelift
 
 | Command | |
 | --- | --- |
-| `brrrlift build [--toolchain T] [--out DIR]` | fetches only `compiler/rustc_codegen_cranelift` at the compiler's commit (about 10 MB, a second) into a directory of its own for that commit and these patches, and again when a patch changed, applies `patches/`, adds `rustc-dev` and `llvm-tools`, builds it (with `unwinding` on Linux), compiles and runs a smoke program (which catches a panic where it unwinds), installs it. `--out` also writes the release asset and its `SHA256SUMS` line |
+| `brrrlift build [--toolchain T] [--out DIR]` | fetches only `compiler/rustc_codegen_cranelift` at the compiler's commit (about 10 MB, a second) into a directory of its own for that commit and these patches, and again when a patch changed, applies `patches/`, adds `rustc-dev` and `llvm-tools`, builds it (with `unwinding` on Linux and Apple silicon), compiles and runs a smoke program (which catches a panic where it unwinds), installs it. `--out` also writes the release asset and its `SHA256SUMS` line |
 | `brrrlift install [--toolchain T] [--tag TAG]` | downloads the newest build for the toolchain from this repository's releases (or `TAG`, such as `rustc-1.100.1-5`), checks the SHA-256, installs it |
 | `brrrlift path [--tag TAG]` | the installed backend for this directory's compiler: the newest build installed, or `TAG` |
-| `brrrlift env [--all-cranelift] [--tag TAG]` | the `NAME=value` environment that makes cargo build as `brrrlift cargo` does, for CI and other tools |
-| `brrrlift cargo [--all-cranelift] [--tag TAG] ARGS...` | runs cargo with that environment: every crate on LLVM, or on the backend |
+| `brrrlift env [--all-cranelift [--tag TAG]]` | the `NAME=value` environment that makes cargo build as `brrrlift cargo` does, for CI and other tools |
+| `brrrlift cargo [--all-cranelift [--tag TAG]] ARGS...` | runs cargo with that environment: every crate on LLVM, or on the backend |
 | `brrrlift limits` | the memory limits read here, where from, the budget, and whether rustcs wait ("Memory" above) |
 
 How `cargo --all-cranelift` uses it: brrrlift sets itself as `RUSTC_WRAPPER` and adds `-Zcodegen-backend=<backend>`
@@ -167,9 +168,11 @@ stays on LLVM, as Cranelift writes none, so an LTO profile builds. A `RUSTC_WRAP
 runs, inside it; rustc may then run outside brrrlift's process tree, so its peak isn't recorded and each crate keeps
 the 0.5 GiB estimate. Your `RUSTFLAGS` and `.cargo/config.toml` rustflags are untouched. Output goes to `target/brrrlift`
 unless `CARGO_TARGET_DIR` is set, so switching between LLVM and Cranelift never rebuilds the other: cargo can't tell
-which back end built a crate. A target directory you name (`CARGO_TARGET_DIR`, `--target-dir`) is marked with the
-mode that first built in it (`brrrlift-mode`), and `brrrlift cargo` refuses it in the other mode; a directory set
-only in `.cargo/config.toml`, or one plain `cargo` built in, it can't see. Without `--all-cranelift`, brrrlift is still
+which back end built a crate. A build directory that cargo's config names (`build.build-dir`) isn't used with
+`--all-cranelift`, because the LLVM build's crates are there. A target directory you name (`CARGO_TARGET_DIR`,
+`--target-dir`) is marked with the mode that first built in it (`brrrlift-mode`), and `brrrlift cargo` refuses it in the
+other mode. It can't see a directory set only in `.cargo/config.toml`, one that plain `cargo` built in, a build started
+with `brrrlift env`, or one by brrrlift 0.1.0. Without `--all-cranelift`, brrrlift is still
 the wrapper, for the memory waits ("Memory" above), but adds nothing to rustc's command line or environment, needs no
 backend, and leaves cargo its own target directory: what it builds is what plain cargo builds.
 
@@ -266,10 +269,10 @@ releases need. Releases that exist now were published before the setting, so the
 - On Apple silicon `scripts/check-panics.sh` compares a program that catches panics in some 30 ways with LLVM's, builds a
   `no_std` crate with `panic = "abort"` as a program, a staticlib in a C program and a library in a std program, and runs
   for each Mac backend before it is published. A panic can't start in or cross inline assembly (upstream's limit).
-- brrrlift carries six patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
+- brrrlift carries seven patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
   form Apple's linker takes, which with `panic = "abort"` name `rust_eh_personality` only where LLVM's objects do (0004).
   Three, a call's line in a backtrace (0003), debug info on macOS (0005) and debug info types (0006), are under "Inline
-  asm, backtraces and debuggers" below. Two are for x86: the 256- and 512-bit `pclmulqdq` intrinsics,
+  asm, backtraces and debuggers" below. Three are for x86: the 256- and 512-bit `pclmulqdq` intrinsics,
   without which crc32fast (png, zip) aborted on a host with VPCLMULQDQ, and 24 more x86 intrinsics (the shifts by a
   count in a register, `rcp`, `rsqrt` and the 256-bit `min`, `max`, `cvt.ps2dq` and `vcvtps2ph`), without which
   a desktop app's tests aborted in `_mm_srl_epi32`. The latter (0002) makes upstream's 128-bit `min` and `max` return
@@ -277,6 +280,14 @@ releases need. Releases that exist now were published before the setting, so the
   compares every lane of each with LLVM's, bit for bit, `min` and `max` with NaN and ±0 in both orders; `rcp` and
   `rsqrt` return the exact quotient, not the hardware's approximation, and are only held to its error bound on
   normal inputs (on a subnormal input, and for `rcp` a result too small to be normal, they differ from the hardware).
+  The third (0007) adds the rest of `min` and `max`, the 128- and 256-bit `pd` forms and the scalar `ss` and `sd` forms,
+  with the same answer for NaN and ±0, and `__rdtscp`. Without it `_mm_min_pd` and `_mm_max_pd` aborted, and with
+  them 19 of wide's tests, which use them with SSE2 alone
+  ([#56](https://github.com/tinkworks/brrrlift/issues/56)). The check compares each `min` and `max` form, the `ps`
+  ones too, with the instruction itself, run through `asm!` in the same program, on pairs of 16 special values
+  (NaNs with payloads, signaling NaNs, ±0, ±1, the infinities, subnormals, the extremes; every pair for the 256-bit and
+  scalar forms, half of them for the 128-bit packed ones) and on random bits; and
+  `__rdtscp` with the instruction's counter and IA32_TSC_AUX. The AVX-512 `min` and `max` forms are still missing.
   Other `std::arch` intrinsics may still be missing: such code aborts naming the intrinsic, and the abort takes the
   whole test binary, with every test after it. [`docs/corpus.md`](docs/corpus.md) compares every tinkworks
   repository's tests, and those of 14 widely used crates, test by test between LLVM and Cranelift: no wrong answer seen

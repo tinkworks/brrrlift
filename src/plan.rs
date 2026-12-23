@@ -250,6 +250,97 @@ fn wants_bitcode(args: &[String]) -> bool {
     lto || (!query && last("embed-bitcode").is_none_or(on))
 }
 
+/// Whether cargo may compile something for `args`. Only cargo's own commands that never do are named (an alias can't
+/// replace one), and only in first place, after a `+toolchain`: anything else counts as a build.
+pub(crate) fn compiles(args: &[OsString]) -> bool {
+    let first = args.iter().find(|a| !a.as_encoded_bytes().starts_with(b"+")).and_then(|a| a.to_str());
+    !matches!(
+        first,
+        Some("-V" | "--version" | "version" | "-h" | "--help" | "help" | "--list" | "clean" | "fetch" | "metadata" | "tree" | "update")
+    )
+}
+
+/// cargo's options `name` in `args`, as (value, the arguments that say it): `--name value` and `--name=value`, up to a
+/// `--`, after which they are the program's.
+fn cargo_options<'a>(args: &'a [OsString], name: &str) -> Vec<(OsString, &'a [OsString])> {
+    let mut out = Vec::new();
+    for (i, a) in args.iter().enumerate().take_while(|(_, a)| *a != "--") {
+        if a == name {
+            if let Some(value) = args.get(i + 1) {
+                out.push((value.clone(), &args[i..i + 2]));
+            }
+        } else if let Some(value) = a.to_str().and_then(|a| a.strip_prefix(name)?.strip_prefix('=')) {
+            out.push((value.into(), &args[i..=i]));
+        }
+    }
+    out
+}
+
+/// The directory `--target-dir` names.
+pub(crate) fn target_dir_flag(args: &[OsString]) -> Option<OsString> {
+    cargo_options(args, "--target-dir").into_iter().next().map(|(dir, _)| dir)
+}
+
+/// `cargo metadata`'s arguments for the workspace and the config that `args` use.
+pub(crate) fn metadata_args(args: &[OsString]) -> Vec<OsString> {
+    let mut out: Vec<OsString> = args.first().filter(|a| a.as_encoded_bytes().starts_with(b"+")).cloned().into_iter().collect();
+    out.extend(["metadata", "--no-deps", "--format-version", "1"].map(OsString::from));
+    for name in ["--manifest-path", "--config"] {
+        out.extend(cargo_options(args, name).into_iter().flat_map(|(_, said)| said.iter().cloned()));
+    }
+    out
+}
+
+/// The string `key` has in the object `json` is, as `cargo metadata` writes it: not one of the same name further in
+/// (a package's `metadata` table holds anything).
+pub(crate) fn top_level_string(json: &str, key: &str) -> Option<String> {
+    let (mut chars, mut depth, mut named) = (json.chars().peekable(), 0_usize, false);
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                let text = json_string(&mut chars)?;
+                if named {
+                    return Some(text);
+                }
+                named = depth == 1 && text == key && chars.peek() == Some(&':');
+            }
+            ':' => {}
+            _ => {
+                named = false;
+                match c {
+                    '{' | '[' => depth += 1,
+                    '}' | ']' => depth = depth.checked_sub(1)?,
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The rest of a JSON string whose opening quote is read.
+fn json_string(chars: &mut impl Iterator<Item = char>) -> Option<String> {
+    let mut out = String::new();
+    loop {
+        out.push(match chars.next()? {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?
+                }
+                c => c,
+            },
+            c => c,
+        });
+    }
+}
+
 /// The SHA-256 a `SHA256SUMS` file (`sha256sum`'s format) gives `name`.
 pub(crate) fn sum_for<'a>(sums: &'a str, name: &str) -> Option<&'a str> {
     sums.lines().find_map(|line| {
@@ -477,6 +568,61 @@ mod tests {
         }
         assert_eq!(Mode::from_flag("2"), None);
         assert_ne!(Mode::Llvm.name(), Mode::AllCranelift.name());
+    }
+
+    #[test]
+    fn a_command_that_never_compiles_is_told_from_a_build() {
+        for no in [&["--version"][..], &["+1.99.1", "clean", "--target-dir", "x"], &["metadata"]] {
+            assert!(!compiles(&os(no)), "{no:?}");
+        }
+        for yes in [&[][..], &["build"], &["nextest", "run"], &["test", "clean"], &["-q", "clean"], &["+1.99.1"]] {
+            assert!(compiles(&os(yes)), "{yes:?}");
+        }
+    }
+
+    #[test]
+    fn cargos_directories_are_asked_for_with_the_same_workspace_and_config() {
+        let args = os(&[
+            "+1.99.1",
+            "build",
+            "--config=a=1",
+            "-p",
+            "x",
+            "--manifest-path",
+            "d/Cargo.toml",
+            "--config",
+            "b.toml",
+            "--",
+            "--config=c",
+        ]);
+        let want = os(&[
+            "+1.99.1",
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+            "d/Cargo.toml",
+            "--config=a=1",
+            "--config",
+            "b.toml",
+        ]);
+        assert_eq!(metadata_args(&args), want);
+        assert_eq!(target_dir_flag(&args), None);
+        assert_eq!(target_dir_flag(&os(&["build", "--target-dir=a"])), Some("a".into()));
+        assert_eq!(target_dir_flag(&os(&["run", "--", "--target-dir", "a"])), None);
+        assert_eq!(target_dir_flag(&os(&["build", "--target-dir"])), None, "cargo says what is missing");
+    }
+
+    #[test]
+    fn only_the_outermost_objects_string_is_read() {
+        let json = r#"{"packages":[{"metadata":{"target_directory":"no"},"name":"target_directory"}],"x":"target_directory","n":[1,{}],"target_directory":"/a \"b\"\\c\u0001\té","build_directory":null,"y":"z"}"#;
+        assert_eq!(top_level_string(json, "target_directory").as_deref(), Some("/a \"b\"\\c\u{1}\té"));
+        assert_eq!(top_level_string(json, "y").as_deref(), Some("z"));
+        assert_eq!(top_level_string(json, "build_directory"), None, "null, not the next string");
+        for bad in ["", "}", "{\"a\":\"b", "{\"a\":\"\\ud800\"}", "[\"a\"]"] {
+            assert_eq!(top_level_string(bad, "a"), None, "{bad}");
+        }
     }
 
     #[test]
