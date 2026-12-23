@@ -679,13 +679,16 @@ mod unix {
 
         /// The default builds in cargo's configured directory (here `llvm`), `--all-cranelift` in `ws/target/brrrlift`.
         fn run(&self, args: &[&str]) -> Output {
-            clean_command(env!("CARGO_BIN_EXE_brrrlift"), args, &self.ws)
-                .env("BRRRLIFT_HOME", self.dir.join("home"))
+            self.command(args).output().unwrap()
+        }
+
+        fn command(&self, args: &[&str]) -> Command {
+            let mut c = clean_command(env!("CARGO_BIN_EXE_brrrlift"), args, &self.ws);
+            c.env("BRRRLIFT_HOME", self.dir.join("home"))
                 .env("RUSTC_WRAPPER", self.dir.join("log-and-drop"))
                 .env("CARGO_BUILD_TARGET_DIR", self.dir.join("llvm"))
-                .env("LOG", self.dir.join("log"))
-                .output()
-                .unwrap()
+                .env("LOG", self.dir.join("log"));
+            c
         }
 
         /// Which crates rustc compiled, and on which back end, sorted.
@@ -747,35 +750,69 @@ mod unix {
         assert_eq!(s.build(&[]), [""; 0]);
     }
 
-    /// Each backend's crates have names of their own: in `target/brrrlift` a fourth backend removes the others'.
+    /// cargo gives its locks up before it runs the tests, so nothing tells brrrlift that the programs of an older backend
+    /// are in use: a new one must leave them.
     #[test]
-    fn old_backends_crates_dont_pile_up() {
-        // `root`'s compiled crates, wherever this cargo keeps them.
-        fn count(dir: &Path) -> usize {
-            let entries = fs::read_dir(dir).unwrap().map(Result::unwrap);
-            entries.map(|e| if e.file_type().unwrap().is_dir() { count(&e.path()) } else { is_crate(&e.path()) }).sum()
+    fn new_backends_remove_nothing_under_running_tests() {
+        use std::io::{BufRead, BufReader, Read};
+
+        let s = Switch::new(small_workspace("running_tests"));
+        fs::create_dir_all(s.ws.join("tests")).unwrap();
+        // The first program says that it runs, and runs until its stdin is closed; the second starts after it.
+        let waits = "#[test]\nfn waits() {\n    println!(\"a runs\");\n    std::io::stdin().read_line(&mut String::new()).unwrap();\n}\n";
+        fs::write(s.ws.join("tests/a.rs"), waits).unwrap();
+        fs::write(s.ws.join("tests/b.rs"), "#[test]\nfn runs() {}\n").unwrap();
+        let mut tests = s
+            .command(&["cargo", "--all-cranelift", "test", "--quiet", "--tests", "--", "--nocapture"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = BufReader::new(tests.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("a runs") {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0, "it ended first: {}", text(&tests.wait_with_output().unwrap().stderr));
         }
-        fn is_crate(path: &Path) -> usize {
-            let named = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("libroot-"));
-            usize::from(named && path.extension().is_some_and(|e| e == "rlib"))
-        }
-        let s = Switch::new(small_workspace("pile_up"));
-        let mut seen = Vec::new();
-        for backend in ["1", "2", "3", "4", "5"] {
+        let checks = ["2", "3", "4", "5"].map(|backend| {
             s.replace_backend(backend);
-            assert_eq!(s.build(&["--all-cranelift"]), ["root cranelift"]);
-            seen.push(count(&s.ws.join("target/brrrlift")));
-        }
-        assert_eq!(seen, [1, 2, 3, 1, 2]);
-        s.replace_backend("4");
-        assert_eq!(s.build(&["--all-cranelift"]), [""; 0], "one that is still there is fresh");
-        // A directory of the user's own is left alone.
-        for backend in ["1", "2", "3", "4", "5"] {
-            s.replace_backend(backend);
-            let out = s.run(&["cargo", "--all-cranelift", "build", "--quiet", "--target-dir", "mine"]);
+            s.run(&["cargo", "--all-cranelift", "check", "--quiet"])
+        });
+        drop(tests.stdin.take());
+        out.read_to_string(&mut line).unwrap();
+        let ended = tests.wait_with_output().unwrap();
+        assert!(ended.status.success(), "{line}{}", text(&ended.stderr));
+        for (n, out) in (2..).zip(checks) {
             assert!(out.status.success(), "{}", text(&out.stderr));
+            assert!(text(&out.stderr).contains(&format!("may hold the crates of {n} backends")), "{}", text(&out.stderr));
         }
-        assert_eq!(count(&s.ws.join("mine")), 5);
+        // Every backend's are there still, and nothing is said about one that built here before.
+        s.replace_backend("2");
+        let out = s.run(&["cargo", "--all-cranelift", "check"]);
+        let err = text(&out.stderr);
+        assert!(out.status.success() && !err.contains("Checking") && !err.contains("brrrlift:"), "{err}");
+        // What it says to run does remove them, and the count starts again.
+        assert!(s.run(&["cargo", "--all-cranelift", "clean", "--quiet"]).status.success());
+        assert!(!s.ws.join("target/brrrlift").exists());
+        let err = text(&s.run(&["cargo", "--all-cranelift", "check", "--quiet"]).stderr);
+        assert!(!err.contains("may hold"), "{err}");
+    }
+
+    #[test]
+    fn old_backends_in_a_directory_of_your_own_are_said_with_the_command_that_removes_them() {
+        let s = Switch::new(small_workspace("own_directory"));
+        let check = || s.run(&["cargo", "--all-cranelift", "check", "--quiet", "--target-dir", "mine"]);
+        assert!(!text(&check().stderr).contains("brrrlift:"), "a first backend has nothing to say");
+        s.replace_backend("2");
+        let err = text(&check().stderr);
+        assert!(err.contains("mine may hold the crates of 2 backends: `brrrlift cargo --all-cranelift clean --target-dir mine`"), "{err}");
+        assert!(s.run(&["cargo", "--all-cranelift", "clean", "--quiet", "--target-dir", "mine"]).status.success());
+        assert!(!s.ws.join("mine").exists());
+        // A list that can't be read is said, and the build goes on.
+        fs::create_dir_all(s.ws.join("mine/brrrlift-backends")).unwrap();
+        let out = check();
+        assert!(out.status.success() && text(&out.stderr).contains("can't note the backend in mine"), "{}", text(&out.stderr));
     }
 
     /// The same through `brrrlift env`, whose output is often kept: the file that is there when cargo runs counts.

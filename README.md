@@ -183,10 +183,11 @@ answers cargo, which is part of every crate's fingerprint; the same bytes instal
 - cargo caches that answer, so brrrlift turns the cache off (`CARGO_CACHE_RUSTC_INFO=0`): about 0.12 s for each cargo
   command. A `cargo build` with nothing to do took 143 ms, and 24 ms with the cache (one empty crate, in the environment of
   `brrrlift env --all-cranelift`, a stand-in backend of 13 MB, median of 10, a 16-core Mac in use by other builds, 2026-12-23).
-- The old backend's crates stay beside the new ones, so going back to it compiles nothing (not with a beta compiler). In `target/brrrlift`,
-  `brrrlift cargo` keeps those of three backends: a fourth removes the compiled crates of the others (`build`, `deps`,
-  `examples`, `incremental` and `.fingerprint` of each profile), unless a build runs there. In a target directory you
-  name, with `brrrlift env`, or on NFS, where cargo keeps no lock files, nothing is removed: `cargo clean` it.
+- The old backend's crates stay beside the new ones, so going back to it compiles nothing (not with a beta compiler, nor,
+  with cargo 1.99.1, a `cdylib` and what uses it). They pile up: brrrlift removes none, because a test started before may
+  still need them. When a new backend builds where others did, `brrrlift cargo` says how many there may be and what
+  removes them: `brrrlift cargo --all-cranelift clean`. Builds with `brrrlift env` go to the same `target/brrrlift` and aren't
+  counted.
 - With a beta compiler and a backend built here again at the same path, every crate is compiled again, but rustc may take
   parts from the old backend's incremental files: remove `target/brrrlift/debug/incremental`, or set `CARGO_INCREMENTAL=0`.
 

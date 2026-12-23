@@ -6,7 +6,6 @@ mod ledger;
 mod limits;
 mod patches;
 mod plan;
-mod sweep;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -174,9 +173,8 @@ fn run(cli: Cli) -> Result<(), Fail> {
                 && let Some(dir) = own_target_dir(&vars, &args)
             {
                 claim_target_dir(&dir, mode.get(), |part, file| fs::hard_link(part, file))?;
-                // Only in the directory that is brrrlift's own: nobody else's crates are there.
-                if vars.iter().any(|(name, _)| *name == "CARGO_TARGET_DIR") && plan::target_dir_flag(&args).is_none() {
-                    note_backend(&dir, &vars)?;
+                if mode.get() == plan::Mode::AllCranelift {
+                    tell_of_old_backends(&dir, &vars, &args)?;
                 }
             }
             let status = cargo().args(&args).envs(vars).status().map_err(|e| format!("can't run cargo: {e}"))?;
@@ -198,12 +196,39 @@ fn run(cli: Cli) -> Result<(), Fail> {
     }
 }
 
-/// `sweep::note_backend` for the backend in `vars`, saying what it tells. Its failure is said and stops no build.
-fn note_backend(dir: &Path, vars: &[(&'static str, OsString)]) -> Result<(), Fail> {
+/// The file in a target directory that lists the backends `brrrlift cargo` built with there, one SHA-256 a line.
+const BACKENDS_FILE: &str = "brrrlift-backends";
+
+/// Notes that the backend `id` builds in `dir`, and returns how many have, when it is a new one beside others: cargo
+/// gives each one's crates names of their own, so they pile up. Nothing is removed here: cargo holds no lock while it runs
+/// the tests it built, so an old backend's programs may be in use.
+fn note_backend(dir: &Path, id: &str) -> std::io::Result<Option<usize>> {
+    let mut file = fs::OpenOptions::new().read(true).append(true).create(true).open(dir.join(BACKENDS_FILE))?;
+    let mut had = String::new();
+    file.read_to_string(&mut had)?;
+    if had.lines().any(|line| line == id) {
+        return Ok(None);
+    }
+    file.write_all(format!("{id}\n").as_bytes())?;
+    let others = had.lines().count();
+    Ok((others > 0).then_some(others + 1))
+}
+
+/// `note_backend` for the backend in `vars`, saying how to remove the old ones' crates. A list that can't be read or
+/// written is said and stops no build.
+fn tell_of_old_backends(dir: &Path, vars: &[(&'static str, OsString)], args: &[OsString]) -> Result<(), Fail> {
     let backend = vars.iter().find(|(name, _)| *name == "BRRRLIFT_BACKEND").map_or(Path::new(""), |(_, path)| Path::new(path));
-    match sweep::note_backend(dir, &backend_id(backend)?) {
-        Ok(told) => told.into_iter().for_each(|t| eprintln!("brrrlift: {t}")),
-        Err(e) => eprintln!("brrrlift: can't limit what old backends leave: {e}"),
+    match note_backend(dir, &backend_id(backend)?) {
+        Ok(None) => {}
+        Ok(Some(n)) => {
+            let flag = plan::target_dir_flag(args).map_or_else(String::new, |d| format!(" --target-dir {}", d.display()));
+            eprintln!(
+                "brrrlift: {} may hold the crates of {n} backends: `brrrlift cargo --all-cranelift clean{flag}` removes them all, \
+                 when no build or test runs there",
+                dir.display()
+            );
+        }
+        Err(e) => eprintln!("brrrlift: can't note the backend in {}: {e}", dir.join(BACKENDS_FILE).display()),
     }
     Ok(())
 }

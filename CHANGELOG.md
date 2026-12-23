@@ -30,7 +30,7 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
 
 - After another backend is installed or built, `--all-cranelift` compiles every crate again, where cargo kept the code of
   the old one and nothing said so ([#43](https://github.com/tinkworks/brrrlift/issues/43)). The same backend's bytes stay
-  fresh. The old crates stay beside the new ones; in `target/brrrlift`, `brrrlift cargo` removes them when a fourth backend builds.
+  fresh. The old crates stay beside the new ones; `brrrlift cargo` says when there are some, and how to remove them.
   The first `--all-cranelift` build with this version compiles everything once.
 - `brrrlift cargo` or `env` inside a `brrrlift env` environment, or in a test that `brrrlift cargo` runs, no longer makes
   brrrlift its own inner wrapper, which started itself without end.
