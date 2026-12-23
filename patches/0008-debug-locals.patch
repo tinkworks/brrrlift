@@ -157,7 +157,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs b/compi
 new file mode 100644
 --- /dev/null
 +++ b/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs
-@@ -0,0 +1,1491 @@
+@@ -0,0 +1,1511 @@
 +//! Debuginfo for arguments and local variables: `DW_TAG_formal_parameter` and `DW_TAG_variable` in
 +//! their lexical scopes, with full debuginfo only, as from the LLVM backend.
 +//!
@@ -1213,20 +1213,44 @@ new file mode 100644
 +    Frame(i64),
 +}
 +
++/// Where a variable's sources are while `start..end` runs.
++struct Found<'a> {
++    start: u32,
++    end: u32,
++    held: &'a [Held],
++    at: SmallVec<[Option<ValueAt>; 2]>,
++}
++
++impl Found<'_> {
++    fn same_place(&self, other: &Self) -> bool {
++        self.at == other.at
++            && self.held.iter().zip(other.held).zip(&self.at).all(|((held, other), at)| {
++                // Of a labeled value only its place counts.
++                at.is_some() || held == other
++            })
++    }
++}
++
 +/// Everything about the compiled function that its variables' places depend on.
 +struct Compiled<'a> {
 +    registers: Registers,
 +    compiled: &'a CompiledCode,
 +    /// By point. What has no known frame is left out.
 +    code: Vec<Code>,
-+    /// The end of the unbroken code that starts at `code[i]`: an index into `code`.
++    /// The end of the unbroken code that starts at `code[i]`: an index into `code`. Code of no statement
++    /// doesn't break it.
 +    unbroken: Vec<usize>,
 +    /// Return addresses, sorted.
 +    calls: Vec<u32>,
 +}
 +
 +impl<'a> Compiled<'a> {
-+    fn new(isa: &dyn TargetIsa, compiled: &'a CompiledCode, tracker: &Tracker) -> Option<Self> {
++    fn new(
++        isa: &dyn TargetIsa,
++        compiled: &'a CompiledCode,
++        tracker: &Tracker,
++        gap: impl Fn(u32, u32) -> bool,
++    ) -> Option<Self> {
 +        let registers = Registers::new(isa)?;
 +        let mut code = vec![];
 +        for loc in compiled.buffer.get_srclocs_sorted() {
@@ -1250,7 +1274,10 @@ new file mode 100644
 +        let mut unbroken = vec![code.len(); code.len()];
 +        for index in (0..code.len().saturating_sub(1)).rev() {
 +            let (this, next) = (code[index], code[index + 1]);
-+            let on = this.end == next.start && this.cold == next.cold && !next.returns;
++            let on = this.end <= next.start
++                && this.cold == next.cold
++                && !next.returns
++                && gap(this.end, next.start);
 +            unbroken[index] = if on { unbroken[index + 1] } else { index + 1 };
 +        }
 +        let mut calls: Vec<u32> = compiled.buffer.call_sites().map(|call| call.ret_addr).collect();
@@ -1387,7 +1414,7 @@ new file mode 100644
 +        }
 +
 +        let base = address_for_func(func_id);
-+        let compiled = if self.placed { Compiled::new(isa, compiled, &self) } else { None };
++        let compiled = if self.placed { Compiled::new(isa, compiled, &self, gap) } else { None };
 +        let mut live_values = FxHashMap::default();
 +        let mut work = 0;
 +        let mut entries: IndexVec<SourceScope, Option<UnitEntryId>> =
@@ -1449,15 +1476,6 @@ new file mode 100644
 +                    var.find(isa, compiled, span, &mut live_values, &mut work, &mut found);
 +                }
 +            }
-+            found.sort_by_key(|&(start, ..)| start);
-+            found.dedup_by(|next, last| {
-+                let joins = next.0 == last.1 && next.2 == last.2;
-+                if joins {
-+                    last.1 = next.1;
-+                }
-+                joins
-+            });
-+
 +            let tag = match var.argument {
 +                Some(_) => gimli::DW_TAG_formal_parameter,
 +                None => gimli::DW_TAG_variable,
@@ -1468,33 +1486,39 @@ new file mode 100644
 +                Place::Const(_) | Place::Memory { base: Base::Anywhere | Base::Slot(_), .. }
 +            );
 +            let covered = |from, to| from >= to || in_memory && gap(from, to);
++            found.sort_unstable_by_key(|found| found.start);
++            found.dedup_by(|next, last| {
++                let joins = covered(last.end, next.start) && next.same_place(last);
++                if joins {
++                    last.end = next.end;
++                }
++                joins
++            });
 +            let unit = &mut debug_context.dwarf.unit;
 +            let location = if found.is_empty() {
 +                None
 +            } else if var.argument.is_none()
-+                && found.iter().all(|(.., expression)| *expression == found[0].2)
++                && found.iter().all(|other| other.same_place(&found[0]))
 +                && scope_code[var.scope].iter().all(|&(start, end)| {
-+                    let first = found.partition_point(|&(_, to, _)| to <= start);
++                    let first = found.partition_point(|found| found.end <= start);
 +                    let mut at = start;
-+                    for &(from, to, _) in &found[first..] {
-+                        if at >= end || !covered(at, from.min(end)) {
++                    for found in &found[first..] {
++                        if at >= end || !covered(at, found.start.min(end)) {
 +                            break;
 +                        }
-+                        at = to;
++                        at = found.end;
 +                    }
 +                    covered(at, end)
 +                })
 +            {
 +                // One place in all of its scope: no list needed.
-+                Some(AttributeValue::Exprloc(found.swap_remove(0).2))
++                Some(AttributeValue::Exprloc(var.expression(compiled.as_ref().unwrap(), &found[0])))
 +            } else {
 +                let mut list = vec![gimli::write::Location::BaseAddress { address: base }];
-+                list.extend(found.into_iter().map(|(start, end, data)| {
-+                    gimli::write::Location::OffsetPair {
-+                        begin: u64::from(start),
-+                        end: u64::from(end),
-+                        data,
-+                    }
++                list.extend(found.iter().map(|found| gimli::write::Location::OffsetPair {
++                    begin: u64::from(found.start),
++                    end: u64::from(found.end),
++                    data: var.expression(compiled.as_ref().unwrap(), found),
 +                }));
 +                Some(AttributeValue::LocationListRef(unit.locations.add(LocationList(list))))
 +            };
@@ -1512,15 +1536,15 @@ new file mode 100644
 +}
 +
 +impl Variable {
-+    /// Adds the places of the variable in the code of `span`, as `(start, end, place)`.
-+    fn find(
++    /// Adds the places of the variable in the code of `span`.
++    fn find<'a>(
 +        &self,
 +        isa: &dyn TargetIsa,
 +        compiled: &Compiled<'_>,
-+        span: &Span,
++        span: &'a Span,
 +        live_values: &mut FxHashMap<u32, Vec<LiveValue>>,
 +        work: &mut usize,
-+        found: &mut Vec<(u32, u32, Expression)>,
++        found: &mut Vec<Found<'a>>,
 +    ) {
 +        if matches!(self.place, Place::Unknown) || span.held.contains(&Held::Unknown) {
 +            return;
@@ -1564,16 +1588,12 @@ new file mode 100644
 +            parts = next;
 +        }
 +        for (code, at) in parts {
-+            found.push((code.start, code.end, self.expression(compiled, span, &at)));
++            found.push(Found { start: code.start, end: code.end, held: &span.held, at });
 +        }
 +    }
 +
-+    fn expression(
-+        &self,
-+        compiled: &Compiled<'_>,
-+        span: &Span,
-+        at: &[Option<ValueAt>],
-+    ) -> Expression {
++    fn expression(&self, compiled: &Compiled<'_>, found: &Found<'_>) -> Expression {
++        let Found { held, at, .. } = found;
 +        let frame_pointer = compiled.registers.frame_pointer;
 +        let mut expression = Expression::new();
 +        match &self.place {
@@ -1587,7 +1607,7 @@ new file mode 100644
 +                    &Base::Slot(slot) => {
 +                        expression.op_breg(frame_pointer, compiled.slot_offset(slot) + first as i64)
 +                    }
-+                    Base::Source => match (&span.held[0], at[0]) {
++                    Base::Source => match (&held[0], at[0]) {
 +                        (_, Some(ValueAt::Register(register))) => {
 +                            expression.op_breg(register, first as i64)
 +                        }
@@ -1620,7 +1640,7 @@ new file mode 100644
 +            Place::Values(parts) => {
 +                let whole = matches!(parts[..], [(0, size)] if size == self.size);
 +                let mut end = 0;
-+                for ((&(offset, size), held), at) in parts.iter().zip(&span.held).zip(at) {
++                for ((&(offset, size), held), at) in parts.iter().zip(*held).zip(at) {
 +                    if offset > end {
 +                        expression.op_piece(offset - end);
 +                    }
