@@ -128,11 +128,11 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/unwind.rs b/compiler
 +use gimli::write::{Address, CieId, CommonInformationEntry, EhFrame, FrameTable, Section};
  use gimli::{Encoding, Format, RunTimeEndian};
  
-@@ -23,8 +23,56 @@
+@@ -23,8 +23,63 @@
      frame_table: FrameTable,
      cie_id: Option<CieId>,
-+    /// With `panic = "abort"` on arm64 Mach-O, for functions without a landing pad: a CIE that names no
-+    /// personality function. `cie_id` is then `None` until a function has one.
++    /// With `personality_on_demand`, for functions without a landing pad: a CIE that names no personality
++    /// function. `cie_id` is then `None` until a function has one.
 +    plain_cie_id: Option<CieId>,
 +}
 +
@@ -144,6 +144,22 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/unwind.rs b/compiler
 +        && matches!(triple.architecture, target_lexicon::Architecture::Aarch64(_))
 +}
 +
++/// Declares the personality function, unless the program defines it: its own stub can have another signature.
++fn personality_function(module: &mut dyn Module) -> FuncId {
++    // FIXME use eh_personality lang item instead
++    if let Some(FuncOrDataId::Func(id)) = module.get_name("rust_eh_personality") {
++        return id;
++    }
++    let int = AbiParam::new(types::I32);
++    let pointer = AbiParam::new(module.target_config().pointer_type());
++    let sig = Signature {
++        params: vec![int, int, AbiParam::new(types::I64), pointer, pointer],
++        returns: vec![int],
++        call_conv: module.target_config().default_call_conv,
++    };
++    module.declare_function("rust_eh_personality", Linkage::Import, &sig).unwrap()
++}
++
 +/// The CIE of arm64 Mach-O functions with an LSDA.
 +fn macho_personality_cie(module: &mut dyn Module) -> CommonInformationEntry {
 +    let mut cie = module.isa().create_systemv_cie().unwrap();
@@ -151,19 +167,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/unwind.rs b/compiler
 +    cie.fde_address_encoding = encoding;
 +    cie.lsda_encoding = Some(encoding);
 +
-+    // The program's own stub can have another signature.
-+    let personality = if let Some(FuncOrDataId::Func(id)) = module.get_name("rust_eh_personality") {
-+        id
-+    } else {
-+        let int = AbiParam::new(types::I32);
-+        let pointer = AbiParam::new(module.target_config().pointer_type());
-+        let sig = Signature {
-+            params: vec![int, int, AbiParam::new(types::I64), pointer, pointer],
-+            returns: vec![int],
-+            call_conv: module.target_config().default_call_conv,
-+        };
-+        module.declare_function("rust_eh_personality", Linkage::Import, &sig).unwrap()
-+    };
++    let personality = personality_function(module);
 +    // ld refuses a pointer to data of ours ("CIE reference to personality function not
 +    // supported"): the CIE has to refer to the function's GOT entry, in 4 bytes.
 +    let got_encoding = gimli::DwEhPe(gimli::DW_EH_PE_indirect.0 | encoding.0);
@@ -174,9 +178,12 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/unwind.rs b/compiler
  impl UnwindContext {
 -    pub(crate) fn new(module: &mut dyn Module, pic_eh_frame: bool) -> Self {
 +    /// Whether only what needs the personality function names it, as from LLVM: a `no_std` program with
-+    /// `panic = "abort"` may have none, or an empty stub. ELF's objects always name it.
++    /// `panic = "abort"` may have none, or an empty stub. In ELF and arm64 Mach-O objects.
 +    pub(crate) fn personality_on_demand(tcx: TyCtxt<'_>, module: &dyn Module) -> bool {
-+        !tcx.sess.panic_strategy().unwinds() && is_macho_aarch64(module)
++        cfg!(feature = "unwinding")
++            && !tcx.sess.panic_strategy().unwinds()
++            && (is_macho_aarch64(module)
++                || module.isa().triple().binary_format == target_lexicon::BinaryFormat::Elf)
 +    }
 +
 +    pub(crate) fn new(
@@ -186,28 +193,76 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/unwind.rs b/compiler
 +    ) -> Self {
          let endian = match module.isa().endianness() {
              Endianness::Little => RunTimeEndian::Little,
-@@ -44,4 +92,13 @@
+@@ -33,5 +88,19 @@
+         let mut frame_table = FrameTable::default();
+ 
+-        let cie_id = if let Some(mut cie) = module.isa().create_systemv_cie() {
++        // The JIT's tables always name it.
++        let on_demand = personality_on_demand && pic_eh_frame;
++        let cie_id =
++            Self::cie(module, pic_eh_frame, !on_demand).map(|cie| frame_table.add_cie(cie));
++        let (cie_id, plain_cie_id) = if on_demand { (None, cie_id) } else { (cie_id, None) };
++        UnwindContext { endian, frame_table, cie_id, plain_cie_id }
++    }
++
++    /// The CIE of functions with an LSDA, or without `personality` of those that have none.
++    fn cie(
++        module: &mut dyn Module,
++        pic_eh_frame: bool,
++        personality: bool,
++    ) -> Option<CommonInformationEntry> {
++        if let Some(mut cie) = module.isa().create_systemv_cie() {
+             let ptr_encoding = if pic_eh_frame {
+                 gimli::DwEhPe(gimli::DW_EH_PE_pcrel.0 | gimli::DW_EH_PE_sdata4.0)
+@@ -43,5 +112,9 @@
+ 
              // FIXME only add personality function and lsda when necessary: https://github.com/rust-lang/rust/blob/1f76d219c906f0112bb1872f33aa977164c53fa6/compiler/rustc_codegen_ssa/src/mir/mod.rs#L200-L204
-             if cfg!(feature = "unwinding") {
+-            if cfg!(feature = "unwinding") {
++            if cfg!(feature = "unwinding") && personality {
 +                if pic_eh_frame && is_macho_aarch64(module) {
-+                    let (cie_id, plain_cie_id) = if personality_on_demand {
-+                        (None, Some(frame_table.add_cie(cie)))
-+                    } else {
-+                        (Some(frame_table.add_cie(macho_personality_cie(module))), None)
-+                    };
-+                    return UnwindContext { endian, frame_table, cie_id, plain_cie_id };
++                    return Some(macho_personality_cie(module));
 +                }
 +
                  let code_ptr_encoding = if pic_eh_frame {
                      if module.isa().triple().architecture == target_lexicon::Architecture::X86_64 {
-@@ -112,5 +169,5 @@
-         };
+@@ -68,22 +141,5 @@
+                 cie.lsda_encoding = Some(ptr_encoding);
  
+-                // FIXME use eh_personality lang item instead
+-                let personality = module
+-                    .declare_function(
+-                        "rust_eh_personality",
+-                        Linkage::Import,
+-                        &Signature {
+-                            params: vec![
+-                                AbiParam::new(types::I32),
+-                                AbiParam::new(types::I32),
+-                                AbiParam::new(types::I64),
+-                                AbiParam::new(module.target_config().pointer_type()),
+-                                AbiParam::new(module.target_config().pointer_type()),
+-                            ],
+-                            returns: vec![AbiParam::new(types::I32)],
+-                            call_conv: module.target_config().default_call_conv,
+-                        },
+-                    )
+-                    .unwrap();
++                let personality = personality_function(module);
+ 
+                 // Use indirection here to support PIC the case where rust_eh_personality is defined in
+@@ -107,10 +163,8 @@
+             }
+ 
+-            Some(frame_table.add_cie(cie))
++            Some(cie)
+         } else {
+             None
+-        };
+-
 -        UnwindContext { endian, frame_table, cie_id }
-+        UnwindContext { endian, frame_table, cie_id, plain_cie_id: None }
++        }
      }
  
-@@ -142,4 +199,16 @@
+@@ -142,4 +196,16 @@
                  // FIXME only add personality function and lsda when necessary: https://github.com/rust-lang/rust/blob/1f76d219c906f0112bb1872f33aa977164c53fa6/compiler/rustc_codegen_ssa/src/mir/mod.rs#L200-L204
                  if cfg!(feature = "unwinding") {
 +                    if let Some(plain_cie_id) = self.plain_cie_id {
@@ -217,14 +272,14 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/unwind.rs b/compiler
 +                            return;
 +                        }
 +                        if self.cie_id.is_none() {
-+                            let cie = macho_personality_cie(module);
++                            let cie = Self::cie(module, true, true).unwrap();
 +                            self.cie_id = Some(self.frame_table.add_cie(cie));
 +                        }
 +                    }
 +
                      // FIXME use unique symbol name derived from function name
                      let lsda = module.declare_anonymous_data(false, false).unwrap();
-@@ -203,4 +272,18 @@
+@@ -203,4 +269,18 @@
                      gcc_except_table_data.write(&mut gcc_except_table, encoding).unwrap();
  
 +                    if is_macho_aarch64(module) {
