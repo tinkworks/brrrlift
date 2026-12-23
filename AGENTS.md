@@ -27,11 +27,29 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
   its rustc command line and the mode alone, and each mode has its own target directory (cargo can't tell them apart).
 - `src/main.rs`: the commands, and the `RUSTC_WRAPPER` mode (cargo runs `brrrlift <rustc> <args>`).
   Must not break: `RUSTC_BOOTSTRAP` goes to rustc only, never to cargo or build scripts.
+- `src/limits.rs`: what memory a build may use: the limits of the process's cgroup (v2 and v1, every parent) and the
+  machine, and the budget. Must not break: a limit that can't be read is said, and one whose use can't be read
+  leaves no room.
+- `src/ledger.rs`: admission in the wrapper: a rustc waits until what it needed last time fits. Must not break: a
+  rustc always starts when none runs, a wrapper that is gone (killed) never holds a place, and a build with memory to
+  spare doesn't wait.
+- `scripts/check-memory-limit.py`: both on real Linux, in CI's `rust` job: a cgroup limit, real cargo and rustc, real
+  out-of-memory kills, each also with brrrlift's memory handling off, where the build must fail.
 - `src/patches.rs`, `patches/`: what brrrlift changes in upstream's source, each until upstream has it. A patch
   that is in the source already is skipped; one that neither applies nor is there fails the build. The patched source
   is keyed by the commit and the patches' hash, and only ever appears whole.
 - `patches/checks/x86-intrinsics.rs`: runs each intrinsic a patch adds or changes, built with LLVM and with the backend; `Backends` compares
   the two outputs.
+- `docs/memory.md`, `scripts/measure-memory.py`, `scripts/gen-link-workspace.py`: peak memory, Cranelift against
+  LLVM, measured, and a generated workspace shaped like issue 31's build. `scripts/simulate-waits.py` replays the
+  records through the waits.
+- `scripts/check-panics.sh`, `patches/checks/panics/`: a program of two crates that catches panics, built with LLVM, the
+  backend and both; and a `no_std` crate with `panic = "abort"`; `Backends` compares what they print on macOS.
+- `patches/checks/backtrace.sh`, `debugger.sh`, `lldb.sh`: backtraces, gdb (Linux) and lldb (macOS) on programs built with
+  LLVM and with the backend; `Backends` runs each where it applies.
+- `patches/checks/debug-types.sh`, `debug-types.rs`: 67 statics, covering every kind of type patch 0006 describes, printed in
+  gdb and lldb on LLVM's build and the backend's, and `llvm-dwarfdump --verify` on the backend's objects. Must not break:
+  a type the backend can't describe shows as its bytes, never as a wrong value.
 - `docs/ci-jobs.md`, `scripts/measure-job.sh`: which CI jobs and modes gain from Cranelift, measured, and the script
   that measures a job (`scripts/o0-only-wrapper.sh` is the mixed experiment's wrapper).
 - `tests/cli.rs`: the binary against a fake rustc and cargo, releases from `file://`; real cargo for switching modes.
@@ -44,7 +62,7 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
 
 1. First `Backends` run on main, then `brrrlift install` on a Mac (aarch64-apple-darwin never built here yet).
 2. Consumers: mek machines (backend file per toolchain in the image), ci-setup (fetch it keyed with the
-   toolchain), a non-required simee lane (`brrrlift cargo nextest run`).
+   toolchain), a non-required simee lane (`brrrlift cargo --all-cranelift nextest run`).
 3. CLI releases through rust-build's `releases.py add`, so `cargo binstall brrrlift` works.
 4. Send `patches/` upstream to rust-lang/rustc_codegen_cranelift, and drop each once a pinned toolchain has it.
 

@@ -1,0 +1,7 @@
+backend	run	jobs	cgu	deps_opt	memory_max	wall_s	exit	oom_kills	cgroup_peak_mib	build_peak_mib	build_peak_from	rustc_peak_mib	rustc_peak_crate	link_peak_mib	link_peak_crate	rustcs	links	rustc_signaled	unfinished	load1	rustc	backend_build	finished_utc	procs	command
+llvm	1	default	256	2	-	268.9	0	0	2779	2514	cgroup anon	812	big3	277	t10	55	28	-	-	1.51	1.100.1-20ddd0171	llvm	2026-12-22T17:00:33Z	llvm-jdefault-cgu256-o2-1-b5c6c50f.procs.tsv	cargo test --no-run
+clif	1	default	256	2	-	179.9	0	0	2580	2318	cgroup anon	728	big2	366	t09	55	28	-	-	3.06	1.100.1-20ddd0171	rustc-1.100.1-5	2026-12-22T17:03:35Z	clif-jdefault-cgu256-o2-1-fa987a1a.procs.tsv	cargo test --no-run
+clif	2	default	256	2	-	163.5	0	0	2645	2403	cgroup anon	728	big1	365	t07	55	28	-	-	3.28	1.100.1-20ddd0171	rustc-1.100.1-5	2026-12-22T17:06:19Z	clif-jdefault-cgu256-o2-2-fa987a1a.procs.tsv	cargo test --no-run
+llvm	2	default	256	2	-	218.2	0	0	2807	2560	cgroup anon	812	big1	277	t11	55	28	-	-	3.39	1.100.1-20ddd0171	llvm	2026-12-22T17:09:58Z	llvm-jdefault-cgu256-o2-2-b5c6c50f.procs.tsv	cargo test --no-run
+llvm	3	default	256	2	-	232.0	0	0	2852	2617	cgroup anon	813	big2	276	t03	55	28	-	-	3.66	1.100.1-20ddd0171	llvm	2026-12-22T17:13:51Z	llvm-jdefault-cgu256-o2-3-b5c6c50f.procs.tsv	cargo test --no-run
+clif	3	default	256	2	-	169.5	0	0	2547	2294	cgroup anon	728	big3	366	t04	55	28	-	-	2.96	1.100.1-20ddd0171	rustc-1.100.1-5	2026-12-22T17:16:42Z	clif-jdefault-cgu256-o2-3-fa987a1a.procs.tsv	cargo test --no-run

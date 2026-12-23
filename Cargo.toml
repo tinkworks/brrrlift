@@ -23,6 +23,10 @@ pkg-fmt = "tgz"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "env"] }
 sha2 = { version = "0.11", default-features = false }
 
+# getrusage(RUSAGE_CHILDREN): the peak memory of the rustc the wrapper ran, and of the link it ran (std has no safe way).
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.32", default-features = false, features = ["resource"] }
+
 [lints.rust]
 unsafe_code = "forbid"
 unused_must_use = "deny"

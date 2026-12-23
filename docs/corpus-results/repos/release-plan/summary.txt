@@ -1,0 +1,12 @@
+name	release-plan
+url	https://github.com/tinkworks/release-plan
+commit	f4ea0c3e0ff7c23858cda0ef853ef06e0091e9d0
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	220 tests: 220 passed; build 15 s, tests 8 s, target 235 MB, nextest exit 0
+clif	220 tests: 220 passed; build 15 s, tests 10 s, target 264 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

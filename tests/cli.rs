@@ -41,8 +41,10 @@ mod unix {
             script(&dir.join("rustc"), &rustc);
             script(
                 &dir.join("cargo"),
-                "#!/bin/sh\necho \"WRAPPER=$RUSTC_WRAPPER BACKEND=$BRRRLIFT_BACKEND TARGET=$CARGO_TARGET_DIR ALL=$BRRRLIFT_ALL_CRANELIFT ARGS=$*\"\nexit 3\n",
+                "#!/bin/sh\necho \"JOBS=${CARGO_BUILD_JOBS-unset} WRAPPER=$RUSTC_WRAPPER BACKEND=$BRRRLIFT_BACKEND TARGET=$CARGO_TARGET_DIR ALL=$BRRRLIFT_ALL_CRANELIFT ARGS=$*\"\nexit 3\n",
             );
+            fake_cgroup(&dir.join("sys"), 3 << 30);
+            fs::create_dir_all(dir.join("cargo-home")).unwrap();
             Self { dir }
         }
 
@@ -51,20 +53,27 @@ mod unix {
         }
 
         fn run_with_path(&self, args: &[&str], path: &str) -> Output {
-            Command::new(env!("CARGO_BIN_EXE_brrrlift"))
-                .args(args)
-                .current_dir(&self.dir)
+            self.command(args, path).output().unwrap()
+        }
+
+        fn command(&self, args: &[&str], path: &str) -> Command {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_brrrlift"));
+            c.args(args)
                 .env("PATH", path)
                 .env("RUSTC", self.dir.join("rustc"))
                 .env("CARGO", self.dir.join("cargo"))
                 .env("BRRRLIFT_HOME", self.dir.join("home"))
                 .env("BRRRLIFT_RELEASES", format!("file://{}", self.dir.join("releases").display()))
+                .env("BRRRLIFT_TEST_SYSROOT", self.dir.join("sys"))
+                .env("CARGO_HOME", self.dir.join("cargo-home"))
+                .current_dir(&self.dir)
                 .env_remove("CARGO_TARGET_DIR")
+                .env_remove("CARGO_BUILD_JOBS")
+                .env_remove("BRRRLIFT_MEMORY_BUDGET")
                 .env_remove("RUSTC_WRAPPER")
                 .env_remove("BRRRLIFT_BACKEND")
-                .env_remove("BRRRLIFT_ALL_CRANELIFT")
-                .output()
-                .unwrap()
+                .env_remove("BRRRLIFT_ALL_CRANELIFT");
+            c
         }
 
         /// A release `rustc-1.99.1` holding `bytes`, with `sum` as its SHA-256 line.
@@ -86,6 +95,26 @@ mod unix {
 
         fn installed(&self) -> PathBuf {
             self.installed_from("rustc-1.99.1")
+        }
+    }
+
+    /// Pretend `/proc` and `/sys` under `root`: a cgroup v2 `job` under a parent `ci` whose memory.max is `limit`,
+    /// nothing in use, a machine with 64 GiB available.
+    fn fake_cgroup(root: &Path, limit: u64) {
+        let files = [
+            ("proc/self/cgroup", "0::/ci/job\n".to_owned()),
+            ("proc/self/mountinfo", "30 23 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n".to_owned()),
+            ("proc/meminfo", "MemTotal: 134217728 kB\nMemAvailable: 67108864 kB\n".to_owned()),
+            ("sys/fs/cgroup/ci/memory.max", format!("{limit}\n")),
+            ("sys/fs/cgroup/ci/memory.current", "0\n".to_owned()),
+            ("sys/fs/cgroup/ci/memory.stat", "anon 0\ninactive_file 0\n".to_owned()),
+            ("sys/fs/cgroup/ci/job/memory.max", "max\n".to_owned()),
+            ("sys/fs/cgroup/ci/job/memory.events", "oom 0\noom_kill 0\n".to_owned()),
+        ];
+        for (path, text) in files {
+            let p = root.join(path);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
         }
     }
 
@@ -131,6 +160,7 @@ mod unix {
         assert!(env.contains(&format!("BRRRLIFT_BACKEND={}", w.installed().display())), "{env}");
         assert!(env.contains("CARGO_TARGET_DIR=target/brrrlift\n"), "{env}");
         assert!(env.contains("BRRRLIFT_ALL_CRANELIFT=1\n"), "{env}");
+        assert!(env.contains(&format!("BRRRLIFT_LEDGER={}", w.dir.join("target/brrrlift/.brrrlift-ledger").display())), "{env}");
 
         // cargo's own exit code comes back.
         let out = w.run(&["cargo", "--all-cranelift", "build", "--release"]);
@@ -261,15 +291,7 @@ mod unix {
     /// brrrlift as `brrrlift cargo` or `env` runs, with the fake cargo and rustc, `all` in `BRRRLIFT_ALL_CRANELIFT`
     /// (`None`: unset) and `target` in `CARGO_TARGET_DIR`.
     fn as_cargo(w: &World, args: &[&str], all: Option<&str>, target: Option<&str>) -> Output {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_brrrlift"));
-        c.args(args)
-            .current_dir(&w.dir)
-            .env("RUSTC", w.dir.join("rustc"))
-            .env("CARGO", w.dir.join("cargo"))
-            .env("BRRRLIFT_HOME", w.dir.join("home"))
-            .env_remove("RUSTC_WRAPPER")
-            .env_remove("BRRRLIFT_ALL_CRANELIFT")
-            .env_remove("CARGO_TARGET_DIR");
+        let mut c = w.command(args, &std::env::var("PATH").unwrap());
         if let Some(a) = all {
             c.env("BRRRLIFT_ALL_CRANELIFT", a);
         }
@@ -280,31 +302,29 @@ mod unix {
     }
 
     #[test]
-    fn by_default_cargo_runs_as_it_is_and_says_so() {
+    fn by_default_every_crate_stays_on_llvm_and_brrrlift_says_so() {
         // No backend installed: the default needs none.
         let w = World::new("default_llvm", "1.99.1");
-        let out = as_cargo(&w, &["cargo", "build"], None, None);
-        assert_eq!(out.status.code(), Some(3), "cargo's own code: {}", text(&out.stderr));
-        assert_eq!(text(&out.stdout).trim(), "WRAPPER= BACKEND= TARGET= ALL= ARGS=build", "cargo's environment, untouched");
+        let me = env!("CARGO_BIN_EXE_brrrlift");
+        for all in [None, Some("0"), Some("false")] {
+            let out = as_cargo(&w, &["cargo", "build"], all, None);
+            assert_eq!(out.status.code(), Some(3), "cargo's own code: {}", text(&out.stderr));
+            // The wrapper is brrrlift's, for the memory waits, with no backend; cargo's own target directory.
+            assert!(text(&out.stdout).contains(&format!("WRAPPER={me} BACKEND= TARGET= ALL=0 ARGS=build")), "{}", text(&out.stdout));
+            assert!(text(&out.stderr).contains("every crate on LLVM"), "{}", text(&out.stderr));
+        }
+        assert!(!w.dir.join("target/brrrlift").exists(), "brrrlift's Cranelift directory is not used");
+        let mut c = w.command(&["env"], &std::env::var("PATH").unwrap());
+        let out = c.env("RUSTC_WRAPPER", "sccache").output().unwrap();
+        let env = text(&out.stdout);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        for want in
+            ["BRRRLIFT_BACKEND=\n", "BRRRLIFT_ALL_CRANELIFT=0\n", "BRRRLIFT_INNER_WRAPPER=sccache\n", &format!("RUSTC_WRAPPER={me}\n")]
+        {
+            assert!(env.contains(want), "{want} in {env}");
+        }
+        assert!(!env.contains("CARGO_TARGET_DIR"), "{env}");
         assert!(text(&out.stderr).contains("every crate on LLVM"), "{}", text(&out.stderr));
-        assert!(!w.dir.join("target").exists(), "cargo's own target directory is cargo's");
-        let out = as_cargo(&w, &["cargo", "build"], Some("0"), None);
-        assert_eq!(out.status.code(), Some(3));
-        let out = as_cargo(&w, &["env"], None, None);
-        assert!(out.status.success() && text(&out.stdout).is_empty(), "{}", text(&out.stdout));
-        assert!(text(&out.stderr).contains("every crate on LLVM"), "{}", text(&out.stderr));
-        // A wrapper you set stays yours.
-        let out = Command::new(env!("CARGO_BIN_EXE_brrrlift"))
-            .args(["cargo", "build"])
-            .current_dir(&w.dir)
-            .env("RUSTC", w.dir.join("rustc"))
-            .env("CARGO", w.dir.join("cargo"))
-            .env("RUSTC_WRAPPER", "sccache")
-            .env_remove("BRRRLIFT_ALL_CRANELIFT")
-            .env_remove("CARGO_TARGET_DIR")
-            .output()
-            .unwrap();
-        assert!(text(&out.stdout).starts_with("WRAPPER=sccache BACKEND= "), "{}", text(&out.stdout));
     }
 
     #[test]
@@ -360,7 +380,12 @@ mod unix {
     /// (`None`: unset) and `args` after the rustc; returns the arguments the rustc got.
     fn as_wrapper(w: &World, all: Option<&str>, args: &[&str]) -> Output {
         let mut c = Command::new(env!("CARGO_BIN_EXE_brrrlift"));
-        c.arg(w.dir.join("rustc")).args(args).current_dir(&w.dir).env("BRRRLIFT_BACKEND", "/b/lib.so").env_remove("BRRRLIFT_INNER_WRAPPER");
+        c.arg(w.dir.join("rustc"))
+            .args(args)
+            .current_dir(&w.dir)
+            .env("BRRRLIFT_BACKEND", "/b/lib.so")
+            .env_remove("BRRRLIFT_INNER_WRAPPER")
+            .env_remove("RUSTC_BOOTSTRAP");
         match all {
             Some(a) => c.env("BRRRLIFT_ALL_CRANELIFT", a),
             None => c.env_remove("BRRRLIFT_ALL_CRANELIFT"),
@@ -382,7 +407,9 @@ mod unix {
         assert!(said(Some("1"), &o2).contains(clif), "optimized or not");
         assert!(said(None, &o2).contains(clif), "unset is what an older `brrrlift env` meant: every crate");
         assert!(!said(Some("1"), &lto).contains(clif));
-        assert!(!said(Some("0"), &o2).contains(clif));
+        assert!(said(Some("0"), &o2).starts_with("BOOTSTRAP= ARGS="), "no backend, so no `-Z` and no bootstrap");
+        assert!(said(Some("1"), &lto).starts_with("BOOTSTRAP= ARGS="), "the same for a crate LTO reads");
+        assert!(said(Some("1"), &o2).starts_with("BOOTSTRAP=1 ARGS="));
         // What cargo writes to a file when the command line is too long.
         fs::write(w.dir.join("args"), "--crate-name\nx\n-Clto=thin\n").unwrap();
         let out = said(Some("1"), &["@args", "main.rs"]);
@@ -581,23 +608,37 @@ mod unix {
     }
 
     /// `brrrlift build` against fake rustup, rustc and cargo, and a git whose `fetch` does nothing and whose `checkout`
-    /// copies `upstream/`: a tree the real patches apply to, made of each hunk's old side. Everything else, `git apply`
+    /// copies `upstream/`, with the patches of `patches/` (`BRRRLIFT_TEST_PATCHES`). Everything else, `git apply`
     /// above all, is the real git. The fake cargo "builds" a backend whose bytes are the SHA-256 of the patched file.
     struct Builder {
         dir: PathBuf,
     }
 
-    const X86: &str = "compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs";
+    const LIB: &str = "compiler/rustc_codegen_cranelift/src/lib.rs";
+    const UPSTREAM: &str = "fn a() {}\nfn b() {}\nfn c() {}\n";
+
+    /// A patch that adds `line` after `fn b`.
+    fn patch(line: &str) -> String {
+        format!(
+            "diff --git a/{LIB} b/{LIB}\n--- a/{LIB}\n+++ b/{LIB}\n@@ -1,3 +1,4 @@\n fn a() {{}}\n fn b() {{}}\n+{line}\n fn c() {{}}\n"
+        )
+    }
+
+    /// What `patch(line)` makes of `UPSTREAM`.
+    fn patched(line: &str) -> String {
+        format!("fn a() {{}}\nfn b() {{}}\n{line}\nfn c() {{}}\n")
+    }
 
     impl Builder {
         fn new(name: &str) -> Self {
             let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
             let _ = fs::remove_dir_all(&dir);
-            for d in ["bin", "home", "upstream/compiler/rustc_codegen_cranelift/src/intrinsics"] {
+            for d in ["bin", "home", "patches", "upstream/compiler/rustc_codegen_cranelift/src"] {
                 fs::create_dir_all(dir.join(d)).unwrap();
             }
             fs::write(dir.join("upstream/compiler/rustc_codegen_cranelift/Cargo.toml"), "[package]\n").unwrap();
-            fs::write(dir.join("upstream").join(X86), upstream_x86()).unwrap();
+            fs::write(dir.join("upstream").join(LIB), UPSTREAM).unwrap();
+            fs::write(dir.join("patches/0001-b-and-a-half.patch"), patch("fn b_and_a_half() {}")).unwrap();
             let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
                 .map(|p| p.join("git"))
                 .find(|p| p.is_file())
@@ -632,7 +673,7 @@ mod unix {
                 &format!(
                     "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = --manifest-path ] && src=$(dirname \"$2\"); shift; done\n\
                      echo \"cargo $src\" >>{d}/log\nmkdir -p \"$CARGO_TARGET_DIR/release\"\n\
-                     sha256sum <\"$src/src/intrinsics/llvm_x86.rs\" | cut -c1-64 >\"$CARGO_TARGET_DIR/release/librustc_codegen_cranelift.so\"\n",
+                     sha256sum <\"$src/src/lib.rs\" | cut -c1-64 >\"$CARGO_TARGET_DIR/release/librustc_codegen_cranelift.so\"\n",
                     d = dir.display()
                 ),
             );
@@ -647,6 +688,7 @@ mod unix {
                 .env("PATH", path)
                 .env("RUSTC", self.dir.join("bin/rustc"))
                 .env("BRRRLIFT_HOME", self.dir.join("home"))
+                .env("BRRRLIFT_TEST_PATCHES", self.dir.join("patches"))
                 .envs(env.iter().copied());
             c
         }
@@ -663,82 +705,54 @@ mod unix {
             names
         }
 
-        fn installed(&self) -> PathBuf {
-            self.dir.join("home").join(format!("1.99.1-{}", &COMMIT[..9])).join(HOST).join("librustc_codegen_cranelift.so")
+        /// What the installed backend was built from: the SHA-256 of the patched file.
+        fn built_from(&self) -> String {
+            let backend = self.dir.join("home").join(format!("1.99.1-{}", &COMMIT[..9])).join(HOST).join("librustc_codegen_cranelift.so");
+            fs::read_to_string(backend).unwrap_or_default().trim().to_owned()
         }
 
-        fn log(&self) -> String {
-            fs::read_to_string(self.dir.join("log")).unwrap_or_default()
+        fn fetches(&self) -> usize {
+            fs::read_to_string(self.dir.join("log")).unwrap_or_default().matches(" fetch ").count()
         }
     }
 
-    /// `llvm_x86.rs` as upstream has it, as far as the patches show it: every hunk's old side in order, apart.
-    fn upstream_x86() -> String {
-        let mut hunks: Vec<(u32, Vec<&str>)> = Vec::new();
-        for name in ["0001-pclmulqdq-256-512", "0002-x86-shifts-rcp-rsqrt-avx"] {
-            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("patches").join(format!("{name}.patch"));
-            let text: &'static str = Box::leak(fs::read_to_string(path).unwrap().into_boxed_str());
-            for line in text.lines() {
-                if let Some(at) = line.strip_prefix("@@ -") {
-                    hunks.push((at.split([',', ' ']).next().unwrap().parse().unwrap(), Vec::new()));
-                } else if let Some((_, old)) = hunks.last_mut()
-                    && (line.starts_with(' ') || line.starts_with('-'))
-                    && !line.starts_with("---")
-                {
-                    old.push(&line[1..]);
-                }
-            }
-        }
-        hunks.sort();
-        hunks.iter().enumerate().fold(String::new(), |mut s, (i, (_, old))| {
-            write!(s, "// apart {i}\n// apart\n// apart\n{}\n", old.join("\n")).unwrap();
-            s
-        })
-    }
+    /// Issue 15's steps: `brrrlift build`, a patch file changes, `brrrlift build` again.
+    #[test]
+    fn a_changed_patch_applies_to_a_freshly_fetched_source() {
+        let b = Builder::new("build_changed_patch");
+        let out = b.build(&[]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert_eq!(b.built_from(), sha256(patched("fn b_and_a_half() {}").as_bytes()));
 
-    /// What the real patches make of `upstream_x86`, as `git apply` makes it.
-    fn patched_x86(dir: &Path) -> String {
-        let tree = dir.join("expected");
-        fs::create_dir_all(tree.join(X86).parent().unwrap()).unwrap();
-        fs::write(tree.join(X86), upstream_x86()).unwrap();
-        assert!(Command::new("git").arg("-C").arg(&tree).args(["init", "-q"]).status().unwrap().success());
-        for name in ["0001-pclmulqdq-256-512", "0002-x86-shifts-rcp-rsqrt-avx"] {
-            let patch = Path::new(env!("CARGO_MANIFEST_DIR")).join("patches").join(format!("{name}.patch"));
-            assert!(Command::new("git").arg("-C").arg(&tree).arg("apply").arg(&patch).status().unwrap().success(), "{name}");
-        }
-        fs::read_to_string(tree.join(X86)).unwrap()
+        fs::write(b.dir.join("patches/0001-b-and-a-half.patch"), patch("fn b_and_three_quarters() {}")).unwrap();
+        let out = b.build(&[]);
+        assert!(out.status.success(), "the old source, patched by the old patch, takes the new one nowhere: {}", text(&out.stderr));
+        assert_eq!(b.built_from(), sha256(patched("fn b_and_three_quarters() {}").as_bytes()));
+        let sources = b.sources();
+        assert_eq!(sources.len(), 2, "one per set of patches, each whole: {sources:?}");
+        assert!(sources.iter().all(|s| s.len() == 40 + 1 + 12 && s.starts_with(&format!("{COMMIT}-"))), "{sources:?}");
+        assert_eq!(fs::read_to_string(b.dir.join("home/src").join(&sources[0]).join(LIB)).unwrap().lines().count(), 4);
+
+        // The same patches again: the source is reused, not fetched.
+        let fetches = b.fetches();
+        assert!(b.build(&[]).status.success());
+        assert_eq!(b.fetches(), fetches);
     }
 
     #[test]
-    fn a_source_patched_by_other_patches_is_never_built_again() {
-        let b = Builder::new("build_changed_patch");
-        // What an older brrrlift left: the source it fetched once, patched in place by its version of patch 0002 (one
-        // line differs). Patched again, it neither takes today's 0002 nor has it.
-        let old = b.dir.join("home/src").join(COMMIT);
-        fs::create_dir_all(old.join(X86).parent().unwrap()).unwrap();
-        fs::write(old.join("compiler/rustc_codegen_cranelift/Cargo.toml"), "[package]\n").unwrap();
-        let patched = patched_x86(&b.dir);
-        let older = patched.replacen("llvm.x86.sse2.psrl.d", "llvm.x86.sse2.psrl.d.old", 1);
-        assert_ne!(older, patched);
-        fs::write(old.join(X86), &older).unwrap();
-        assert!(Command::new("git").arg("-C").arg(&old).args(["init", "-q"]).status().unwrap().success());
-
+    fn a_patch_upstream_has_is_skipped_and_one_that_fits_nowhere_fails() {
+        let b = Builder::new("build_upstream_has_it");
+        fs::write(b.dir.join("upstream").join(LIB), patched("fn b_and_a_half() {}")).unwrap();
         let out = b.build(&[]);
         assert!(out.status.success(), "{}", text(&out.stderr));
-        let want = sha256(patched.as_bytes());
-        assert_eq!(fs::read_to_string(b.installed()).unwrap().trim(), want, "built from upstream with today's patches");
-        let sources = b.sources();
-        assert_eq!(sources.len(), 2, "the old one, untouched, and a new one: {sources:?}");
-        assert_eq!(fs::read_to_string(old.join(X86)).unwrap(), older);
-        let new = sources.iter().find(|s| s.starts_with(&format!("{COMMIT}-"))).unwrap();
-        assert_eq!(new.len(), 40 + 1 + 12, "the commit and the patches' hash: {new}");
+        assert_eq!(b.built_from(), sha256(patched("fn b_and_a_half() {}").as_bytes()), "applied once, not twice");
 
-        // Again: the same patches, so the source is reused, not fetched.
-        let fetches = b.log().matches(" fetch ").count();
+        fs::write(b.dir.join("upstream").join(LIB), "fn x() {}\n").unwrap();
+        fs::write(b.dir.join("patches/0002-other.patch"), patch("fn other() {}")).unwrap();
         let out = b.build(&[]);
-        assert!(out.status.success(), "{}", text(&out.stderr));
-        assert_eq!(b.log().matches(" fetch ").count(), fetches);
-        assert_eq!(fs::read_to_string(b.installed()).unwrap().trim(), want);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stderr).contains("neither applies to this source nor is in it"), "{}", text(&out.stderr));
+        assert_eq!(b.sources().len(), 1, "no source is left for the patches that failed: {:?}", b.sources());
     }
 
     #[test]
@@ -750,7 +764,7 @@ mod unix {
         let out = b.build(&[("FAKE_STOP", "1")]);
         assert_eq!(out.status.signal(), Some(9), "{}", text(&out.stderr));
         assert!(b.sources().iter().all(|s| s.starts_with('.')), "only a scratch directory: {:?}", b.sources());
-        assert!(!b.installed().exists());
+        assert_eq!(b.built_from(), "", "nothing installed");
         // A full disk: an error, and nothing left.
         let out = b.build(&[("FAKE_FULL", "1")]);
         assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
@@ -758,7 +772,7 @@ mod unix {
         // The next build fetches again and builds the whole source.
         let out = b.build(&[]);
         assert!(out.status.success(), "{}", text(&out.stderr));
-        assert_eq!(fs::read_to_string(b.installed()).unwrap().trim(), sha256(patched_x86(&b.dir).as_bytes()));
+        assert_eq!(b.built_from(), sha256(patched("fn b_and_a_half() {}").as_bytes()));
     }
 
     #[test]
@@ -770,10 +784,8 @@ mod unix {
             let out = child.wait_with_output().unwrap();
             assert!(out.status.success(), "{}", text(&out.stderr));
         }
-        let first = b.build(&[]);
-        assert!(first.status.success());
         assert_eq!(b.sources().iter().filter(|s| !s.starts_with('.')).count(), 1, "{:?}", b.sources());
-        assert_eq!(fs::read_to_string(b.installed()).unwrap().trim(), sha256(patched_x86(&b.dir).as_bytes()));
+        assert_eq!(b.built_from(), sha256(patched("fn b_and_a_half() {}").as_bytes()));
     }
 
     /// The publish script against a fake `gh` that lists `existing` releases (`tag draft`) and logs every call.
@@ -1064,7 +1076,7 @@ exit 0
     const FAKE_BRRRLIFT: &str = r#"#!/bin/sh
 case "$1" in
 path) echo "/backends/${FAKE_BACKEND:-rustc-1.100.1-4}/librustc_codegen_cranelift.so" ;;
-cargo) shift; FAKE_IN_CLIF=1 exec cargo "$@" ;;
+cargo) shift; [ "$1" = --all-cranelift ] || exit 65; shift; FAKE_IN_CLIF=1 exec cargo "$@" ;;
 *) exit 64 ;;
 esac
 "#;

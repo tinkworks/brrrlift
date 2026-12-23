@@ -77,14 +77,14 @@ jobs:
           host=$(rustup run "$TOOLCHAIN" rustc -vV | sed -n 's/^host: //p')
           mv dist/SHA256SUMS "dist/SHA256SUMS.$host"
           echo "HOST=$host" >>"$GITHUB_ENV"
-      # The installed backend builds a new crate and runs its test, through `brrrlift cargo`.
+      # The installed backend builds a new crate and runs its test, through `brrrlift cargo --all-cranelift`.
       - name: Test through brrrlift cargo
         run: |
           set -euo pipefail
           brrrlift="$PWD/target/release/brrrlift"
           cargo new -q --lib --vcs none "$RUNNER_TEMP/smoke"
           cd "$RUNNER_TEMP/smoke"
-          "$brrrlift" cargo --toolchain "$TOOLCHAIN" test
+          "$brrrlift" cargo --all-cranelift --toolchain "$TOOLCHAIN" test
       # Crates of the two back ends in one program (tests/mixed-backends): every build prints what LLVM's prints, LTO
       # included. Linux only: the macOS backend can't unwind, and the check reads ELF notes.
       - name: LLVM and Cranelift crates fit together
@@ -109,6 +109,48 @@ jobs:
           ./clif >clif.txt
           test "$(wc -l <llvm.txt)" -gt 100
           cmp llvm.txt clif.txt
+      # Panics are caught and values dropped once each, as with LLVM (patches/0004), in programs built by the backend and
+      # by both.
+      - name: Panics on macOS match LLVM
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          backend=$(target/release/brrrlift path --toolchain "$TOOLCHAIN")
+          scripts/check-panics.sh "$TOOLCHAIN" "$backend" "$RUNNER_TEMP/panics"
+      # Each kind of `asm!` stable Rust has (x86_64 and aarch64), `global_asm!` and a naked function give LLVM's
+      # output at opt-level 0 and 3, and the two the backend refuses (`sym` operands, `label` blocks) still fail with
+      # their own error (patches/checks/asm.sh).
+      - name: Inline asm matches LLVM
+        run: patches/checks/asm.sh "$TOOLCHAIN" "$(target/release/brrrlift path --toolchain "$TOOLCHAIN")" "$RUNNER_TEMP/asm"
+      # A panic's backtrace and captured ones, through generics, closures, a trait object, a Drop and a dependency,
+      # name LLVM's functions, files, lines and columns, with full debuginfo and with line tables only; on macOS for each
+      # form of `split-debuginfo` (patches/checks/backtrace.sh).
+      - name: Backtraces match LLVM
+        run: patches/checks/backtrace.sh "$TOOLCHAIN" "$(target/release/brrrlift path --toolchain "$TOOLCHAIN")" "$RUNNER_TEMP/backtrace"
+      # gdb breaks on a line, steps and walks the stack as on LLVM, and still shows no locals or arguments on the
+      # backend (patches/checks/debugger.sh; x86_64 Linux only, a few seconds).
+      - name: gdb on the backend
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        run: |
+          set -euo pipefail
+          command -v gdb >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q gdb; }
+          patches/checks/debugger.sh "$TOOLCHAIN" "$(target/release/brrrlift path --toolchain "$TOOLCHAIN")" "$RUNNER_TEMP/gdb"
+      # The same with lldb, and the values of two statics (patches/checks/lldb.sh, a few seconds).
+      - name: lldb on the backend
+        if: runner.os == 'macOS'
+        run: patches/checks/lldb.sh "$TOOLCHAIN" "$(target/release/brrrlift path --toolchain "$TOOLCHAIN")" "$RUNNER_TEMP/lldb"
+      # Statics of every kind of type patches/0006 describes print as on LLVM, in gdb on x86_64 Linux and in lldb on
+      # macOS, and llvm-dwarfdump --verify finds no errors in the backend's objects (patches/checks/debug-types.sh, a few
+      # seconds).
+      - name: Debug types match LLVM
+        if: (runner.os == 'Linux' && runner.arch == 'X64') || runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          if [[ $RUNNER_OS == Linux ]]; then
+            command -v gdb >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q gdb; }
+            compgen -c llvm-dwarfdump | grep -q . || { sudo apt-get update -q && sudo apt-get install -y -q llvm; }
+          fi
+          patches/checks/debug-types.sh "$TOOLCHAIN" "$(target/release/brrrlift path --toolchain "$TOOLCHAIN")" "$RUNNER_TEMP/types"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: backend-${{ matrix.toolchain }}-${{ env.HOST }}

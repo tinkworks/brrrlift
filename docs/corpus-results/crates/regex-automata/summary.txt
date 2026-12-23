@@ -1,0 +1,12 @@
+name	regex-automata
+url	https://github.com/rust-lang/regex
+commit	e6ad938198e68339a593f85d228f2d44cb54718f
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	-p regex-automata
+llvm	264 tests: 264 passed; build 42 s, tests 28 s, target 328 MB, nextest exit 0
+clif	264 tests: 264 passed; build 17 s, tests 307 s, target 242 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

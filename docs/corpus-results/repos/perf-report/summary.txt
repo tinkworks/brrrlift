@@ -1,0 +1,12 @@
+name	perf-report
+url	https://github.com/tinkworks/perf-report
+commit	d521ff5c7c2c412c9042fd2652f4b1a596e72041
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	102 tests: 100 passed, 2 failed; build 10 s, tests 17 s, target 103 MB, nextest exit 100
+clif	102 tests: 100 passed, 2 failed; build 9 s, tests 21 s, target 115 MB, nextest exit 100
+differences	0
+unsupported in test binaries	0

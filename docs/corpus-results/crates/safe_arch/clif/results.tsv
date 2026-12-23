@@ -1,0 +1,7 @@
+safe_arch::integration	test_m128d_size_align	PASS
+safe_arch::integration	test_m128_fmt	PASS
+safe_arch::integration	test_m128_size_align	PASS
+safe_arch::integration	test_m128i_size_align	PASS
+safe_arch::integration	test_m256_size_align	PASS
+safe_arch::integration	test_m256d_size_align	PASS
+safe_arch::integration	test_m256i_size_align	PASS

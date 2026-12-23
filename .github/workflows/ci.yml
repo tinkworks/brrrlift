@@ -82,7 +82,7 @@ jobs:
     steps:
       # The code, the pinned toolchain and the dependencies, at the same time. If only a cache fails, it
       # warns and the job goes on. The last steps save what it didn't find.
-      - uses: tinkworks/ci-setup@31ccb01ef1864eeaf21444e19c8086e9e8dfb1f9 # v0.3.10
+      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
         id: setup
         with:
           sha: ${{ inputs.ref }}
@@ -99,6 +99,11 @@ jobs:
           # rustc's own warnings fail here, so that this doesn't hang on clippy.
           CARGO_BUILD_WARNINGS: deny
           TEST: ${{ inputs.test }}
+      # The waits and the retry in a real cgroup limit, with real out-of-memory kills. It needs the sudo and
+      # the systemd of a hosted runner.
+      - if: ${{ !inputs.test }}
+        timeout-minutes: 4
+        run: python3 scripts/check-memory-limit.py target/ci/brrrlift
       # Main saves for everyone, after the tests passed.
       - if: github.event_name == 'push' && steps.setup.outputs.toolchain != 'hit'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -168,7 +173,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: tinkworks/ci-verdict@4bb40437b427968cd2a293a695e306f2c0616395 # 0.4.3
+      - uses: tinkworks/ci-verdict@350bc8ee8fc92c4d187c9d7112d7ee128df7b704 # 0.4.3
       - run: ci-verdict gate
         env:
           NEEDS: ${{ toJSON(needs) }}

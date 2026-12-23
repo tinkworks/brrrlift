@@ -8,7 +8,7 @@
 
 Run it in the checkout, with the compiler its rust-toolchain.toml picks and that compiler's backend installed
 (`brrrlift install`). The command starts with `cargo`, without --release or --profile: the profile is dev, set
-here. Under `clif` it runs as `brrrlift cargo` (BRRRLIFT, default `brrrlift`). `matrix` runs `cargo fetch`, then
+here. Under `clif` it runs as `brrrlift cargo --all-cranelift` (BRRRLIFT, default `brrrlift`). `matrix` runs `cargo fetch`, then
 measures every cell, MEASURE_RUNS times each (default 3), LLVM and Cranelift in turn, skips the builds runs.tsv already
 has for the same command, memory.max, rustc and backend build, prints the table, and exits 1 if a run in it failed.
 `run` measures one build. `table` prints, for each command, memory.max and rustc, the median and range of each cell
@@ -289,7 +289,7 @@ def cargo_args(command, backend, jobs, cgu, deps_opt):
         config.append(f'profile.dev.package."*".opt-level={deps_opt}')
     words[at:at] = [w for c in config for w in ("--config", c)]
     if backend == "clif":
-        words[0:1] = [os.environ.get("BRRRLIFT", "brrrlift"), "cargo"]
+        words[0:1] = [os.environ.get("BRRRLIFT", "brrrlift"), "cargo", "--all-cranelift"]
     return words
 
 

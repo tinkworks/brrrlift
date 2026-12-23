@@ -11,19 +11,37 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     // `rsqrt.ps`, the 256-bit `min`/`max`/`cvt.ps2dq`/`vcvtps2ph`, and `pmul.hr.sw`. It also gives upstream's 128-bit
     // `min.ps`/`max.ps` x86's answer for NaN and ±0. `patches/checks/x86-intrinsics.rs` compares them with LLVM's.
     ("0002-x86-shifts-rcp-rsqrt-avx", include_str!("../patches/0002-x86-shifts-rcp-rsqrt-avx.patch")),
+    // A call's debug location is its `fn_span`, as cg_llvm's is: without it a backtrace names the line a call
+    // expression starts on, so `.collect()` at the end of a chain over several lines got the chain's first line, and a
+    // method call the receiver's column (#35). `patches/checks/backtrace.sh` compares every frame's with LLVM's.
+    ("0003-call-debug-loc", include_str!("../patches/0003-call-debug-loc.patch")),
+    // Panics on Apple silicon: the unwind tables in the form Apple's linker takes. ELF's are unchanged. Its hunks have two
+    // lines of context (`git diff -U2`), not three: the third differs between 1.99.1's source and 1.100.1's.
+    // With `panic = "abort"` only what can still unwind names the personality function, which a `no_std` program needn't
+    // have (#44). `scripts/check-panics.sh` compares programs of both kinds with LLVM's.
+    ("0004-macos-arm64-unwinding", include_str!("../patches/0004-macos-arm64-unwinding.patch")),
+    // Debug info in Mach-O objects as LLVM writes it: offsets between debug sections as plain numbers, addresses with
+    // their section's own address, and each function also with line tables only. Without it backtraces and lldb found
+    // wrong functions and lines, or none (#39). ELF's objects are unchanged. Also `git diff -U2`, without `index` lines.
+    // `patches/checks/backtrace.sh` and `lldb.sh` compare with LLVM's.
+    ("0005-macos-debug-lines", include_str!("../patches/0005-macos-debug-lines.patch")),
+    // Debug info types as LLVM writes them: structs, enums (C-like, tagged, niche-encoded), unions, references and raw
+    // pointers, `&str`, slices, trait objects, `Box`, function pointers, and the generic parameters of each. Before it
+    // the backend described only numbers, `bool`, `char`, arrays and tuples, and showed the rest as bytes (#49). It
+    // also writes `.debug_gdb_scripts`, which loads rustc's gdb pretty printers. Also `git diff -U2`, without `index`
+    // lines. `patches/checks/debug-types.sh` compares gdb's and lldb's view of every kind of static with LLVM's. No line
+    // that patch 0005 adds may change here: a source that has both would then fail the next build.
+    ("0006-debug-types", include_str!("../patches/0006-debug-types.patch")),
 ];
 
 /// The first 12 hex digits of a SHA-256 of every patch's name and text, in order: what `brrrlift build` keys the
 /// patched source with, so a source is only ever reused with the patches it was patched with.
-pub(crate) fn hash() -> String {
-    hash_of(PATCHES)
-}
-
-fn hash_of(patches: &[(&str, &str)]) -> String {
+pub(crate) fn hash_of<N: AsRef<str>, P: AsRef<str>>(patches: &[(N, P)]) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write as _;
     let mut h = Sha256::new();
     for (name, patch) in patches {
+        let (name, patch) = (name.as_ref(), patch.as_ref());
         // Lengths first, so no two lists hash the same text split differently.
         h.update(name.len().to_le_bytes());
         h.update(name);
@@ -46,7 +64,8 @@ mod tests {
         let h = hash_of(&base);
         assert_eq!(h.len(), 12);
         assert_eq!(h, hash_of(&base), "the same patches, the same source");
-        assert_eq!(super::hash(), hash_of(PATCHES));
+        let owned: Vec<(String, String)> = base.iter().map(|(n, p)| ((*n).to_owned(), (*p).to_owned())).collect();
+        assert_eq!(hash_of(&owned), h, "read from files or compiled in");
         for changed in [
             [("0001-a", "-x\n+z\n"), base[1]],
             [("0001-c", "-x\n+y\n"), base[1]],
@@ -76,6 +95,22 @@ mod tests {
             assert!(!files.is_empty(), "{name} has no diff");
             assert!(files.iter().all(|f| f.starts_with("compiler/rustc_codegen_cranelift/")), "{name} touches {files:?}");
         }
+    }
+
+    /// 1.99.1's source and 1.100.1's name the LSDA's section with different calls. A patch with that line in its context
+    /// applies to one of them only, and the other's build fails.
+    #[test]
+    fn the_unwinding_patch_has_no_context_that_differs_between_the_toolchains() {
+        let patch = PATCHES.iter().find(|(name, _)| name.starts_with("0004")).unwrap().1;
+        assert!(!patch.contains(".gcc_except_table\""), "regenerate the patch with `git diff -U2`");
+    }
+
+    /// 1.100.1's `debuginfo/types.rs` imports `ConstExt` and 1.99.1's doesn't, so a patch with that line in its
+    /// context applies to one of them only.
+    #[test]
+    fn the_debug_types_patch_has_no_context_that_differs_between_the_toolchains() {
+        let patch = PATCHES.iter().find(|(name, _)| name.starts_with("0006")).unwrap().1;
+        assert!(!patch.contains("ConstExt"), "regenerate the patch with `git diff -U2`, the new imports after `use crate::`");
     }
 
     /// Every LLVM intrinsic name on a line the second patch adds, and the `std::arch` function that lowers to it.

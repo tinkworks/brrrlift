@@ -1,0 +1,12 @@
+name	tlala
+url	https://github.com/tinkworks/tlala
+commit	a7be076fedb288b796a4e6ae70da4f550e821e18
+toolchain	1.100.1 (20ddd01716a87c0fcf06ae4752d85a4abc15bcdf)
+backend	rustc-1.100.1-5
+host	Linux x86_64, 4 CPUs, Intel(R) Xeon(R) Processor @ 2.20GHz
+date	2026-12-22
+nextest args	
+llvm	30 tests: 30 passed; build 6 s, tests 8 s, target 52 MB, nextest exit 0
+clif	30 tests: 30 passed; build 6 s, tests 10 s, target 60 MB, nextest exit 0
+differences	0
+unsupported in test binaries	0

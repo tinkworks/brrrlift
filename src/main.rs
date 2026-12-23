@@ -2,19 +2,24 @@
 //!
 //! The decisions are in `plan.rs`; this file runs rustc, rustup, git, cargo and curl.
 
+mod ledger;
+mod limits;
 mod patches;
 mod plan;
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::io::Write as _;
+use std::io::{BufRead as _, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::thread::{self, JoinHandle};
 use std::{env, fs};
 
 use clap::{Parser, Subcommand};
 use sha2::{Digest, Sha256};
 
+use crate::ledger::{Ledger, Unit};
+use crate::limits::{Limits, Setting, Sys};
 use crate::plan::Rustc;
 
 /// Where releases are downloaded from: `<base>/<tag>/<asset>`.
@@ -25,6 +30,8 @@ const CG_CLIF: &str = "compiler/rustc_codegen_cranelift";
 
 /// Exit code when there is no backend for this compiler: not installed, or no release has one.
 const NO_BACKEND: u8 = 2;
+/// Exit code of `brrrlift limits` when a limit couldn't be read.
+const UNREAD_LIMIT: u8 = 3;
 
 #[derive(Parser)]
 #[command(name = "brrrlift", version, about)]
@@ -71,7 +78,7 @@ enum Cmd {
         #[arg(long)]
         tag: Option<String>,
         #[command(flatten)]
-        setting: Setting,
+        mode: ModeArg,
     },
     /// Runs cargo: by default as it is, every crate on LLVM; with --all-cranelift on the backend, in its own target
     /// directory (`target/brrrlift` unless one is set).
@@ -82,16 +89,19 @@ enum Cmd {
         #[arg(long)]
         tag: Option<String>,
         #[command(flatten)]
-        setting: Setting,
+        mode: ModeArg,
         /// cargo's arguments.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         args: Vec<OsString>,
     },
+    /// Prints the memory limits read here, where from, the budget they give, and whether rustcs wait for memory. Exits 3
+    /// if one couldn't be read.
+    Limits,
 }
 
 /// Which crates go to Cranelift.
 #[derive(clap::Args)]
-struct Setting {
+struct ModeArg {
     /// Every crate on Cranelift, except one whose bitcode LTO reads: the fastest cold build, for builds whose tests are
     /// short or run elsewhere (output in target/brrrlift). Without it, every crate stays on LLVM: no project measured
     /// built and tested faster on Cranelift for sure (docs/ci-jobs.md).
@@ -99,7 +109,7 @@ struct Setting {
     all_cranelift: bool,
 }
 
-impl Setting {
+impl ModeArg {
     fn get(&self) -> plan::Mode {
         if self.all_cranelift { plan::Mode::AllCranelift } else { plan::Mode::Llvm }
     }
@@ -145,15 +155,15 @@ fn run(cli: Cli) -> Result<(), Fail> {
             println!("{}", installed(toolchain.as_deref(), tag.as_deref())?.1.display());
             Ok(())
         }
-        Cmd::Env { toolchain, tag, setting } => {
-            for (name, value) in mode_env(toolchain.as_deref(), tag.as_deref(), setting.get())? {
+        Cmd::Env { toolchain, tag, mode } => {
+            for (name, value) in mode_env(toolchain.as_deref(), tag.as_deref(), mode.get())? {
                 println!("{name}={}", value.to_string_lossy());
             }
             Ok(())
         }
-        Cmd::Cargo { toolchain, tag, setting, args } => {
-            let vars = mode_env(toolchain.as_deref(), tag.as_deref(), setting.get())?;
-            claim_target_dir(&vars, &args, setting.get())?;
+        Cmd::Cargo { toolchain, tag, mode, args } => {
+            let vars = mode_env(toolchain.as_deref(), tag.as_deref(), mode.get())?;
+            claim_target_dir(&vars, &args, mode.get())?;
             let status = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
                 .args(&args)
                 .envs(vars)
@@ -164,19 +174,37 @@ fn run(cli: Cli) -> Result<(), Fail> {
                 code => Err(Fail(code.and_then(|c| u8::try_from(c).ok()).unwrap_or(1), format!("cargo exited with {status}"))),
             }
         }
+        Cmd::Limits => {
+            let sys = Sys::new();
+            let limits = Limits::read(&sys);
+            print!("{}", limits.report(&sys));
+            if limits.problems.is_empty() {
+                Ok(())
+            } else {
+                Err(Fail(UNREAD_LIMIT, format!("{} of the limits couldn't be read", limits.problems.len())))
+            }
+        }
     }
 }
 
-/// Runs rustc (or the wrapper that was set before brrrlift's, such as sccache) with the backend.
+/// Runs rustc (or the wrapper that was set before brrrlift's, such as sccache) with the backend. With a ledger
+/// (`BRRRLIFT_LEDGER`), a compile first waits until what it needed last time fits in the memory that is free, and one
+/// the kernel kills for lack of memory runs once more, alone.
 fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
-    let args = match wrap_args(args, backend) {
-        Ok(args) => args,
+    let wrapped = match wrap_args(args, backend) {
+        Ok(wrapped) => wrapped,
         Err(message) => {
             eprintln!("brrrlift: {message}");
             return ExitCode::FAILURE;
         }
     };
-    let mut command = match env::var_os("BRRRLIFT_INNER_WRAPPER").filter(|w| !w.is_empty()) {
+    // Only a compile on the backend needs `-Z`; one left on LLVM runs as plain cargo would run it.
+    let on_backend = wrapped.len() > args.len();
+    let args = wrapped;
+    let inner = env::var_os("BRRRLIFT_INNER_WRAPPER").filter(|w| !w.is_empty());
+    // Through an inner wrapper such as sccache, rustc may run in another process tree: its peak is not measured here.
+    let measured = inner.is_none();
+    let mut command = match inner {
         Some(inner) => {
             let mut c = Command::new(inner);
             c.arg(rustc);
@@ -185,13 +213,114 @@ fn wrap(backend: &Path, rustc: &OsString, args: &[OsString]) -> ExitCode {
         None => Command::new(rustc),
     };
     // `-Z` needs it, and only rustc gets it: cargo and build scripts still see a stable compiler.
-    command.args(&args).env("RUSTC_BOOTSTRAP", "1");
-    match command.status() {
-        Ok(status) => ExitCode::from(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1)),
+    // No ledger for it: a rustc that a proc macro starts would wait for the one it runs inside, and that one for it.
+    command.args(&args).env_remove("BRRRLIFT_LEDGER");
+    if on_backend {
+        command.env("RUSTC_BOOTSTRAP", "1");
+    }
+    let sys = Sys::new();
+    let unit = Unit::from_args(&args);
+    // The switch is read here too: `brrrlift env` may have been run before it was set.
+    let ledger = env::var_os("BRRRLIFT_LEDGER").filter(|l| !l.is_empty() && Setting::read().waits(&sys));
+    let ledger = match (&unit, ledger) {
+        (Some(unit), Some(dir)) => {
+            Ledger::open(Path::new(&dir)).map_err(|e| say(&sys, &format!("{e}: {} runs without waiting for memory", unit.name))).ok()
+        }
+        _ => None,
+    };
+    let (Some(unit), Some(ledger)) = (unit, ledger) else {
+        return exit_code(run_rustc(&mut command, rustc, None).0);
+    };
+    let mut tell = |line: String| say(&sys, &line);
+    let (need, _) = ledger.estimate(&unit, &mut tell);
+    let mut ticket = match ledger.admit(&unit, need, false, &sys, &mut tell) {
+        Ok(t) => t,
+        Err(e) => {
+            tell(format!("{e}: {} runs without waiting for memory", unit.name));
+            return exit_code(run_rustc(&mut command, rustc, None).0);
+        }
+    };
+    let oom_file = limits::oom_file(&sys);
+    let oom_kills = || oom_file.as_deref().and_then(|f| limits::oom_kills(&sys, f));
+    let before = oom_kills();
+    let (mut status, mut passing) = run_rustc(&mut command, rustc, Some((&mut ticket, &ledger)));
+    if killed_for_memory(status, before, oom_kills()) {
+        let budget = Limits::read(&sys).budget().unwrap_or(need).max(need);
+        // Unmeasured, it would never be replaced by a real peak, and the crate would run alone from then on.
+        if measured && let Err(e) = ledger.record(&unit, budget) {
+            tell(format!("can't record {}'s estimate: {e}", unit.name));
+        }
+        tell(format!("{} was killed for lack of memory: running it again, alone", unit.name));
+        if let Err(e) = ledger.readmit_alone(&mut ticket, budget, &sys, &mut tell) {
+            tell(format!("{e}: {} can't run alone, so it isn't run again", unit.name));
+            ticket.finish();
+            return exit_code(status);
+        }
+        let before = oom_kills();
+        // cargo may have read the first run's metadata notice already, and panics at a second: `pass_on` leaves it out.
+        command.stderr(Stdio::piped());
+        (status, passing) = run_rustc(&mut command, rustc, Some((&mut ticket, &ledger)));
+        if killed_for_memory(status, before, oom_kills()) {
+            tell(format!("{} was killed for lack of memory again, running alone", unit.name));
+        }
+    }
+    if measured
+        && matches!(status, Ok(s) if s.success())
+        && let Some(peak) = children_peak()
+        && let Err(e) = ledger.record(&unit, peak)
+    {
+        tell(format!("can't record {}'s peak memory: {e}", unit.name));
+    }
+    ticket.finish();
+    // Only now, with its place given up: a process that rustc left behind can hold its stderr open for as long as it runs.
+    // cargo waits for that too, with or without brrrlift.
+    if let Some(passing) = passing {
+        let _ = passing.join();
+    }
+    exit_code(status)
+}
+
+/// Starts `command` and waits for it; the ticket, if any, notes its PID while it runs. When its stderr is piped, also the
+/// thread that passes it on, which ends when nobody holds that stderr open any more.
+fn run_rustc(
+    command: &mut Command,
+    rustc: &OsString,
+    ticket: Option<(&mut ledger::Ticket, &Ledger)>,
+) -> (Result<ExitStatus, ()>, Option<JoinHandle<()>>) {
+    let mut child = match command.spawn() {
+        Ok(child) => child,
         Err(e) => {
             eprintln!("brrrlift: can't run {}: {e}", rustc.to_string_lossy());
-            ExitCode::FAILURE
+            return (Err(()), None);
         }
+    };
+    if let Some((ticket, ledger)) = ticket {
+        ticket.started(ledger, child.id());
+    }
+    let passing = child.stderr.take().map(|stderr| thread::spawn(move || pass_on(stderr, std::io::stderr())));
+    let status = child.wait().map_err(|e| eprintln!("brrrlift: can't wait for {}: {e}", rustc.to_string_lossy()));
+    (status, passing)
+}
+
+/// More than a metadata notice takes: the longest path Linux allows, 4096 bytes, each written as up to 6 in JSON.
+const LONGEST_NOTICE: u64 = 64 << 10;
+
+/// Passes on a second run's stderr without rustc's notice that the crate's metadata is written. cargo starts the crates
+/// that wait for it at the first notice and panics at another; a crate without one counts as written when its rustc ends,
+/// so nothing is lost when the first run was killed before it. Line by line, a longer one than `LONGEST_NOTICE` in parts.
+fn pass_on(from: impl Read, mut to: impl Write) {
+    let (mut from, mut part, mut starts_line) = (BufReader::new(from), Vec::new(), true);
+    loop {
+        part.clear();
+        let more = from.by_ref().take(LONGEST_NOTICE).read_until(b'\n', &mut part).is_ok_and(|n| n > 0);
+        // When nobody reads it any more, it is still read here: rustc would stop at a full pipe.
+        if !(starts_line && is_metadata_notice(&part)) {
+            let _ = to.write_all(&part);
+        }
+        if !more {
+            return;
+        }
+        starts_line = part.ends_with(b"\n");
     }
 }
 
@@ -213,17 +342,13 @@ const ON_LLVM: &str = "brrrlift: every crate on LLVM, as plain cargo builds it: 
                        on Cranelift for sure, and one took up to 84% longer (docs/ci-jobs.md). --all-cranelift for the fastest \
                        cold build";
 
-/// The environment `brrrlift cargo` runs cargo with in `mode`. By default only the toolchain: cargo builds as it
-/// does without brrrlift, in its own target directory, and needs no backend; this says so on stderr. With
-/// `--all-cranelift`, `cargo_env`'s, and the mode for the wrapper.
+/// The environment `brrrlift cargo` runs cargo with in `mode`; by default it says on stderr that every crate stays on
+/// LLVM.
 fn mode_env(toolchain: Option<&str>, tag: Option<&str>, mode: plan::Mode) -> Result<Vec<(&'static str, OsString)>, Fail> {
     if mode == plan::Mode::Llvm {
         eprintln!("{ON_LLVM}");
-        return Ok(toolchain.map(|t| ("RUSTUP_TOOLCHAIN", t.into())).into_iter().collect());
     }
-    let mut vars = cargo_env(toolchain, tag)?;
-    vars.push(("BRRRLIFT_ALL_CRANELIFT", "1".into()));
-    Ok(vars)
+    cargo_env(toolchain, tag, mode)
 }
 
 /// The name of the file in a target directory that says which mode built it.
@@ -286,19 +411,116 @@ fn claim_target_dir(vars: &[(&'static str, OsString)], args: &[OsString], mode: 
     }
 }
 
-/// The environment `brrrlift cargo` runs cargo with.
-fn cargo_env(toolchain: Option<&str>, tag: Option<&str>) -> Result<Vec<(&'static str, OsString)>, Fail> {
-    let (_, backend) = installed(toolchain, tag)?;
+/// Whether cargo takes this line for the notice: a JSON object whose `artifact` ends in `.rmeta`, whatever `emit` says.
+/// Before Rust 1.73 it had no `$message_type`. A quote inside a path is written `\"`, so `.rmeta"` is the path's end.
+fn is_metadata_notice(line: &[u8]) -> bool {
+    let artifact = [&b"{\"$message_type\":\"artifact\""[..], b"{\"artifact\":\""].iter().any(|start| line.starts_with(start));
+    artifact && line.trim_ascii_end().ends_with(b"}") && line.windows(7).any(|w| w == b".rmeta\"")
+}
+
+/// rustc's exit code; 128 plus the signal that killed it, as a shell says it.
+fn exit_code(status: Result<ExitStatus, ()>) -> ExitCode {
+    let Ok(status) = status else { return ExitCode::FAILURE };
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return ExitCode::from(u8::try_from(128 + signal).unwrap_or(1));
+    }
+    ExitCode::from(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1))
+}
+
+/// Whether the kernel killed it for lack of memory: SIGKILL, and the cgroup's `oom_kill` count went up meanwhile.
+/// Without a count to read (no memory cgroup, or not Linux) a kill is never taken for one.
+fn killed_for_memory(status: Result<ExitStatus, ()>, before: Option<u64>, after: Option<u64>) -> bool {
+    #[cfg(unix)]
+    let sigkill = matches!(status, Ok(s) if std::os::unix::process::ExitStatusExt::signal(&s) == Some(9));
+    #[cfg(not(unix))]
+    let sigkill = {
+        let _ = status;
+        false
+    };
+    sigkill && matches!((before, after), (Some(b), Some(a)) if a > b)
+}
+
+/// The largest resident memory of a child this process waited for, and of the children they waited for: the
+/// rustc, and the linker it ran.
+#[cfg(unix)]
+fn children_peak() -> Option<u64> {
+    let max = nix::sys::resource::getrusage(nix::sys::resource::UsageWho::RUSAGE_CHILDREN).ok()?.max_rss();
+    let max = u64::try_from(max).ok().filter(|m| *m > 0)?;
+    // Bytes on macOS, KiB elsewhere.
+    Some(if cfg!(target_os = "macos") { max } else { max * 1024 })
+}
+
+#[cfg(not(unix))]
+fn children_peak() -> Option<u64> {
+    None
+}
+
+/// A line for the user, `brrrlift: <line>`. cargo stores a rustc's stderr and replays it every time the crate is
+/// fresh, so on Linux the line goes to cargo's own stderr when that is a terminal or a pipe; else (macOS, or cargo's
+/// stderr is a file) through cargo, which shows it and replays it.
+fn say(sys: &Sys, line: &str) {
+    let line = format!("brrrlift: {line}\n");
+    #[cfg(not(unix))]
+    let _ = sys;
+    #[cfg(unix)]
+    if sys.linux() {
+        use std::io::IsTerminal as _;
+        use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
+        let cargo_stderr = sys.path(Path::new(&format!("/proc/{}/fd/2", std::os::unix::process::parent_id())));
+        let usable = fs::metadata(&cargo_stderr).is_ok_and(|m| m.file_type().is_fifo() || m.file_type().is_char_device());
+        // Non-blocking: a pipe whose reader is gone fails to open at once rather than waiting for one.
+        let open = fs::OpenOptions::new().append(true).custom_flags(nix::libc::O_NONBLOCK).open(&cargo_stderr);
+        if usable && let Ok(mut f) = open {
+            // Over cargo's progress bar, on a terminal.
+            let clear = if f.is_terminal() { "\r\x1b[K" } else { "" };
+            if f.write_all(format!("{clear}{line}").as_bytes()).is_ok() {
+                return;
+            }
+        }
+    }
+    eprint!("{line}");
+}
+
+/// The environment `brrrlift cargo` runs cargo with. Not cargo's job count: its default follows a container's CPU quota,
+/// and memory is what the waits are for. brrrlift is the wrapper in both modes, for the waits; by default it adds
+/// nothing to rustc's command line, needs no backend (`BRRRLIFT_BACKEND` is empty) and leaves cargo its own target
+/// directory, as plain cargo would build there.
+fn cargo_env(toolchain: Option<&str>, tag: Option<&str>, mode: plan::Mode) -> Result<Vec<(&'static str, OsString)>, Fail> {
+    let backend = match mode {
+        plan::Mode::Llvm => OsString::new(),
+        plan::Mode::AllCranelift => installed(toolchain, tag)?.1.into_os_string(),
+    };
     let me = env::current_exe().map_err(|e| format!("can't find brrrlift's own path: {e}"))?;
     let mut vars = vec![
-        ("BRRRLIFT_BACKEND", backend.into_os_string()),
+        ("BRRRLIFT_BACKEND", backend),
+        ("BRRRLIFT_ALL_CRANELIFT", OsString::from(if mode == plan::Mode::AllCranelift { "1" } else { "0" })),
         ("RUSTC_WRAPPER", me.into_os_string()),
         ("BRRRLIFT_INNER_WRAPPER", env::var_os("RUSTC_WRAPPER").unwrap_or_default()),
     ];
     // An LLVM build and a Cranelift build never share a target directory: switching would rebuild everything.
-    if env::var_os("CARGO_TARGET_DIR").is_none() {
-        vars.push(("CARGO_TARGET_DIR", OsString::from("target/brrrlift")));
+    let target = match (env::var_os("CARGO_TARGET_DIR"), mode) {
+        (Some(dir), _) => PathBuf::from(dir),
+        (None, plan::Mode::Llvm) => PathBuf::from("target"),
+        (None, plan::Mode::AllCranelift) => {
+            vars.push(("CARGO_TARGET_DIR", OsString::from("target/brrrlift")));
+            PathBuf::from("target/brrrlift")
+        }
+    };
+    let (sys, setting) = (Sys::new(), Setting::read());
+    if setting != Setting::Off {
+        for p in Limits::read(&sys).problems {
+            eprintln!("brrrlift: {p}");
+        }
     }
+    let ledger = if setting.waits(&sys) {
+        let cwd = env::current_dir().map_err(|e| format!("can't read the current directory: {e}"))?;
+        cwd.join(target).join(".brrrlift-ledger").into_os_string()
+    } else {
+        // Empty, so one set outside doesn't count: rustcs start as cargo starts them.
+        OsString::new()
+    };
+    vars.push(("BRRRLIFT_LEDGER", ledger));
     if let Some(t) = toolchain {
         vars.push(("RUSTUP_TOOLCHAIN", t.into()));
     }
@@ -495,13 +717,14 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
     // rustc-dev to link against rustc_driver, llvm-tools for the libLLVM it links.
     step("rustup", Command::new("rustup").args(["component", "add", "rustc-dev", "llvm-tools", "--toolchain", &toolchain]))?;
 
-    let key = format!("{}-{}", rustc.commit, patches::hash());
-    let src = patched_source(&home.join("src"), &key, &rustc.commit)?;
+    let patches = patch_list()?;
+    let key = format!("{}-{}", rustc.commit, patches::hash_of(&patches));
+    let src = patched_source(&home.join("src"), &key, &rustc.commit, &patches)?;
 
     // cg_clif's own rust-toolchain.toml names a nightly; the toolchain asked for wins. `unwinding` is upstream's
     // experimental panic=unwind support (off upstream only for its compile time, which simee's build didn't show);
-    // without it, code that catches a panic aborts. Linux only (`plan::unwinds`). One target directory per source,
-    // so two builds at once of different patches never take each other's backend.
+    // without it, code that catches a panic aborts. Linux and Apple silicon (`plan::unwinds`). One target directory per
+    // source, so two builds at once of different patches never take each other's backend.
     let target = home.join("target").join(&key);
     let unwinding = plan::unwinds(&rustc.host);
     let mut cargo = Command::new("cargo");
@@ -573,14 +796,14 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
 /// scratch directory and renamed into place only once complete, so a directory under its key is always a whole one:
 /// a stop halfway (or a full disk) leaves no source that looks right, and of two builds at once, the first rename wins
 /// and the other uses it.
-fn patched_source(srcs: &Path, key: &str, commit: &str) -> Result<PathBuf, Fail> {
+fn patched_source(srcs: &Path, key: &str, commit: &str, patches: &[(String, String)]) -> Result<PathBuf, Fail> {
     let src = srcs.join(key);
     if src.is_dir() {
         return Ok(src);
     }
     let scratch = srcs.join(format!(".{key}.{}", std::process::id()));
     let _ = fs::remove_dir_all(&scratch);
-    let made = fetch_and_patch(&scratch, commit).and_then(|()| match fs::rename(&scratch, &src) {
+    let made = fetch_and_patch(&scratch, commit, patches).and_then(|()| match fs::rename(&scratch, &src) {
         Ok(()) => Ok(()),
         Err(_) if src.is_dir() => Ok(()),
         Err(e) => Err(format!("can't move the source to {}: {e}", src.display()).into()),
@@ -589,7 +812,7 @@ fn patched_source(srcs: &Path, key: &str, commit: &str) -> Result<PathBuf, Fail>
     made.map(|()| src)
 }
 
-fn fetch_and_patch(dir: &Path, commit: &str) -> Result<(), Fail> {
+fn fetch_and_patch(dir: &Path, commit: &str, patches: &[(String, String)]) -> Result<(), Fail> {
     fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
     let git = |args: &[&str]| {
         let mut c = Command::new("git");
@@ -603,10 +826,28 @@ fn fetch_and_patch(dir: &Path, commit: &str) -> Result<(), Fail> {
     if !dir.join(CG_CLIF).join("Cargo.toml").is_file() {
         return Err(format!("the source fetched at {commit} has no {CG_CLIF}/Cargo.toml").into());
     }
-    for (name, patch) in patches::PATCHES {
+    for (name, patch) in patches {
         apply(dir, name, patch)?;
     }
     Ok(())
+}
+
+/// The patches `build` applies, as (name, text) in order: `patches/`, compiled in; or, for tests, the `*.patch` files
+/// of the directory `BRRRLIFT_TEST_PATCHES` names, in name order.
+fn patch_list() -> Result<Vec<(String, String)>, Fail> {
+    let Some(dir) = env::var_os("BRRRLIFT_TEST_PATCHES").filter(|d| !d.is_empty()) else {
+        return Ok(patches::PATCHES.iter().map(|(n, p)| ((*n).to_owned(), (*p).to_owned())).collect());
+    };
+    let read = |e: std::io::Error| format!("{}: {e}", Path::new(&dir).display());
+    let mut list = Vec::new();
+    for entry in fs::read_dir(&dir).map_err(read)? {
+        let path = entry.map_err(read)?.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".patch")) {
+            list.push((name.to_owned(), fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?));
+        }
+    }
+    list.sort();
+    Ok(list)
 }
 
 /// Applies `patch` to the freshly fetched source at `src`, unless upstream has it already. A patch that neither
@@ -648,4 +889,64 @@ fn active_toolchain() -> Result<String, Fail> {
 fn step(what: &str, command: &mut Command) -> Result<(), Fail> {
     let status = command.status().map_err(|e| format!("can't run {what}: {e}"))?;
     if status.success() { Ok(()) } else { Err(format!("{what} failed: {status}").into()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pass_on;
+
+    fn passed(text: &[u8]) -> String {
+        let mut to = Vec::new();
+        pass_on(text, &mut to);
+        String::from_utf8(to).unwrap()
+    }
+
+    #[test]
+    fn a_second_runs_stderr_is_passed_on_as_it_is_but_for_the_metadata_notice() {
+        let long = "x".repeat(200_000);
+        let same = [
+            // Colors, no JSON, an empty line, a last line without an end.
+            "{\"$message_type\":\"diagnostic\",\"rendered\":\"\\u001b[33mwarning\\u001b[0m \\\"artifact\\\":\\\"a.rmeta\\\"\"}\nplain\n\nhalf",
+            "{\"$message_type\":\"artifact\",\"artifact\":\"/t/libx.rlib\",\"emit\":\"link\"}\n",
+            "{\"$message_type\":\"artifact\",\"artifact\":\"/t/x.d\",\"emit\":\"dep-info\"}\n",
+            // In the middle of a line it is no notice to cargo either.
+            "note {\"$message_type\":\"artifact\",\"artifact\":\"/t/libx.rmeta\",\"emit\":\"metadata\"}\n",
+            &format!("{long}\n{long}"),
+            // A line's later parts aren't lines.
+            &format!("{}{{\"artifact\":\"/t/libx.rmeta\"}}\nnext\n", "x".repeat(64 << 10)),
+            "",
+        ];
+        for text in same {
+            assert_eq!(passed(text.as_bytes()), text);
+        }
+        for notice in [
+            "{\"$message_type\":\"artifact\",\"artifact\":\"/t/libx.rmeta\",\"emit\":\"metadata\"}",
+            // As long as a path can make it.
+            &format!("{{\"$message_type\":\"artifact\",\"artifact\":\"/{}/libx.rmeta\",\"emit\":\"metadata\"}}", "\\u0001".repeat(4096)),
+            // cargo goes by the file's name.
+            "{\"$message_type\":\"artifact\",\"artifact\":\"/a \\\"b\\\"/libx.rmeta\",\"emit\":\"link\"}",
+            // Rust 1.72 and older.
+            "{\"artifact\":\"/t/libx.rmeta\",\"emit\":\"metadata\"}",
+        ] {
+            assert_eq!(passed(format!("a\n{notice}\nb\n").as_bytes()), "a\nb\n");
+            assert_eq!(passed(notice.as_bytes()), "");
+        }
+    }
+
+    #[test]
+    fn a_second_runs_stderr_is_read_to_its_end_when_nobody_takes_it() {
+        struct Gone;
+        impl std::io::Write for Gone {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let text = "line\n".repeat(50_000);
+        let mut from = text.as_bytes();
+        pass_on(&mut from, Gone);
+        assert_eq!(from.len(), 0);
+    }
 }
