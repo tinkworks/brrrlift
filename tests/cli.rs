@@ -1396,6 +1396,7 @@ mod unix {
                 .env("PATH", format!("{}:{}", self.dir.join("bin").display(), std::env::var("PATH").unwrap()))
                 .env("TMPDIR", self.dir.join("tmp"))
                 .env("FAIL", fail)
+                .env("CARGO_TERM_COLOR", "never")
                 .env_remove("BRRRLIFT")
                 .env_remove("PERF_REPORT")
                 .env_remove("SIDE")
