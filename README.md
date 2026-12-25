@@ -295,12 +295,12 @@ releases need. Releases that exist now were published before the setting, so the
 - `scripts/check-panics.sh` compares a program that catches panics in some 30 ways with LLVM's, builds a
   `no_std` crate with `panic = "abort"` as a program, a staticlib in a C program and a library in a std program, and runs
   for each backend before it is published. A panic can't start in or cross inline assembly (upstream's limit).
-- brrrlift carries ten patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
+- brrrlift carries eleven patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
   form Apple's linker takes (0004); it also makes objects built with `panic = "abort"`, there and on Linux, name
   `rust_eh_personality` only where LLVM's do.
   Six, a call's line in a backtrace (0003), debug info on macOS (0005), debug info types (0006), arguments and
   local variables (0008), `asm!`'s `label` blocks (0009) and anonymous data without a symbol name (0010), are under "Inline asm, backtraces and debuggers" below.
-  Three are for x86: the 256- and
+  Four are for x86: the 256- and
   512-bit `pclmulqdq` intrinsics,
   without which crc32fast (png, zip) aborted on a host with VPCLMULQDQ, and 24 more x86 intrinsics (the shifts by a
   count in a register, `rcp`, `rsqrt` and the 256-bit `min`, `max`, `cvt.ps2dq` and `vcvtps2ph`), without which
@@ -317,7 +317,11 @@ releases need. Releases that exist now were published before the setting, so the
   ones too, with the instruction itself, run through `asm!` in the same program, on pairs of 16 special values
   (NaNs with payloads, signaling NaNs, ±0, ±1, the infinities, subnormals, the extremes; every pair for the 256-bit and
   scalar forms, half of them for the 128-bit packed ones) and on random bits; and
-  `__rdtscp` with the instruction's counter and IA32_TSC_AUX. The AVX-512 `min` and `max` forms are still missing.
+  `__rdtscp` with the instruction's counter and IA32_TSC_AUX.
+  The fourth (0011) adds the AVX-512 `min` and `max` forms, `ps`, `pd` and FP16's `ph`, with their masked and scalar
+  forms, and `_mm_minpos_epu16` ([#58](https://github.com/tinkworks/brrrlift/issues/58)). The check compares each with
+  the instruction too, on every pair of 16 special values and with random masks; the AVX-512 and FP16 ones only on a CPU
+  that has them, and it says on stderr when it didn't.
   Other `std::arch` intrinsics may still be missing: such code aborts naming the intrinsic, and the abort takes the
   whole test binary, with every test after it. [`docs/corpus.md`](docs/corpus.md) compares every tinkworks
   repository's tests, and those of 14 widely used crates, test by test between LLVM and Cranelift: no wrong answer seen

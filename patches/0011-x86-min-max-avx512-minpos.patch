@@ -1,0 +1,85 @@
+diff --git a/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs b/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs
+--- a/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs
++++ b/compiler/rustc_codegen_cranelift/src/intrinsics/llvm_x86.rs
+@@ -1329,6 +1329,81 @@ pub(super) fn codegen_x86_llvm_intrinsic_call<'tcx>(
+             ret.write_cvalue(fx, res);
+         }
+ 
++        "llvm.x86.avx512.min.ps.512"
++        | "llvm.x86.avx512.max.ps.512"
++        | "llvm.x86.avx512.min.pd.512"
++        | "llvm.x86.avx512.max.pd.512"
++        | "llvm.x86.avx512fp16.min.ph.128"
++        | "llvm.x86.avx512fp16.max.ph.128"
++        | "llvm.x86.avx512fp16.min.ph.256"
++        | "llvm.x86.avx512fp16.max.ph.256"
++        | "llvm.x86.avx512fp16.min.ph.512"
++        | "llvm.x86.avx512fp16.max.ph.512" => {
++            // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm512_min_ps
++            // `a < b ? a : b` (`>` for max), lane by lane: the second operand if either is NaN or both are zero, as in
++            // the SSE and AVX forms. The 512-bit forms' third argument only says whether to suppress exceptions.
++            let (a, b) = match args {
++                [a, b] | [a, b, _] => (codegen_operand(fx, &a.node), codegen_operand(fx, &b.node)),
++                _ => crate::intrinsics::bug_on_incorrect_arg_count(intrinsic),
++            };
++
++            let cc = if intrinsic.contains(".max.") { FloatCC::GreaterThan } else { FloatCC::LessThan };
++            simd_pair_for_each_lane(fx, a, b, ret, &|fx, _lane_ty, _res_lane_ty, a_lane, b_lane| {
++                let a_wins = crate::codegen_f16_f128::fcmp(fx, cc, a_lane, b_lane);
++                fx.bcx.ins().select(a_wins, a_lane, b_lane)
++            });
++        }
++
++        "llvm.x86.avx512.mask.min.ss.round"
++        | "llvm.x86.avx512.mask.max.ss.round"
++        | "llvm.x86.avx512.mask.min.sd.round"
++        | "llvm.x86.avx512.mask.max.sd.round"
++        | "llvm.x86.avx512fp16.mask.min.sh.round"
++        | "llvm.x86.avx512fp16.mask.max.sh.round" => {
++            // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_mask_min_round_ss
++            // Lane 0 as the packed forms compute it if the mask's bit 0 is set, else `src`'s; the other lanes are
++            // `a`'s, and the mask's other bits mean nothing. `sae` only says whether to suppress exceptions.
++            intrinsic_args!(fx, args => (a, b, src, mask, _sae); intrinsic);
++
++            let cc = if intrinsic.contains(".max.") { FloatCC::GreaterThan } else { FloatCC::LessThan };
++            let a_lane = a.value_lane(fx, 0).load_scalar(fx);
++            let b_lane = b.value_lane(fx, 0).load_scalar(fx);
++            let src_lane = src.value_lane(fx, 0).load_scalar(fx);
++            let mask = mask.load_scalar(fx);
++            let a_wins = crate::codegen_f16_f128::fcmp(fx, cc, a_lane, b_lane);
++            let res_lane = fx.bcx.ins().select(a_wins, a_lane, b_lane);
++            let masked_in = fx.bcx.ins().band_imm_u(mask, 1);
++            let res_lane = fx.bcx.ins().select(masked_in, res_lane, src_lane);
++            let lane_layout = fx.layout_of(a.layout().ty.simd_size_and_type(fx.tcx).1);
++            ret.write_cvalue(fx, a);
++            ret.place_lane(fx, 0).write_cvalue(fx, CValue::by_val(res_lane, lane_layout));
++        }
++
++        "llvm.x86.sse41.phminposuw" => {
++            // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_mm_minpos_epu16
++            // Lane 0 is the smallest lane, lane 1 the index of the first that holds it, the others are 0. With each
++            // lane above its own index in 32 bits, one unsigned minimum finds both.
++            intrinsic_args!(fx, args => (a); intrinsic);
++
++            let mut min = fx.bcx.ins().iconst(types::I32, i64::from(u32::MAX));
++            for lane in 0..8 {
++                let value = a.value_lane(fx, lane).load_scalar(fx);
++                let value = fx.bcx.ins().uextend(types::I32, value);
++                let value = fx.bcx.ins().ishl_imm(value, 16);
++                let index = fx.bcx.ins().iconst(types::I32, lane as i64);
++                let keyed = fx.bcx.ins().bor(value, index);
++                min = fx.bcx.ins().umin(min, keyed);
++            }
++            let index = fx.bcx.ins().ireduce(types::I16, min);
++            let value = fx.bcx.ins().ushr_imm_u(min, 16);
++            let value = fx.bcx.ins().ireduce(types::I16, value);
++            let zero = fx.bcx.ins().iconst(types::I16, 0);
++            let lane_layout = fx.layout_of(fx.tcx.types.u16);
++            for (lane, res) in [value, index, zero, zero, zero, zero, zero, zero].into_iter().enumerate() {
++                ret.place_lane(fx, lane as u64).write_cvalue(fx, CValue::by_val(res, lane_layout));
++            }
++        }
++
+         "llvm.x86.rdtsc" => {
+             // https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_rdtsc&ig_expand=5273
+ 
