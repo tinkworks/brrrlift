@@ -83,8 +83,6 @@ class Comparison:
             elif theirs and all(other.startswith(NONE) for other in theirs):
                 self.alone += 1
                 print(f"only on the backend: {function}, line {line}: {name} = {value.splitlines()[0]}")
-            elif any(re.search(r"\{closure_env#", f"{k[1]} {v}") for stop in llvm for k, v in stop.items() if k[0] == name):
-                continue  # A closure is bytes on the backend: it has no type for one.
             else:
                 self.error(function, line, f"{name} is {value} on the backend, {theirs} on LLVM")
 

@@ -50,8 +50,9 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
   backend and both; and a `no_std` crate with `panic = "abort"`; `Backends` compares what they print, on every host.
 - `patches/checks/backtrace.sh`, `debugger.sh`, `lldb.sh`: backtraces, gdb (Linux) and lldb (macOS) on programs built with
   LLVM and with the backend; `Backends` runs each where it applies.
-- `patches/checks/debug-types.sh`, `debug-types.rs`: 67 statics, covering every kind of type patch 0006 describes, printed in
-  gdb and lldb on LLVM's build and the backend's, and `llvm-dwarfdump --verify` on the backend's objects. Must not break:
+- `patches/checks/debug-types.sh`, `debug-types.rs`: 67 statics and 12 locals (closures, coroutines), covering every kind of
+  type patch 0006 describes, printed in gdb and lldb on LLVM's build and the backend's; 15 function items and enums with a
+  128-bit tag, which must show what the source says; and `llvm-dwarfdump --verify` on the backend's objects. Must not break:
   a type the backend can't describe shows as its bytes, never as a wrong value.
 - `patches/checks/locals.sh`, `locals.rs`, `locals.py`: arguments and local variables, stopped at calls and stepped
   through, in gdb and lldb on LLVM's build and the backend's. Must not break: a variable shows its value or that it has

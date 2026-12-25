@@ -28,10 +28,12 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     // `patches/checks/backtrace.sh` and `lldb.sh` compare with LLVM's.
     ("0005-macos-debug-lines", include_str!("../patches/0005-macos-debug-lines.patch")),
     // Debug info types as LLVM writes them: structs, enums (C-like, tagged, niche-encoded), unions, references and raw
-    // pointers, `&str`, slices, trait objects, `Box`, function pointers, and the generic parameters of each. Before it
-    // the backend described only numbers, `bool`, `char`, arrays and tuples, and showed the rest as bytes (#49). It
+    // pointers, `&str`, slices, trait objects, `Box`, function pointers, closures and coroutines, and the generic
+    // parameters of each. Unlike LLVM's: a function item is an empty struct named after its function, and an enum with a
+    // 128-bit tag has the tag's low 32 bits as its tag, or shows as bytes where they don't tell the variants apart (#55).
+    // Before it the backend described only numbers, `bool`, `char`, arrays and tuples, and showed the rest as bytes (#49). It
     // also writes `.debug_gdb_scripts`, which loads rustc's gdb pretty printers. Also `git diff -U2`, without `index`
-    // lines. `patches/checks/debug-types.sh` compares gdb's and lldb's view of every kind of static with LLVM's. No line
+    // lines. `patches/checks/debug-types.sh` compares gdb's and lldb's view of every kind of type with LLVM's. No line
     // that patch 0005 adds may change here: a source that has both would then fail the next build.
     ("0006-debug-types", include_str!("../patches/0006-debug-types.patch")),
     // The rest of `min` and `max`: the 128- and 256-bit `pd` forms (`_mm_min_pd`; wide's `f64x2` calls it with SSE2
