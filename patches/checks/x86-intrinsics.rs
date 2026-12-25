@@ -1,9 +1,10 @@
-// Calls each x86 intrinsic patches/0002 and 0007 add or change, on edge and pseudo-random inputs, and prints every lane
+// Calls each x86 intrinsic patches/0001, 0002 and 0007 add or change, on edge and pseudo-random inputs, and prints every lane
 // of every result as bits: built with LLVM and with the Cranelift backend, the two outputs must be identical. `min` and
 // `max` also get NaN in either operand and in both, and +0 and -0 in both orders, where x86 returns the second
 // operand; every form of them is also asserted equal to the instruction itself, run through `asm!`, and so is
 // `__rdtscp`. `rcp` and `rsqrt` assert their error bound on normal inputs instead: the hardware's approximation is not
-// the exact value. Without the patches the Cranelift build aborts, naming the first intrinsic it lacks. Exits 2 on a
+// the exact value. The 256- and 512-bit `clmulepi64` (0001) are asserted equal to a carry-less multiply in software, each
+// on a CPU that has it; on another, stderr says that it wasn't checked. Without the patches the Cranelift build aborts, naming the first intrinsic it lacks. Exits 2 on a
 // host without AVX2 and F16C, where nothing is checked.
 // Backends runs it: `rustc --edition 2021 -O x86-intrinsics.rs`, then the same with `-Zcodegen-backend=<backend>`.
 #![allow(clippy::all)]
@@ -208,6 +209,75 @@ unsafe fn rdtscp_against_insn() {
     panic!("rdtscp: the CPU changed under every one of 1000 tries");
 }
 
+// The carry-less multiply of two 64-bit values, bit by bit.
+fn clmul(a: u64, b: u64) -> u128 {
+    (0..64).filter(|i| b >> i & 1 == 1).fold(0, |r, i| r ^ (u128::from(a) << i))
+}
+
+// Asserts that each 128-bit lane of `got` is the product of the halves of `a`'s and `b`'s lane that `imm` picks (bit 0
+// for `a`, bit 4 for `b`), and prints it.
+fn check_clmul(name: &str, imm: usize, a: &[u64], b: &[u64], got: &[u64]) {
+    print!("{name} {imm:02x}");
+    for lane in (0..got.len()).step_by(2) {
+        let (x, y) = (a[lane + (imm & 1)], b[lane + (imm >> 4 & 1)]);
+        let product = u128::from(got[lane + 1]) << 64 | u128::from(got[lane]);
+        assert_eq!(product, clmul(x, y), "{name}::<{imm:#x}> lane {}: {x:#x} by {y:#x}", lane / 2);
+        print!(" {product:032x}");
+    }
+    println!();
+}
+
+// The 256-bit form, which crc32fast takes on a CPU with AVX2 and VPCLMULQDQ but no AVX-512, such as Zen 3.
+#[target_feature(enable = "avx2,vpclmulqdq")]
+unsafe fn clmul256<const IMM: i32>(a: &[u64; 4], b: &[u64; 4]) {
+    let (va, vb) = (_mm256_loadu_si256(a.as_ptr().cast()), _mm256_loadu_si256(b.as_ptr().cast()));
+    let mut got = [0u64; 4];
+    _mm256_storeu_si256(got.as_mut_ptr().cast(), _mm256_clmulepi64_epi128::<IMM>(va, vb));
+    check_clmul("clmul256", IMM as usize, a, b, &got);
+}
+
+#[target_feature(enable = "avx512f,vpclmulqdq")]
+unsafe fn clmul512<const IMM: i32>(a: &[u64; 8], b: &[u64; 8]) {
+    let (va, vb) = (_mm512_loadu_si512(a.as_ptr().cast()), _mm512_loadu_si512(b.as_ptr().cast()));
+    let mut got = [0u64; 8];
+    _mm512_storeu_si512(got.as_mut_ptr().cast(), _mm512_clmulepi64_epi128::<IMM>(va, vb));
+    check_clmul("clmul512", IMM as usize, a, b, &got);
+}
+
+// Both widths with each pair of halves, on all ones, single bits and pseudo-random values, every lane different.
+unsafe fn clmul_lanes(next: &mut dyn FnMut() -> u64) {
+    let wide256 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("vpclmulqdq");
+    let wide512 = is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("vpclmulqdq");
+    if !wide256 {
+        eprintln!("not checked: _mm256_clmulepi64_epi128 (this CPU has no VPCLMULQDQ)");
+    }
+    if !wide512 {
+        eprintln!("not checked: _mm512_clmulepi64_epi128 (this CPU has no AVX-512 with VPCLMULQDQ)");
+    }
+    for round in 0..40 {
+        let mut a: [u64; 8] = std::array::from_fn(|_| next());
+        let mut b: [u64; 8] = std::array::from_fn(|_| next());
+        if round < 8 {
+            // An edge in one place of each operand: the other lanes must not see it.
+            a[round] = u64::MAX;
+            b[7 - round] = [u64::MAX, 0, 1, 1 << 63][round % 4];
+        }
+        if wide256 {
+            let (a, b) = (a.first_chunk().unwrap(), b.first_chunk().unwrap());
+            clmul256::<0x00>(a, b);
+            clmul256::<0x01>(a, b);
+            clmul256::<0x10>(a, b);
+            clmul256::<0x11>(a, b);
+        }
+        if wide512 {
+            clmul512::<0x00>(&a, &b);
+            clmul512::<0x01>(&a, &b);
+            clmul512::<0x10>(&a, &b);
+            clmul512::<0x11>(&a, &b);
+        }
+    }
+}
+
 #[target_feature(enable = "avx2,f16c,avx")]
 unsafe fn run() {
     min_max_edges();
@@ -220,6 +290,7 @@ unsafe fn run() {
         x
     };
     min_max_against_insn(&mut next);
+    clmul_lanes(&mut next);
     let counts: [i64; 9] = [0, 1, 3, 7, 15, 16, 31, 32, 63];
     let big: [i64; 4] = [64, 65, 1 << 40, -1];
     for round in 0..40 {

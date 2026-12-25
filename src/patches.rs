@@ -5,6 +5,7 @@
 pub(crate) const PATCHES: &[(&str, &str)] = &[
     // `_mm256_clmulepi64_epi128` and `_mm512_clmulepi64_epi128` (VPCLMULQDQ), lane by lane through the 128-bit
     // `pclmulqdq`. crc32fast takes them on a host with AVX2 or AVX-512 and VPCLMULQDQ, so png and zip aborted there.
+    // `patches/checks/x86-intrinsics.rs` holds every lane of both to a carry-less multiply in software.
     ("0001-pclmulqdq-256-512", include_str!("../patches/0001-pclmulqdq-256-512.patch")),
     // The x86 intrinsics Cranelift lacks that simee's desktop tests reach, and their siblings (24 names): the shifts by a
     // count in an xmm register (`_mm_srl_epi32` and the rest; tiny-skia calls it, and it aborted the run), `rcp.ps`,
@@ -122,6 +123,16 @@ mod tests {
     fn the_debug_types_patch_has_no_context_that_differs_between_the_toolchains() {
         let patch = PATCHES.iter().find(|(name, _)| name.starts_with("0006")).unwrap().1;
         assert!(!patch.contains("ConstExt"), "regenerate the patch with `git diff -U2`, the new imports after `use crate::`");
+    }
+
+    #[test]
+    fn the_x86_intrinsics_check_calls_both_intrinsics_the_first_patch_adds() {
+        let patch = PATCHES.iter().find(|(name, _)| name.starts_with("0001")).unwrap().1;
+        let check = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("patches/checks/x86-intrinsics.rs")).unwrap();
+        assert_eq!(llvm_names(patch, '+'), ["llvm.x86.pclmulqdq.256", "llvm.x86.pclmulqdq.512"]);
+        for rust in ["_mm256_clmulepi64_epi128::<", "_mm512_clmulepi64_epi128::<"] {
+            assert!(check.contains(rust), "the check never calls {rust}");
+        }
     }
 
     /// Every LLVM intrinsic name on a line the second patch adds, and the `std::arch` function that lowers to it.
