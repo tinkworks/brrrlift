@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "machine": {
+    "os": "linux",
+    "arch": "x86_64",
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cpus": 4,
+    "memory_gib": 16,
+    "label": "clif, place 9, load 3.54, backend rustc-1.99.1-15"
+  },
+  "metrics": [
+    {
+      "name": "clean build",
+      "value": 95.128572,
+      "unit": "s",
+      "better": "lower"
+    },
+    {
+      "name": "first nextest --no-run",
+      "value": 158.684217,
+      "unit": "s",
+      "better": "lower"
+    },
+    {
+      "name": "rebuild, one line in crates/sim-mcp/src/lib.rs",
+      "value": 4.463932,
+      "unit": "s",
+      "better": "lower"
+    },
+    {
+      "name": "rebuild, one line in crates/sim-core/src/lib.rs",
+      "value": 17.956705,
+      "unit": "s",
+      "better": "lower"
+    },
+    {
+      "name": "check",
+      "value": 78.833442,
+      "unit": "s",
+      "better": "lower"
+    }
+  ]
+}

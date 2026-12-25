@@ -86,6 +86,23 @@ mixed puts it on Cranelift as before; what it keeps on LLVM is the few optimized
 save. In rok that is the reverse of a gain: its optimized dependencies are what Cranelift built fastest (all-Cranelift
 build -17 to -36%), and its own crate's code, which the tests run, is slower on Cranelift (mixed tests +14 to +36%).
 
+### simee's build steps, optimized packages on LLVM
+
+The build alone, no tests run: simee at `5a0a56b9c992`, 6 runs of each in an order left to chance, 4 vCPU Intel Xeon @
+2.10GHz VM, 16 GiB, x86_64 Linux, 2026-12-25, rustc 1.99.1 and backend `rustc-1.99.1-15`, with
+`scripts/measure.sh --variants llvm,mixed https://github.com/auto-mobile-oss/simee 5a0a56b9c992`. The verdicts are
+perf-report's, every report is in `docs/build-steps-runs/mixed`, and all-Cranelift's table is in the README:
+
+| Step | LLVM, median | Mixed | Change, 95% interval | Verdict |
+| --- | --- | --- | --- | --- |
+| Clean `cargo build --workspace` | 117.5 s | 115.5 s | -2.0% (-3.9 to +2.3) | NO REAL DIFFERENCE |
+| First `cargo nextest run --no-run` after it | 204.9 s | 194.4 s | -5.1% (-7.4 to -2.1) | FASTER |
+| One-line change in a leaf crate (`sim-mcp`), `cargo build` | 4.06 s | 4.48 s | +11.5% (+7.6 to +26.8) | SLOWER |
+| One-line change in `sim-core`, `cargo build` | 17.5 s | 18.0 s | +2.6% (-4.9 to +7.1) | NO REAL DIFFERENCE |
+| `cargo check --all-targets` after the build | 76.6 s | 78.0 s | +0.5% (-3.9 to +3.7) | NO REAL DIFFERENCE |
+
+So mixed keeps little of what all-Cranelift saves here (clean build -19.9%, first test build -23.8%).
+
 ### Tests that fail only on Cranelift
 
 Neither is a miscompile: each test has a limit, of stack or of time, that Cranelift's code crosses and LLVM's doesn't. On LLVM every test passed in every
@@ -373,3 +390,7 @@ done
 Each line it prints is one run: build seconds, test seconds, both exit codes, the target directory's size. Compare
 tests by name with the logs it keeps in `measure-out/`. Run it three times at least, as above: the hosted runners'
 speed varies from hour to hour, and a pair says little.
+
+For the build steps alone, `scripts/measure.sh --variants llvm,clif,mixed <repository> <commit>` runs on arm64 as it
+does on x86_64 and has perf-report say which differences are real (`mixed` keeps optimized packages on LLVM). It
+clones the repository and builds its root workspace, so not simee's `desktop/`. Not run on arm64 yet.

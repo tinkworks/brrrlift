@@ -1,0 +1,10 @@
+6 runs of main, 6 of the change, on linux x86_64 Intel(R) Xeon(R) Processor @ 2.10GHz, 4 cpus, 16 GiB
+median ±spread (median absolute deviation) of the runs; faster and slower mean better and worse
+the percentage is how much more a run of the change typically is than a run of main (the median of every pair)
+in brackets, its 95% confidence interval, for each metric alone
+check: NO REAL DIFFERENCE (s, lower is better): main 76.5915245 ±0.449716 (n=6), change 77.9652315 ±1.0965725 (n=6), +0.539% [-3.88% to +3.74%]
+clean build: NO REAL DIFFERENCE (s, lower is better): main 117.5049405 ±1.1137325 (n=6), change 115.453892 ±1.065778 (n=6), -1.96% [-3.87% to +2.29%]
+first nextest --no-run: FASTER (s, lower is better): main 204.9416175 ±1.852423 (n=6), change 194.3534485 ±2.592073 (n=6), -5.11% [-7.41% to -2.05%]
+rebuild, one line in crates/sim-core/src/lib.rs: NO REAL DIFFERENCE (s, lower is better): main 17.5261735 ±0.632121 (n=6), change 17.987589 ±0.264693 (n=6), +2.62% [-4.94% to +7.13%]
+rebuild, one line in crates/sim-mcp/src/lib.rs: SLOWER (s, lower is better): main 4.0560025 ±0.044898 (n=6), change 4.4793875 ±0.051136 (n=6), +11.5% [+7.60% to +26.8%]
+1 faster, 1 slower, 3 no real difference, 0 can't tell, 0 not compared

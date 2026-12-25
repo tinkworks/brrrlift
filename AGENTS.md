@@ -58,6 +58,8 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
   none, never bytes that aren't its value; and debug info doesn't grow with the square of a function's `let`s.
 - `docs/ci-jobs.md`, `scripts/measure-job.sh`: which CI jobs and modes gain from Cranelift, measured, and the script
   that measures a job (`scripts/o0-only-wrapper.sh` is the mixed experiment's wrapper).
+- `scripts/measure.sh`: the README's build-time table: a repository's build steps on LLVM, Cranelift or mixed, one
+  perf-report report per run, and perf-report's verdicts. Must not break: a step that fails leaves no report.
 - `tests/cli.rs`: the binary against a fake rustc and cargo, releases from `file://`; real cargo for switching modes.
 - `tests/mixed-backends/`: a workspace whose LLVM and Cranelift crates call each other; Backends runs it against the
   real backend (`the_two_back_ends_fit_together_in_one_program`).

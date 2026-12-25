@@ -1351,6 +1351,175 @@ mod unix {
         }
     }
 
+    /// `scripts/measure.sh` on a repository of one file, with a fake cargo, brrrlift and perf-report first on PATH.
+    /// Each cargo call is a line of `calls`: which back end, what `lib.rs` holds beyond its first line, the arguments.
+    struct BuildSteps {
+        dir: PathBuf,
+    }
+
+    impl BuildSteps {
+        fn new(name: &str) -> Self {
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+            let _ = fs::remove_dir_all(&dir);
+            for d in ["bin", "tmp", "repo"] {
+                fs::create_dir_all(dir.join(d)).unwrap();
+            }
+            let d = dir.display();
+            script(
+                &dir.join("bin/cargo"),
+                &format!(
+                    "#!/bin/sh\n\
+                     [ \"$1\" = metadata ] && echo '{{\"target_directory\": \"/t\"}}' && exit\n\
+                     echo \"${{SIDE:-llvm}}${{RUSTC_WRAPPER:+ inside ${{RUSTC_WRAPPER##*/}}}} edited=$(grep -c _MEASURE_EDIT lib.rs) $*\" >>{d}/calls\n\
+                     [ -z \"$FAIL\" ] || [ \"$1\" != \"$FAIL\" ]\n"
+                ),
+            );
+            script(&dir.join("bin/cargo-nextest"), "#!/bin/sh\n");
+            script(&dir.join("bin/rustc"), "#!/bin/sh\necho rustc 1.99.1\n");
+            script(
+                &dir.join("bin/brrrlift"),
+                "#!/bin/sh\n[ \"$1\" = path ] && echo /b/rustc-1.99.1-15/backend.so && exit\nshift 2\nSIDE=clif exec cargo \"$@\"\n",
+            );
+            script(&dir.join("bin/perf-report"), &format!("#!/bin/sh\necho \"$*\" >>{d}/compared\necho the verdicts\n"));
+            fs::write(dir.join("repo/lib.rs"), "// one\n").unwrap();
+            let git = "git init -q && git add . && git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -qm one";
+            assert!(Command::new("sh").args(["-c", git]).current_dir(dir.join("repo")).status().unwrap().success());
+            Self { dir }
+        }
+
+        fn run(&self, options: &[&str], fail: &str) -> Output {
+            Command::new("bash")
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/measure.sh"))
+                .args(options)
+                .args([&self.dir.join("repo").display().to_string(), "HEAD"])
+                .current_dir(&self.dir)
+                .env("PATH", format!("{}:{}", self.dir.join("bin").display(), std::env::var("PATH").unwrap()))
+                .env("TMPDIR", self.dir.join("tmp"))
+                .env("FAIL", fail)
+                .env("CARGO_TERM_COLOR", "never")
+                .env_remove("BRRRLIFT")
+                .env_remove("PERF_REPORT")
+                .env_remove("SIDE")
+                .output()
+                .unwrap()
+        }
+
+        fn read(&self, file: &str) -> String {
+            fs::read_to_string(self.dir.join(file)).unwrap_or_default()
+        }
+    }
+
+    #[test]
+    fn the_build_steps_run_on_each_back_end_and_perf_report_judges_them() {
+        let b = BuildSteps::new("measure_steps");
+        let out = b.run(&["--edit", "lib.rs", "--runs", "2", "--variants", "llvm,clif,mixed", "--out", "out"], "");
+        assert!(out.status.success(), "{}{}", text(&out.stderr), text(&out.stdout));
+
+        let calls = b.read("calls");
+        for side in ["llvm", "clif", "clif inside o0-only-wrapper.sh"] {
+            let mine: Vec<&str> = calls.lines().filter_map(|l| l.strip_prefix(side)?.strip_prefix(" edited=")).collect();
+            let run = [
+                "0 build --workspace --locked",
+                "0 nextest run --workspace --no-run --locked",
+                "0 build --workspace --locked",
+                "1 build --workspace --locked",
+                "0 check --workspace --all-targets --locked",
+            ];
+            // The fetch, once, then the check that doesn't count.
+            let mine = mine.strip_prefix(&["0 fetch --locked"][..]).unwrap_or(&mine);
+            assert_eq!(mine, [&["0 check --workspace --locked"][..], &run, &run].concat(), "{side}: {calls}");
+        }
+
+        let report = b.read("out/clif-2.json");
+        for name in ["clean build", "first nextest --no-run", "rebuild, one line in lib.rs", "check"] {
+            assert!(report.contains(&format!("\"name\": \"{name}\"")), "{name}: {report}");
+        }
+        assert_eq!(report.matches("\"unit\": \"s\"").count(), 4, "{report}");
+        assert!(report.contains("backend rustc-1.99.1-15"), "{report}");
+
+        let o = b.dir.join("out").canonicalize().unwrap().display().to_string();
+        let compare = |v| format!("compare --main {o}/llvm-1.json {o}/llvm-2.json --change {o}/{v}-1.json {o}/{v}-2.json\n");
+        assert_eq!(b.read("compared"), compare("clif") + &compare("mixed"));
+        assert_eq!(b.read("out/compare-mixed.txt"), "the verdicts\n");
+        assert_eq!(b.read("repo/lib.rs"), "// one\n");
+        assert_eq!(fs::read_dir(b.dir.join("tmp")).unwrap().count(), 0, "the clone and the target directory are gone");
+
+        // A second measurement never mixes with the first one's reports.
+        let again = b.run(&["--edit", "lib.rs", "--out", "out"], "");
+        assert_eq!(again.status.code(), Some(65), "{}", text(&again.stderr));
+    }
+
+    /// Real cargo, and a brrrlift that keeps the build directory in the target directory, as the real one does.
+    #[test]
+    fn a_build_directory_or_wrapper_in_cargos_config_does_not_reach_the_build_steps() {
+        let b = BuildSteps::new("measure_config");
+        fs::remove_file(b.dir.join("bin/cargo")).unwrap();
+        fs::remove_file(b.dir.join("bin/rustc")).unwrap();
+        script(
+            &b.dir.join("bin/brrrlift"),
+            "#!/bin/sh\n[ \"$1\" = path ] && echo /b/rustc-1.99.1-15/backend.so && exit\nshift 2\nCARGO_BUILD_BUILD_DIR=$CARGO_TARGET_DIR exec cargo \"$@\"\n",
+        );
+        let wrapper = b.dir.join("wrapper");
+        script(&wrapper, &format!("#!/bin/sh\necho \"$*\" >>{}/wrapped\nexec \"$@\"\n", b.dir.display()));
+        let config = format!("[build]\nbuild-dir = \"build-out\"\nrustc-wrapper = \"{}\"\n", wrapper.display());
+        let package = "[package]\nname = \"one\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[lib]\npath = \"lib.rs\"\n[dependencies]\ntwo = { path = \"two\" }\n[workspace]\n";
+        fs::create_dir_all(b.dir.join("repo/.cargo")).unwrap();
+        fs::create_dir_all(b.dir.join("repo/two/src")).unwrap();
+        for (file, contents) in [
+            (".cargo/config.toml", config.as_str()),
+            ("Cargo.toml", package),
+            (
+                "Cargo.lock",
+                "version = 4\n\n[[package]]\nname = \"one\"\nversion = \"0.0.0\"\ndependencies = [\n \"two\",\n]\n\n[[package]]\nname = \"two\"\nversion = \"0.0.0\"\n",
+            ),
+            ("two/Cargo.toml", "[package]\nname = \"two\"\nversion = \"0.0.0\"\nedition = \"2024\"\n"),
+            ("two/src/lib.rs", ""),
+            ("lib.rs", "pub use two;\n"),
+        ] {
+            fs::write(b.dir.join("repo").join(file), contents).unwrap();
+        }
+        let git = "git add . && git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -qm two";
+        assert!(Command::new("sh").args(["-c", git]).current_dir(b.dir.join("repo")).status().unwrap().success());
+
+        let out = b.run(&["--edit", "lib.rs", "--runs", "2", "--out", "out"], "");
+        assert!(out.status.success(), "{}{}", text(&out.stderr), text(&out.stdout));
+        for run in ["llvm-1", "llvm-2", "clif-1", "clif-2"] {
+            let log = b.read(&format!("out/{run}.log"));
+            let clean = log.split("== first nextest").next().unwrap();
+            // `two` isn't edited: `one` is compiled again after each edit wherever its crates are.
+            assert!(clean.contains("Compiling two "), "{run}'s clean build found it built: {log}");
+        }
+        assert_eq!(b.read("wrapped"), "", "the config's wrapper ran");
+    }
+
+    #[test]
+    fn a_build_step_that_fails_leaves_no_report_and_no_verdict() {
+        let b = BuildSteps::new("measure_step_fails");
+        let out = b.run(&["--edit", "lib.rs", "--runs", "1", "--out", "out"], "nextest");
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+        assert!(text(&out.stderr).contains("run 1: cargo nextest run"), "{}", text(&out.stderr));
+        assert!(!fs::read_dir(b.dir.join("out")).unwrap().any(|f| f.unwrap().path().extension().is_some_and(|e| e == "json")));
+        assert_eq!(b.read("compared"), "");
+    }
+
+    #[test]
+    fn the_build_steps_refuse_what_they_cannot_measure() {
+        let b = BuildSteps::new("measure_refuses");
+        for (options, code, why) in [
+            (&["--runs", "1"][..], 64, "--edit"),
+            (&["--edit", "lib.rs", "--runs", "21"], 64, "1 to 20"),
+            (&["--edit", "lib.rs", "--variants", "clif,llvm"], 64, "starts with llvm"),
+            (&["--edit", "lib.rs", "--variants", "llvm,gcc"], 64, "not gcc"),
+            (&["--edit", "gone.rs"], 65, "gone.rs is not a file"),
+            (&["--edit", "."], 65, ". is not a file"),
+        ] {
+            let out = b.run(options, "");
+            assert_eq!(out.status.code(), Some(code), "{options:?}: {}", text(&out.stderr));
+            assert!(text(&out.stderr).contains(why), "{options:?}: {}", text(&out.stderr));
+        }
+        assert_eq!(b.read("calls"), "", "nothing was built");
+    }
+
     /// `scripts/measure-memory.py` in a scratch directory, with a fake rustc, linker (`cc`), cargo and brrrlift first
     /// on PATH. The fake cargo appends `TARGET=<its CARGO_TARGET_DIR> <its args>` to `calls`; with `FAKE_RUSTC` set
     /// it runs one rustc, of crate `foo`, through `RUSTC_WRAPPER` the way cargo does.

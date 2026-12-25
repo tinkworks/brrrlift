@@ -22,16 +22,27 @@ source is upstream's, at the commit `rustc -vV` names, plus the few patches in `
 
 ## What it buys
 
-Measured on simee (`auto-mobile-oss/simee` at `5a0a56b9c992`, 52 crates, 4 vCPU Xeon VM, median of 3, fresh
-target dir each, 2026-12-19; method and every run in tinkworks/mek's `docs/brrrlift.md`,
-[mek#359](https://github.com/tinkworks/mek/issues/359)):
+Measured on simee (`auto-mobile-oss/simee` at `5a0a56b9c992`, 52 crates) on a 4 vCPU Intel Xeon @ 2.10GHz VM, 16 GiB,
+x86_64 Linux, 2026-12-25, rustc 1.99.1 and backend `rustc-1.99.1-15`: 6 runs of each, in an order left to chance, a fresh
+target directory each. The verdicts are [perf-report](https://github.com/tinkworks/perf-report)'s; in brackets, the
+change's 95% interval:
 
-| Step | LLVM | Cranelift |
-| --- | --- | --- |
-| Clean `cargo build --workspace` | 195.9 s | 144.0 s (-26.5%) |
-| First `cargo nextest run --no-run` | 344.2 s | 251.9 s (-26.8%) |
-| One-line change, rebuild | 6.9 to 25.4 s | within noise |
-| `cargo check`, clippy | unchanged: no code is generated | |
+```bash
+scripts/measure.sh https://github.com/auto-mobile-oss/simee 5a0a56b9c992
+```
+
+| Step | LLVM, median | Cranelift (`--all-cranelift`) | Change | Verdict |
+| --- | --- | --- | --- | --- |
+| Clean `cargo build --workspace` | 122.9 s | 98.4 s | -19.9% (-28.2 to -14.8) | FASTER |
+| First `cargo nextest run --no-run` after it | 208.5 s | 159.0 s | -23.8% (-30.2 to -19.6) | FASTER |
+| One-line change in a leaf crate (`sim-mcp`), `cargo build` | 4.07 s | 4.53 s | +12.2% (+2.9 to +26.0) | SLOWER |
+| One-line change in `sim-core`, `cargo build` | 18.4 s | 18.5 s | +2.1% (-4.1 to +10.4) | NO REAL DIFFERENCE |
+| `cargo check --all-targets` after the build | 79.6 s | 80.3 s | +0.5% (-3.2 to +14.9) | NO REAL DIFFERENCE |
+
+Every run is a report in [`docs/build-steps-runs`](docs/build-steps-runs). With the optimized packages on
+LLVM little of this is left: [`docs/ci-jobs.md`](docs/ci-jobs.md). An earlier table here, 3 runs by hand on another
+VM on 2026-12-19 ([mek#359](https://github.com/tinkworks/mek/issues/359)), had the first two steps at -26.5% and -26.8%,
+and called both rebuilds "within noise".
 
 It pays where much code is generated: cold builds and first test builds, now `--all-cranelift`. In CI it did not
 pay: the tests run slower than the build got faster.
