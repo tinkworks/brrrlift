@@ -1,16 +1,23 @@
 // The statics debug-types.sh prints in gdb and lldb at the line ending in `// break`, built with LLVM and with the
-// backend: every kind of type patch 0006 describes. The `static mut`s are filled in by `main` first.
+// backend: every kind of type patch 0006 describes. The `static mut`s are filled in by `main` first. A closure's or
+// coroutine's type has no name to give a static, so those are locals of `main`, on the lines ending in `// shown`, or in
+// `// shown in gdb` where lldb without formatters would also print bytes that nothing has written yet.
+// A line ending in `// shows <text>` isn't compared with LLVM, whose description no debugger reads right: gdb must
+// print the text on the backend's build.
 #![allow(dead_code, static_mut_refs, clippy::all)]
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::future::Future;
 use std::marker::PhantomData;
 use std::num::{NonZeroU32, NonZeroU128, Wrapping};
 use std::ops::Range;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -95,11 +102,45 @@ enum Grows<T> {
     Item(T),
 }
 
-// Not compared: a debugger can't read a tag of 128 bits, and lldb shows LLVM's `Some(1 << 100)` as `None`. The backend
-// shows these as bytes, which debug-types.sh looks up in the object.
+#[repr(u128)]
+enum Wide {
+    Small = 1,
+    Big = 1 << 100 | 7,
+}
+
+#[repr(i128)]
+enum WideSigned {
+    Zero = 0,
+    Minus = -1,
+}
+
+#[repr(u128)]
+enum WideFields {
+    Tuple(u8) = 3,
+    Named { z: u32 } = 1 << 64,
+}
+
+// The low 32 bits of the tag are the same in both variants.
+#[repr(u128)]
+enum WideSame {
+    A = 1,
+    B = 1 << 100 | 1,
+}
+
+// Tags of 128 bits. gdb can't read one, and lldb shows LLVM's `Some(1 << 100)` as `None`. The backend describes the
+// low 32 bits as the tag, and where they don't tell the variants apart it shows bytes, never a wrong variant.
 mod wide {
-    pub static OPTION: Option<u128> = Some(1 << 100);
-    pub static NICHE: Option<super::NonZeroU128> = super::NonZeroU128::new(5);
+    use super::*;
+    pub static OPTION: Option<u128> = Some(1 << 100); // shows core::option::Option<u128>::Some(1267650600228229401496703205376)
+    pub static NO_OPTION: Option<u128> = None; // shows core::option::Option<u128>::None
+    pub static SMALL: Wide = Wide::Small; // shows debug_types::Wide::Small
+    pub static BIG: Wide = Wide::Big; // shows debug_types::Wide::Big
+    pub static ZERO: WideSigned = WideSigned::Zero; // shows debug_types::WideSigned::Zero
+    pub static MINUS: WideSigned = WideSigned::Minus; // shows debug_types::WideSigned::Minus
+    pub static TUPLE_LIKE: WideFields = WideFields::Tuple(5); // shows debug_types::WideFields::Tuple(5)
+    pub static STRUCT_LIKE: WideFields = WideFields::Named { z: 6 }; // shows debug_types::WideFields::Named{z: 6}
+    pub static NICHE: Option<NonZeroU128> = NonZeroU128::new(5); // shows [5, 0 <repeats 15 times>]
+    pub static SAME: WideSame = WideSame::A; // shows [1, 0 <repeats 15 times>]
 }
 
 fn triple(x: i32) -> i32 {
@@ -183,6 +224,36 @@ static mut BOX_LIST: Option<Box<List>> = None;
 
 fn print_nothing() {}
 
+fn adder(n: i32) -> impl Fn(i32) -> i32 {
+    move |x| x + n
+}
+
+// Its type names itself.
+fn myself() -> impl Copy {
+    myself
+}
+
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = u8;
+    fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<u8> {
+        if std::mem::replace(&mut self.0, true) { Poll::Ready(3) } else { Poll::Pending }
+    }
+}
+
+async fn fetch(id: u32) -> u32 {
+    let kept = id + 1;
+    let got = YieldOnce(false).await;
+    kept + u32::from(got)
+}
+
+fn poll_once<F: Future>(future: &mut F) -> bool {
+    // It isn't moved after this: each is a local of `main` that stays where it is.
+    let future = unsafe { Pin::new_unchecked(future) };
+    future.poll(&mut Context::from_waker(Waker::noop())).is_ready()
+}
+
 // LLVM leaves out the debug info of a static the program never uses.
 macro_rules! keep {
     ($($name:ident),* $(,)?) => {
@@ -259,7 +330,8 @@ fn main() {
         REF_CELL,
         MAP
     );
-    std::hint::black_box((&wide::OPTION, &wide::NICHE));
+    std::hint::black_box((&wide::OPTION, &wide::NO_OPTION, &wide::SMALL, &wide::BIG, &wide::ZERO, &wide::MINUS));
+    std::hint::black_box((&wide::TUPLE_LIKE, &wide::STRUCT_LIKE, &wide::NICHE, &wide::SAME));
     unsafe {
         STRING.push_str("owned");
         VEC.extend([4, 5, 6]);
@@ -271,6 +343,40 @@ fn main() {
         BOX_LIST = Some(Box::new(List { value: 1, next: Some(Box::new(List { value: 2, next: None })) }));
         ATOMIC_PTR.store(&raw const POINT as *mut Point, std::sync::atomic::Ordering::SeqCst);
     }
+
+    let (n, text, pair) = (7u16, String::from("captured"), (1u8, 2u32));
+    let mut count = 1u64;
+    let no_captures = || 1; // shown
+    let by_reference = |x: u16| x + n + text.len() as u16; // shown
+    let mut by_mutable = || count += 1; // shown
+    let by_value = move || u32::from(pair.0) + pair.1; // shown
+    let nested = move || by_value() + 1; // shown
+    let returned = adder(5); // shown
+    let in_a_struct = (0..3).map(|x| x + i32::from(n)); // shown
+    let async_closure = async |x: u16| x + n; // shown
+    let not_started = fetch(1); // shown in gdb
+    let mut waiting = fetch(10); // shown
+    let mut finished = fetch(20); // shown in gdb
+    let mut block = async { [YieldOnce(false).await, n as u8] }; // shown in gdb
+    assert!(!poll_once(&mut waiting) && !poll_once(&mut block));
+    assert!(!poll_once(&mut finished) && poll_once(&mut finished));
+
+    let function = triple; // shows fn(i32) -> i32 {debug_types::triple}
+    let constructor = Some::<u8>; // shows fn(u8) -> core::option::Option<u8> {core::option::Option::Some<u8>}
+    let generic = std::mem::size_of::<Point>; // shows fn() -> usize {core::mem::size_of<debug_types::Point>}
+    let itself = myself(); // shows fn() -> <recursive_type> {debug_types::myself}
+    let beside = (triple, 5u8); // shows (fn(i32) -> i32 {debug_types::triple}, 5)
+
+    // Their addresses keep them all in memory, before the stop and after it.
+    macro_rules! keep_locals {
+        () => {
+            std::hint::black_box((&no_captures, &by_reference, &mut by_mutable, &by_value, &nested, &returned));
+            std::hint::black_box((&in_a_struct, &async_closure, &not_started, &waiting, &finished, &block));
+            std::hint::black_box((&function, &constructor, &generic, &itself, &beside));
+        };
+    }
+    keep_locals!();
     println!("{}", unsafe { STRING.len() } + FN(1) as usize + SOME_FN.map_or(0, |f| f(1)) as usize); // break
+    keep_locals!();
     UNIT_FN();
 }

@@ -386,9 +386,13 @@ releases need. Releases that exist now were published before the setting, so the
     rustc's pretty printers, which gdb now loads from the program (`.debug_gdb_scripts`), as from LLVM's.
     `patches/checks/debug-types.sh` prints 67 statics with `print` and `ptype` in gdb on x86_64 Linux and with `target
     variable` in lldb on macOS, compares each with LLVM's, and runs `llvm-dwarfdump --verify` on the backend's
-    objects. Closures, coroutines and function items still show as raw bytes. So does an enum with fields and a tag wider
-    than 64 bits, such as `Option<u128>` and `Option<NonZeroU128>`: the debuggers can't read such a tag, and on LLVM's
-    build lldb shows a `Some(1 << 100)` as `None`. An enum without fields does if a value needs more than 64 bits.
+    objects. Closures show what they captured, and coroutines (`async` functions and blocks) their state, with the
+    variables kept in it, as on LLVM; the check prints 12 of them, locals since no static can name their types. Two kinds
+    show more than on LLVM. A function item is `fn(i32) -> i32 {path::of::function}`, where LLVM's build shows an address
+    read from bytes that aren't the item's. An enum with a 128-bit tag, such as `Option<u128>`, shows its variant, where
+    gdb can't read LLVM's and lldb shows a `Some(1 << 100)` as `None`; but it shows as raw bytes where the low 32 bits of
+    the tag don't tell its variants apart, `Option<NonZeroU128>` for one. Builds up to `-18` show closures, coroutines,
+    function items and all those enums as raw bytes ([#55](https://github.com/tinkworks/brrrlift/issues/55)).
     With `debug = 1` there are no types and no statics, as on LLVM. Builds before `-11` show every struct and enum as
     raw bytes, and a `&str` or a slice as a bare pointer ([#49](https://github.com/tinkworks/brrrlift/issues/49)).
 - `opt-level` overrides do less: Cranelift's optimizer is not LLVM's.

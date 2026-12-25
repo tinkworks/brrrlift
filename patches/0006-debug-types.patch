@@ -106,19 +106,22 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs b/compiler/ru
 diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs
 --- a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs
 +++ b/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs
-@@ -10,7 +10,45 @@
+@@ -10,7 +10,48 @@
  use crate::{DebugContext, FullyMonomorphizedLayoutCx};
  
 +// The types below are described as rustc's LLVM backend describes them for DWARF (its
 +// `debuginfo/metadata.rs` and `metadata/enums/{mod,native}.rs`), with the same names, so that
 +// gdb's and lldb's Rust support and rustc's pretty printers read them the same way.
 +use gimli::DwAccess;
-+use rustc_abi::{FieldIdx, Size, TagEncoding, VariantIdx, Variants};
++use rustc_abi::{Endian, FieldIdx, Size, TagEncoding, VariantIdx, Variants};
 +use rustc_codegen_ssa::debuginfo::{tag_base_type, wants_c_like_enum_debuginfo};
-+use rustc_hir::def::CtorKind;
++use rustc_data_structures::fx::FxHashSet;
++use rustc_hir::def::{CtorKind, DefKind};
 +use rustc_hir::def_id::DefId;
 +use rustc_middle::ty::layout::{TyAndLayout, WIDE_PTR_ADDR, WIDE_PTR_EXTRA};
-+use rustc_middle::ty::{AdtDef, AdtKind, Unnormalized, Visibility};
++use rustc_middle::ty::{
++    AdtDef, AdtKind, CoroutineArgs, CoroutineArgsExt, Unnormalized, Visibility,
++};
 +
  #[derive(Default)]
  pub(crate) struct TypeDebugContext<'tcx> {
@@ -152,7 +155,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +    }
  }
  
-@@ -48,16 +86,34 @@ pub(crate) fn debug_type<'tcx>(
+@@ -48,16 +89,45 @@ pub(crate) fn debug_type<'tcx>(
                  len.try_to_target_usize(tcx).expect("expected monomorphic const in codegen"),
              ),
 -            // ty::Slice(_) | ty::Str
@@ -191,17 +194,28 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
              ty::Tuple(components) => self.tuple_type(tcx, type_dbg, ty, components),
 -            // ty::Param(_)
 +            ty::Pat(base, _) => self.debug_type(tcx, type_dbg, *base),
-+            // Not described yet: a function item (zero-sized), a closure, a coroutine and an
-+            // unsafe binder show as their bytes.
++            ty::FnDef(def_id, _) => self.fn_item_type(tcx, ty, *def_id),
++            ty::Closure(def_id, args) => {
++                self.closure_type(tcx, type_dbg, ty, *def_id, args.as_closure().upvar_tys())
++            }
++            ty::CoroutineClosure(def_id, args) => self.closure_type(
++                tcx,
++                type_dbg,
++                ty,
++                *def_id,
++                args.as_coroutine_closure().upvar_tys(),
++            ),
++            ty::Coroutine(def_id, args) => self.coroutine_type(tcx, type_dbg, ty, *def_id, args),
++            // Not described yet: an unsafe binder shows as its bytes.
              // FIXME implement remaining types and add unreachable!() to the fallback branch
              _ => self.placeholder_for_type(tcx, type_dbg, ty),
-@@ -68,5 +124,4 @@ pub(crate) fn debug_type<'tcx>(
+@@ -68,5 +138,4 @@ pub(crate) fn debug_type<'tcx>(
          type_id
      }
 -
      fn basic_type<'tcx>(&mut self, tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> UnitEntryId {
          let (name, encoding) = match ty.kind() {
-@@ -119,4 +174,7 @@ fn array_type<'tcx>(
+@@ -119,4 +188,7 @@ fn array_type<'tcx>(
      }
  
 +    /// `&T`, `*const T`, `*mut T` and `Box<T>`. A thin one is a `DW_TAG_pointer_type`; a wide
@@ -209,7 +223,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +    /// `vtable`), named like the pointer: rustc's pretty printers find `&str` and slices by it.
      fn pointer_type<'tcx>(
          &mut self,
-@@ -126,22 +184,471 @@ fn pointer_type<'tcx>(
+@@ -126,22 +198,653 @@ fn pointer_type<'tcx>(
          pointee_type: Ty<'tcx>,
      ) -> UnitEntryId {
 -        let pointee_dw_ty = self.debug_type(tcx, type_dbg, pointee_type);
@@ -233,12 +247,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +        let Some((addr_name, extra_name)) = field_names else {
 +            return self.thin_pointer_type(pointee_dw_ty, Some(&name));
 +        };
- 
--        if !tcx.type_has_metadata(ptr_type, ty::TypingEnv::fully_monomorphized()) {
--            let pointer_type_id =
--                self.dwarf.unit.add(self.dwarf.unit.root(), gimli::DW_TAG_pointer_type);
--            let pointer_entry = self.dwarf.unit.get_mut(pointer_type_id);
--            pointer_entry.set(gimli::DW_AT_type, AttributeValue::UnitRef(pointee_dw_ty));
++
 +        let ptr_layout = cx.layout_of(ptr_type);
 +        let root = self.dwarf.unit.root();
 +        let type_id =
@@ -271,7 +280,12 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +            layout.fields.offset(WIDE_PTR_EXTRA),
 +            None,
 +        );
-+
+ 
+-        if !tcx.type_has_metadata(ptr_type, ty::TypingEnv::fully_monomorphized()) {
+-            let pointer_type_id =
+-                self.dwarf.unit.add(self.dwarf.unit.root(), gimli::DW_TAG_pointer_type);
+-            let pointer_entry = self.dwarf.unit.get_mut(pointer_type_id);
+-            pointer_entry.set(gimli::DW_AT_type, AttributeValue::UnitRef(pointee_dw_ty));
 +        type_id
 +    }
 +
@@ -370,6 +384,200 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +        self.thin_pointer_type(subroutine_id, Some(&name))
 +    }
 +
++    /// A function item has no bytes, only a type, which says which function it is: an empty struct
++    /// named `fn(A, B) -> R {path::of::function}`, as in rustc's messages. The LLVM backend
++    /// describes a pointer, and a debugger then reads an address from bytes that aren't the item's.
++    fn fn_item_type<'tcx>(
++        &mut self,
++        tcx: TyCtxt<'tcx>,
++        fn_ty: Ty<'tcx>,
++        def_id: DefId,
++    ) -> UnitEntryId {
++        // The function's generic arguments, which `ty::FnDef` has in a binder from 1.100 on.
++        let mut args = Vec::new();
++        let mut walker = fn_ty.walk();
++        walker.next();
++        while let Some(arg) = walker.next() {
++            args.push(arg);
++            walker.skip_current_subtree();
++        }
++        let args = tcx.normalize_erasing_regions(
++            ty::TypingEnv::fully_monomorphized(),
++            Unnormalized::new_wip(tcx.mk_args(&args)),
++        );
++
++        let mut name = type_names::compute_debuginfo_type_name(tcx, fn_ty, false);
++        name.push_str(" {");
++        // A tuple struct's or variant's constructor is named like the struct or variant.
++        let is_ctor = matches!(tcx.def_kind(def_id), DefKind::Ctor(..));
++        let named = if is_ctor { tcx.parent(def_id) } else { def_id };
++        type_names::push_item_name(tcx, named, true, &mut name);
++        type_names::push_generic_args(tcx, args, &mut name);
++        name.push('}');
++
++        let layout = FullyMonomorphizedLayoutCx(tcx).layout_of(fn_ty);
++        let root = self.dwarf.unit.root();
++        self.composite_type(root, gimli::DW_TAG_structure_type, &name, layout, None)
++    }
++
++    /// `{closure_env#0}`: a struct of what the closure captured, each named like the variable.
++    fn closure_type<'tcx>(
++        &mut self,
++        tcx: TyCtxt<'tcx>,
++        type_dbg: &mut TypeDebugContext<'tcx>,
++        closure_type: Ty<'tcx>,
++        def_id: DefId,
++        upvar_tys: &'tcx ty::List<Ty<'tcx>>,
++    ) -> UnitEntryId {
++        let layout = FullyMonomorphizedLayoutCx(tcx).layout_of(closure_type);
++        let name = type_names::compute_debuginfo_type_name(tcx, closure_type, false);
++        let scope = self.item_namespace(tcx, tcx.parent(def_id));
++
++        let type_id = self.composite_type(scope, gimli::DW_TAG_structure_type, &name, layout, None);
++        type_dbg.type_map.insert(closure_type, type_id);
++        self.upvar_members(tcx, type_dbg, type_id, def_id, layout, upvar_tys);
++
++        type_id
++    }
++
++    /// The members of a closure or of one state of a coroutine for the captured variables.
++    fn upvar_members<'tcx>(
++        &mut self,
++        tcx: TyCtxt<'tcx>,
++        type_dbg: &mut TypeDebugContext<'tcx>,
++        owner: UnitEntryId,
++        def_id: DefId,
++        layout: TyAndLayout<'tcx>,
++        upvar_tys: &'tcx ty::List<Ty<'tcx>>,
++    ) {
++        let names = tcx.closure_saved_names_of_captured_variables(def_id);
++        for (i, (upvar_ty, name)) in upvar_tys.iter().zip(names.iter()).enumerate() {
++            let upvar_dw_ty = self.debug_type(tcx, type_dbg, upvar_ty);
++            let upvar = FullyMonomorphizedLayoutCx(tcx).layout_of(upvar_ty);
++            let offset = layout.fields.offset(i);
++            self.member(owner, name.as_str(), upvar_dw_ty, upvar, offset, None);
++        }
++    }
++
++    /// `{async_block_env#0}` and the like: described as an enum with a variant for each state. A
++    /// state has the variables that are kept while the coroutine is in it, and the captured ones.
++    /// Its `DW_TAG_variant` has the line of the `.await` or `yield` it waits at.
++    fn coroutine_type<'tcx>(
++        &mut self,
++        tcx: TyCtxt<'tcx>,
++        type_dbg: &mut TypeDebugContext<'tcx>,
++        coroutine_type: Ty<'tcx>,
++        def_id: DefId,
++        args: ty::GenericArgsRef<'tcx>,
++    ) -> UnitEntryId {
++        let cx = FullyMonomorphizedLayoutCx(tcx);
++        let layout = cx.layout_of(coroutine_type);
++        let Variants::Multiple {
++            tag_field, tag_encoding: TagEncoding::Direct, ref variants, ..
++        } = layout.variants
++        else {
++            unreachable!("coroutine with a layout that has no direct tag: {layout:?}")
++        };
++        let coroutine_layout = tcx.coroutine_layout(def_id, args).unwrap();
++        let tag_ty = tag_base_type(tcx, layout);
++        let tag_size = cx.layout_of(tag_ty).size;
++        let name = type_names::compute_debuginfo_type_name(tcx, coroutine_type, false);
++        let scope = self.item_namespace(tcx, tcx.parent(def_id));
++
++        let type_id = self.composite_type(scope, gimli::DW_TAG_structure_type, &name, layout, None);
++        type_dbg.type_map.insert(coroutine_type, type_id);
++
++        let tag_offset = layout.fields.offset(tag_field.as_usize());
++        let tag = Some(("__state", tag_ty, tag_offset));
++        let variant_part_id = self.variant_part(tcx, type_dbg, type_id, tag);
++
++        for state in variants.indices() {
++            let state_layout = layout.for_variant(&cx, state);
++            let state_name = CoroutineArgs::variant_name(state);
++            let state_struct_id = self.composite_type(
++                type_id,
++                gimli::DW_TAG_structure_type,
++                &state_name,
++                layout,
++                None,
++            );
++            for i in 0..state_layout.fields.count() {
++                let saved_local = coroutine_layout.variant_fields[state][FieldIdx::from_usize(i)];
++                let field_name = match coroutine_layout.field_tys[saved_local].debuginfo_name {
++                    Some(name) => name.to_string(),
++                    None => format!("__{i}"),
++                };
++                let field = state_layout.field(&cx, i);
++                let field_dw_ty = self.debug_type(tcx, type_dbg, field.ty);
++                let offset = state_layout.fields.offset(i);
++                self.member(state_struct_id, &field_name, field_dw_ty, field, offset, None);
++            }
++            let upvar_tys = args.as_coroutine().upvar_tys();
++            self.upvar_members(tcx, type_dbg, state_struct_id, def_id, layout, upvar_tys);
++
++            let value = discriminant_value(tcx, layout, state)
++                .map(|value| discr_value_attribute(value, tag_size, false));
++            // The LLVM backend names the member by its number too.
++            let member_name = state.as_usize().to_string();
++            let member_id =
++                self.variant(variant_part_id, &member_name, value, state_struct_id, layout);
++            let span = coroutine_layout.variant_source_info[state].span;
++            if !span.is_dummy() {
++                let (file_id, line, _) = self.get_span_loc(tcx, span, span);
++                let member_entry = self.dwarf.unit.get_mut(member_id);
++                member_entry.set(gimli::DW_AT_decl_file, AttributeValue::FileIndex(Some(file_id)));
++                member_entry.set(gimli::DW_AT_decl_line, AttributeValue::Udata(line));
++            }
++        }
++
++        type_id
++    }
++
++    /// The `DW_TAG_variant_part` of an enum or coroutine, with its tag's name, type and offset.
++    fn variant_part<'tcx>(
++        &mut self,
++        tcx: TyCtxt<'tcx>,
++        type_dbg: &mut TypeDebugContext<'tcx>,
++        type_id: UnitEntryId,
++        tag: Option<(&str, Ty<'tcx>, Size)>,
++    ) -> UnitEntryId {
++        let variant_part_id = self.dwarf.unit.add(type_id, gimli::DW_TAG_variant_part);
++        if let Some((name, tag_ty, offset)) = tag {
++            let tag_dw_ty = self.debug_type(tcx, type_dbg, tag_ty);
++            let tag_layout = FullyMonomorphizedLayoutCx(tcx).layout_of(tag_ty);
++            let tag_id = self.dwarf.unit.add(variant_part_id, gimli::DW_TAG_member);
++            let tag_entry = self.dwarf.unit.get_mut(tag_id);
++            if !name.is_empty() {
++                let name_id = self.dwarf.strings.add(name);
++                tag_entry.set(gimli::DW_AT_name, AttributeValue::StringRef(name_id));
++            }
++            tag_entry.set(gimli::DW_AT_type, AttributeValue::UnitRef(tag_dw_ty));
++            tag_entry.set(gimli::DW_AT_alignment, AttributeValue::Udata(tag_layout.align.bytes()));
++            tag_entry.set(gimli::DW_AT_data_member_location, AttributeValue::Udata(offset.bytes()));
++            tag_entry.set(gimli::DW_AT_artificial, AttributeValue::FlagPresent);
++            let variant_part_entry = self.dwarf.unit.get_mut(variant_part_id);
++            variant_part_entry.set(gimli::DW_AT_discr, AttributeValue::UnitRef(tag_id));
++        }
++        variant_part_id
++    }
++
++    /// A `DW_TAG_variant` with its one member, which is returned. `layout` is the whole enum's.
++    fn variant(
++        &mut self,
++        variant_part_id: UnitEntryId,
++        name: &str,
++        discr_value: Option<AttributeValue>,
++        struct_id: UnitEntryId,
++        layout: TyAndLayout<'_>,
++    ) -> UnitEntryId {
++        let variant_id = self.dwarf.unit.add(variant_part_id, gimli::DW_TAG_variant);
++        if let Some(discr_value) = discr_value {
++            let variant_entry = self.dwarf.unit.get_mut(variant_id);
++            variant_entry.set(gimli::DW_AT_discr_value, discr_value);
++        }
++        self.member(variant_id, name, struct_id, layout, Size::ZERO, None)
++    }
++
 +    fn struct_type<'tcx>(
 +        &mut self,
 +        tcx: TyCtxt<'tcx>,
@@ -449,7 +657,12 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +    /// struct with a `DW_TAG_variant_part`: the tag as an artificial member, and for each
 +    /// variant a `DW_TAG_variant` with its tag value (none for a niche's untagged variant)
 +    /// and a member whose type is a struct, nested in the enum's, of the variant's fields.
-+    /// An enum with fields and a tag wider than 64 bits shows as its bytes.
++    ///
++    /// A debugger can't read a tag of 128 bits. If its low 32 bits tell the variants apart, they are
++    /// described as the tag, also for an enum without fields. (Not 64 bits, and no other 32: lldb keeps
++    /// 32 bits of a variant's value, and reads the tag at the start of the enum wherever it is.) Any
++    /// other such enum shows as its bytes: so does one with a niche in 128 bits, since its untagged
++    /// variant can have any low bits.
 +    fn enum_type<'tcx>(
 +        &mut self,
 +        tcx: TyCtxt<'tcx>,
@@ -461,32 +674,39 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +        let layout = cx.layout_of(enum_type);
 +        let name = type_names::compute_debuginfo_type_name(tcx, enum_type, false);
 +
-+        if wants_c_like_enum_debuginfo(tcx, layout) {
-+            return self.c_like_enum_type(tcx, type_dbg, enum_type, adt_def, layout, &name);
-+        }
-+
-+        let tag = match layout.variants {
++        let mut tag = match layout.variants {
 +            Variants::Single { .. } | Variants::Empty => None,
 +            Variants::Multiple { tag_field, .. } => {
 +                let tag_ty = tag_base_type(tcx, layout);
-+                Some((tag_ty, tag_field.as_usize()))
++                Some(("", tag_ty, layout.fields.offset(tag_field.as_usize())))
 +            }
 +        };
-+        let mut discr_values = Vec::new();
-+        for variant_index in adt_def.variant_range() {
-+            let value = match discriminant_value(tcx, layout, variant_index) {
-+                Some(value) => {
-+                    let (tag_ty, _) = tag.unwrap();
-+                    let tag_layout = cx.layout_of(tag_ty);
-+                    let signed = matches!(tag_ty.kind(), ty::Int(_));
-+                    match discr_value_attribute(value, tag_layout.size, signed) {
-+                        Some(attr) => Some(attr),
-+                        None => return self.placeholder_for_type(tcx, type_dbg, enum_type),
-+                    }
-+                }
-+                None => None,
++        let mut tag_size = tag.map_or(Size::ZERO, |(_, tag_ty, _)| cx.layout_of(tag_ty).size);
++        let wide = tag_size.bytes() > 8;
++        if !wide && wants_c_like_enum_debuginfo(tcx, layout) {
++            return self.c_like_enum_type(tcx, type_dbg, adt_def, layout, &name);
++        }
++
++        let mut discr_values: Vec<Option<u128>> = adt_def
++            .variant_range()
++            .map(|variant_index| discriminant_value(tcx, layout, variant_index))
++            .collect();
++        let mut signed = tag.is_some_and(|(_, tag_ty, _)| matches!(tag_ty.kind(), ty::Int(_)));
++        if wide {
++            let Some(values) = distinct_low_words(&discr_values) else {
++                return self.placeholder_for_type(tcx, type_dbg, enum_type);
 +            };
-+            discr_values.push(value);
++            discr_values = values;
++            signed = false;
++            let word = Size::from_bytes(4);
++            tag = tag.map(|(name, _, offset)| {
++                let low = match tcx.data_layout.endian {
++                    Endian::Little => offset,
++                    Endian::Big => offset + (tag_size - word),
++                };
++                (name, tcx.types.u32, low)
++            });
++            tag_size = word;
 +        }
 +
 +        let scope = self.item_namespace(tcx, tcx.parent(adt_def.did()));
@@ -498,22 +718,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +            return type_id;
 +        }
 +
-+        let variant_part_id = self.dwarf.unit.add(type_id, gimli::DW_TAG_variant_part);
-+        if let Some((tag_ty, tag_field)) = tag {
-+            let tag_dw_ty = self.debug_type(tcx, type_dbg, tag_ty);
-+            let tag_layout = cx.layout_of(tag_ty);
-+            let tag_id = self.dwarf.unit.add(variant_part_id, gimli::DW_TAG_member);
-+            let tag_entry = self.dwarf.unit.get_mut(tag_id);
-+            tag_entry.set(gimli::DW_AT_type, AttributeValue::UnitRef(tag_dw_ty));
-+            tag_entry.set(gimli::DW_AT_alignment, AttributeValue::Udata(tag_layout.align.bytes()));
-+            tag_entry.set(
-+                gimli::DW_AT_data_member_location,
-+                AttributeValue::Udata(layout.fields.offset(tag_field).bytes()),
-+            );
-+            tag_entry.set(gimli::DW_AT_artificial, AttributeValue::FlagPresent);
-+            let variant_part_entry = self.dwarf.unit.get_mut(variant_part_id);
-+            variant_part_entry.set(gimli::DW_AT_discr, AttributeValue::UnitRef(tag_id));
-+        }
++        let variant_part_id = self.variant_part(tcx, type_dbg, type_id, tag);
 +
 +        for (variant_index, discr_value) in adt_def.variant_range().zip(discr_values) {
 +            let variant_def = adt_def.variant(variant_index);
@@ -546,18 +751,14 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +                );
 +            }
 +
-+            let variant_id = self.dwarf.unit.add(variant_part_id, gimli::DW_TAG_variant);
-+            if let Some(discr_value) = discr_value {
-+                let variant_entry = self.dwarf.unit.get_mut(variant_id);
-+                variant_entry.set(gimli::DW_AT_discr_value, discr_value);
-+            }
-+            self.member(
-+                variant_id,
++            let discr_value =
++                discr_value.map(|value| discr_value_attribute(value, tag_size, signed));
++            self.variant(
++                variant_part_id,
 +                variant_def.name.as_str(),
++                discr_value,
 +                variant_struct_id,
 +                layout,
-+                Size::ZERO,
-+                None,
 +            );
 +        }
 +
@@ -569,7 +770,6 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +        &mut self,
 +        tcx: TyCtxt<'tcx>,
 +        type_dbg: &mut TypeDebugContext<'tcx>,
-+        enum_type: Ty<'tcx>,
 +        adt_def: AdtDef<'tcx>,
 +        layout: TyAndLayout<'tcx>,
 +        name: &str,
@@ -579,16 +779,11 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +        let signed = matches!(tag_ty.kind(), ty::Int(_));
 +        let mut enumerators = Vec::new();
 +        for (variant_index, discr) in adt_def.discriminants(tcx) {
++            // At most 64 bits: `enum_type` describes a wider tag another way.
 +            let value = if signed {
-+                match i64::try_from(tag_layout.size.sign_extend(discr.val)) {
-+                    Ok(value) => AttributeValue::Sdata(value),
-+                    Err(_) => return self.placeholder_for_type(tcx, type_dbg, enum_type),
-+                }
++                AttributeValue::Sdata(tag_layout.size.sign_extend(discr.val) as i64)
 +            } else {
-+                match u64::try_from(tag_layout.size.truncate(discr.val)) {
-+                    Ok(value) => AttributeValue::Udata(value),
-+                    Err(_) => return self.placeholder_for_type(tcx, type_dbg, enum_type),
-+                }
++                AttributeValue::Udata(tag_layout.size.truncate(discr.val) as u64)
 +            };
 +            enumerators.push((adt_def.variant(variant_index).name, value));
 +        }
@@ -643,7 +838,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +        layout: TyAndLayout<'_>,
 +        offset: Size,
 +        access: Option<DwAccess>,
-+    ) {
++    ) -> UnitEntryId {
 +        let member_id = self.dwarf.unit.add(parent, gimli::DW_TAG_member);
 +        let member_entry = self.dwarf.unit.get_mut(member_id);
 +        member_entry
@@ -654,6 +849,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +        if let Some(access) = access {
 +            member_entry.set(gimli::DW_AT_accessibility, AttributeValue::Accessibility(access));
 +        }
++        member_id
 +    }
 +
 +    /// A `DW_TAG_template_type_parameter` for each type argument of a generic struct, union
@@ -691,7 +887,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +            );
          }
      }
-@@ -209,2 +716,76 @@ fn placeholder_for_type<'tcx>(
+@@ -209,2 +912,85 @@ fn placeholder_for_type<'tcx>(
      }
  }
 +
@@ -734,37 +930,46 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +    }
 +}
 +
++/// The low 32 bits of each variant's tag value, if they are other ones in every variant. `None` too if
++/// a variant has no tag value of its own.
++fn distinct_low_words(values: &[Option<u128>]) -> Option<Vec<Option<u128>>> {
++    let mut seen = FxHashSet::default();
++    values
++        .iter()
++        .map(|value| {
++            let low = (*value)? & u128::from(u32::MAX);
++            seen.insert(low).then_some(Some(low))
++        })
++        .collect()
++}
++
 +/// `DW_AT_discr_value` in the smallest constant form that holds it, sign-extended for a signed
-+/// tag, as LLVM writes it. `None` if the tag is wider than 64 bits, whatever its value: lldb can't
-+/// read such a tag, and shows an `Option<NonZeroU128>` that is `Some` as `None`.
-+fn discr_value_attribute(value: u128, size: Size, signed: bool) -> Option<AttributeValue> {
-+    if size.bytes() > 8 {
-+        return None;
-+    }
++/// tag, as LLVM writes it. The tag has at most 64 bits.
++fn discr_value_attribute(value: u128, size: Size, signed: bool) -> AttributeValue {
 +    let bits = if signed {
-+        let value = i64::try_from(size.sign_extend(value)).ok()?;
++        let value = size.sign_extend(value) as i64;
 +        if value == i64::from(value as i8) {
-+            return Some(AttributeValue::Data1(value as u8));
++            return AttributeValue::Data1(value as u8);
 +        }
 +        if value == i64::from(value as i16) {
-+            return Some(AttributeValue::Data2(value as u16));
++            return AttributeValue::Data2(value as u16);
 +        }
 +        if value == i64::from(value as i32) {
-+            return Some(AttributeValue::Data4(value as u32));
++            return AttributeValue::Data4(value as u32);
 +        }
 +        value as u64
 +    } else {
-+        let value = u64::try_from(size.truncate(value)).ok()?;
++        let value = size.truncate(value) as u64;
 +        if let Ok(value) = u8::try_from(value) {
-+            return Some(AttributeValue::Data1(value));
++            return AttributeValue::Data1(value);
 +        }
 +        if let Ok(value) = u16::try_from(value) {
-+            return Some(AttributeValue::Data2(value));
++            return AttributeValue::Data2(value);
 +        }
 +        if let Ok(value) = u32::try_from(value) {
-+            return Some(AttributeValue::Data4(value));
++            return AttributeValue::Data4(value);
 +        }
 +        value
 +    };
-+    Some(AttributeValue::Data8(bits))
++    AttributeValue::Data8(bits)
 +}
