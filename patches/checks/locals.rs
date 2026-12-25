@@ -184,7 +184,7 @@ fn closures(base: u32) {
         black_box((pair, z, &name));
     };
     by_value(Small { a: 1, b: 2 });
-    stop(); // count pair !name
+    stop(); // count pair by_value !name
     black_box((count, pair));
 }
 
