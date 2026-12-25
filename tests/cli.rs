@@ -1474,6 +1474,7 @@ mod unix {
             ),
             ("two/Cargo.toml", "[package]\nname = \"two\"\nversion = \"0.0.0\"\nedition = \"2024\"\n"),
             ("two/src/lib.rs", ""),
+            ("lib.rs", "pub use two;\n"),
         ] {
             fs::write(b.dir.join("repo").join(file), contents).unwrap();
         }
