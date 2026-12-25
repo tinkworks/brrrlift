@@ -955,17 +955,12 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
     let key = format!("{}-{}", rustc.commit, patches::hash_of(&patches));
     let src = patched_source(&home.join("src"), &key, &rustc.commit, &patches)?;
 
-    // cg_clif's own rust-toolchain.toml names a nightly; the toolchain asked for wins. `unwinding` is upstream's
-    // experimental panic=unwind support (off upstream only for its compile time, which simee's build didn't show);
-    // without it, code that catches a panic aborts. Linux and Apple silicon (`plan::unwinds`). One target directory per
-    // source, so two builds at once of different patches never take each other's backend.
+    // cg_clif's own rust-toolchain.toml names a nightly; the toolchain asked for wins. Which of its features are on is
+    // `plan::features`. One target directory per source, so two builds at once of different patches never take each
+    // other's backend.
     let target = home.join("target").join(&key);
-    let unwinding = plan::unwinds(&rustc.host);
     let mut cargo = Command::new("cargo");
-    cargo.args(["build", "--release", "--locked"]);
-    if unwinding {
-        cargo.args(["--features", "unwinding"]);
-    }
+    cargo.args(["build", "--release", "--locked", "--features", plan::features(&rustc.host)]);
     step(
         "cargo build",
         cargo
@@ -983,7 +978,7 @@ fn build(toolchain: Option<&str>, out: Option<&Path>) -> Result<(), Fail> {
     let smoke = target.join(format!("smoke-{}", std::process::id()));
     fs::create_dir_all(&smoke).map_err(|e| format!("{}: {e}", smoke.display()))?;
     let hello = smoke.join("hello.rs");
-    fs::write(&hello, plan::smoke_program(unwinding)).map_err(|e| format!("{}: {e}", hello.display()))?;
+    fs::write(&hello, plan::smoke_program(plan::unwinds(&rustc.host))).map_err(|e| format!("{}: {e}", hello.display()))?;
     let exe = smoke.join(if rustc.host.contains("-windows") { "hello.exe" } else { "hello" });
     let mut flag = OsString::from("-Zcodegen-backend=");
     flag.push(&built);

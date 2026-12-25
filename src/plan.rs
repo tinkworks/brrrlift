@@ -122,6 +122,13 @@ pub(crate) fn unwinds(host: &str) -> bool {
     !host.contains("-windows") && host != "x86_64-apple-darwin"
 }
 
+/// The Cargo features `cg_clif` is built with for `host`, both off upstream: `unwinding`, its experimental
+/// `panic = "unwind"` (off for its compile time, which simee's build didn't show; without it, code that catches a panic
+/// aborts), where the host `unwinds`; and `inline_asm_sym`, `sym` operands in inline assembly, on every host.
+pub(crate) fn features(host: &str) -> &'static str {
+    if unwinds(host) { "unwinding,inline_asm_sym" } else { "inline_asm_sym" }
+}
+
 /// What the smoke program prints when the backend works.
 pub(crate) const SMOKE_OUTPUT: &str = "brrr 42";
 
@@ -634,6 +641,15 @@ mod tests {
         assert_eq!(sum_for(&sums, "two.so"), Some(b.as_str()));
         assert_eq!(sum_for(&sums, "three.so"), None);
         assert_eq!(sum_for("xyz  one.so", "one.so"), None);
+    }
+
+    #[test]
+    fn sym_operands_are_on_everywhere_and_unwinding_where_the_host_unwinds() {
+        for host in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            assert_eq!(features(host), "unwinding,inline_asm_sym", "{host}");
+        }
+        assert_eq!(features("x86_64-apple-darwin"), "inline_asm_sym");
+        assert_eq!(features("x86_64-pc-windows-msvc"), "inline_asm_sym");
     }
 
     #[test]

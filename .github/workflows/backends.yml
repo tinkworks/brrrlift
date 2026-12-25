@@ -116,9 +116,10 @@ jobs:
           set -euo pipefail
           backend=$(target/release/brrrlift path --toolchain "$TOOLCHAIN")
           scripts/check-panics.sh "$TOOLCHAIN" "$backend" "$RUNNER_TEMP/panics"
-      # Each kind of `asm!` stable Rust has (x86_64 and aarch64), `global_asm!` and a naked function give LLVM's
-      # output at opt-level 0 and 3, and the two the backend refuses (`sym` operands, `label` blocks) still fail with
-      # their own error (patches/checks/asm.sh).
+      # Each kind of `asm!` stable Rust has (x86_64 and aarch64), `sym` operands included, `global_asm!` and a naked
+      # function give LLVM's output at opt-level 0 and 3, and the two that don't build on the backend (`label` blocks, and
+      # a `sym` in `global_asm!` naming a function private to its codegen unit) still fail with their own error
+      # (patches/checks/asm.sh).
       - name: Inline asm matches LLVM
         run: patches/checks/asm.sh "$TOOLCHAIN" "$(target/release/brrrlift path --toolchain "$TOOLCHAIN")" "$RUNNER_TEMP/asm"
       # A panic's backtrace and captured ones, through generics, closures, a trait object, a Drop and a dependency,
