@@ -223,7 +223,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +    /// `vtable`), named like the pointer: rustc's pretty printers find `&str` and slices by it.
      fn pointer_type<'tcx>(
          &mut self,
-@@ -126,22 +198,653 @@ fn pointer_type<'tcx>(
+@@ -126,22 +198,657 @@ fn pointer_type<'tcx>(
          pointee_type: Ty<'tcx>,
      ) -> UnitEntryId {
 -        let pointee_dw_ty = self.debug_type(tcx, type_dbg, pointee_type);
@@ -681,7 +681,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +                Some(("", tag_ty, layout.fields.offset(tag_field.as_usize())))
 +            }
 +        };
-+        let mut tag_size = tag.map_or(Size::ZERO, |(_, tag_ty, _)| cx.layout_of(tag_ty).size);
++        let tag_size = tag.map_or(Size::ZERO, |(_, tag_ty, _)| cx.layout_of(tag_ty).size);
 +        let wide = tag_size.bytes() > 8;
 +        if !wide && wants_c_like_enum_debuginfo(tcx, layout) {
 +            return self.c_like_enum_type(tcx, type_dbg, adt_def, layout, &name);
@@ -691,13 +691,12 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +            .variant_range()
 +            .map(|variant_index| discriminant_value(tcx, layout, variant_index))
 +            .collect();
-+        let mut signed = tag.is_some_and(|(_, tag_ty, _)| matches!(tag_ty.kind(), ty::Int(_)));
++        let signed = tag.is_some_and(|(_, tag_ty, _)| matches!(tag_ty.kind(), ty::Int(_)));
 +        if wide {
 +            let Some(values) = distinct_low_words(&discr_values) else {
 +                return self.placeholder_for_type(tcx, type_dbg, enum_type);
 +            };
 +            discr_values = values;
-+            signed = false;
 +            let word = Size::from_bytes(4);
 +            tag = tag.map(|(name, _, offset)| {
 +                let low = match tcx.data_layout.endian {
@@ -706,7 +705,6 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +                };
 +                (name, tcx.types.u32, low)
 +            });
-+            tag_size = word;
 +        }
 +
 +        let scope = self.item_namespace(tcx, tcx.parent(adt_def.did()));
@@ -751,8 +749,14 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/types.rs b/compiler/
 +                );
 +            }
 +
-+            let discr_value =
-+                discr_value.map(|value| discr_value_attribute(value, tag_size, signed));
++            let discr_value = discr_value.map(|value| {
++                if wide {
++                    // Not a fixed-size form: gdb 17 sign-extends those, whatever the tag's type.
++                    AttributeValue::Udata(value as u64)
++                } else {
++                    discr_value_attribute(value, tag_size, signed)
++                }
++            });
 +            self.variant(
 +                variant_part_id,
 +                variant_def.name.as_str(),
