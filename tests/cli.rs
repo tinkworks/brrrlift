@@ -1369,6 +1369,7 @@ mod unix {
                 &dir.join("bin/cargo"),
                 &format!(
                     "#!/bin/sh\n\
+                     [ \"$1\" = metadata ] && echo '{{\"target_directory\": \"/t\"}}' && exit\n\
                      echo \"${{SIDE:-llvm}}${{RUSTC_WRAPPER:+ inside ${{RUSTC_WRAPPER##*/}}}} edited=$(grep -c _MEASURE_EDIT lib.rs) $*\" >>{d}/calls\n\
                      [ -z \"$FAIL\" ] || [ \"$1\" != \"$FAIL\" ]\n"
                 ),
@@ -1447,6 +1448,41 @@ mod unix {
         assert_eq!(again.status.code(), Some(65), "{}", text(&again.stderr));
     }
 
+    /// Real cargo, and a brrrlift that keeps the build directory in the target directory, as the real one does.
+    #[test]
+    fn a_build_directory_or_wrapper_in_cargos_config_does_not_reach_the_build_steps() {
+        let b = BuildSteps::new("measure_config");
+        fs::remove_file(b.dir.join("bin/cargo")).unwrap();
+        fs::remove_file(b.dir.join("bin/rustc")).unwrap();
+        script(
+            &b.dir.join("bin/brrrlift"),
+            "#!/bin/sh\n[ \"$1\" = path ] && echo /b/rustc-1.99.1-15/backend.so && exit\nshift 2\nCARGO_BUILD_BUILD_DIR=$CARGO_TARGET_DIR exec cargo \"$@\"\n",
+        );
+        let wrapper = b.dir.join("wrapper");
+        script(&wrapper, &format!("#!/bin/sh\necho \"$*\" >>{}/wrapped\nexec \"$@\"\n", b.dir.display()));
+        let config = format!("[build]\nbuild-dir = \"build-out\"\nrustc-wrapper = \"{}\"\n", wrapper.display());
+        let package = "[package]\nname = \"one\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[lib]\npath = \"lib.rs\"\n[workspace]\n";
+        fs::create_dir_all(b.dir.join("repo/.cargo")).unwrap();
+        for (file, contents) in [
+            (".cargo/config.toml", config.as_str()),
+            ("Cargo.toml", package),
+            ("Cargo.lock", "version = 4\n\n[[package]]\nname = \"one\"\nversion = \"0.0.0\"\n"),
+        ] {
+            fs::write(b.dir.join("repo").join(file), contents).unwrap();
+        }
+        let git = "git add . && git -c user.name=t -c user.email=t@example.com -c commit.gpgsign=false commit -qm two";
+        assert!(Command::new("sh").args(["-c", git]).current_dir(b.dir.join("repo")).status().unwrap().success());
+
+        let out = b.run(&["--edit", "lib.rs", "--runs", "2", "--out", "out"], "");
+        assert!(out.status.success(), "{}{}", text(&out.stderr), text(&out.stdout));
+        for run in ["llvm-1", "llvm-2", "clif-1", "clif-2"] {
+            let log = b.read(&format!("out/{run}.log"));
+            let clean = log.split("== first nextest").next().unwrap();
+            assert!(clean.contains("Compiling one "), "{run}'s clean build found it built: {log}");
+        }
+        assert_eq!(b.read("wrapped"), "", "the config's wrapper ran");
+    }
+
     #[test]
     fn a_build_step_that_fails_leaves_no_report_and_no_verdict() {
         let b = BuildSteps::new("measure_step_fails");
@@ -1466,6 +1502,7 @@ mod unix {
             (&["--edit", "lib.rs", "--variants", "clif,llvm"], 64, "starts with llvm"),
             (&["--edit", "lib.rs", "--variants", "llvm,gcc"], 64, "not gcc"),
             (&["--edit", "gone.rs"], 65, "gone.rs is not a file"),
+            (&["--edit", "."], 65, ". is not a file"),
         ] {
             let out = b.run(options, "");
             assert_eq!(out.status.code(), Some(code), "{options:?}: {}", text(&out.stderr));

@@ -81,10 +81,12 @@ git clone --quiet --no-checkout -- "$repo" "$work/src" || die 65 "can't clone $r
 git -C "$work/src" checkout --quiet --detach "$commit" -- || die 65 "no commit $commit in $repo"
 cd "$work/src"
 for f in "${edits[@]}"; do
-  git ls-files --error-unmatch -- "$f" >/dev/null 2>&1 || die 65 "$f is not a file of $repo at $commit"
+  { [ -f "$f" ] && git ls-files --error-unmatch -- "$f" >/dev/null 2>&1; } || die 65 "$f is not a file of $repo at $commit"
 done
 
-unset RUSTC_WRAPPER BRRRLIFT_ALL_CRANELIFT BRRRLIFT_BACKEND CARGO_BUILD_BUILD_DIR
+# Empty, not unset: that also turns off a wrapper in cargo's config, such as sccache, which brrrlift wouldn't run.
+export RUSTC_WRAPPER=
+unset BRRRLIFT_ALL_CRANELIFT BRRRLIFT_BACKEND BRRRLIFT_INNER_WRAPPER CARGO_BUILD_BUILD_DIR
 backend=$("$brrrlift" path) || die 69 "no backend for this repository's compiler: run \`brrrlift install\` in it"
 backend=$(basename "$(dirname "$backend")")
 
@@ -145,9 +147,15 @@ machine=$(machine)
 
 log=$out/fetch.log variant=llvm run=0
 step - fetch --locked
+export CARGO_TARGET_DIR=$work/target
+# A build directory in cargo's config holds the compiled crates, outside the target directory that each run removes.
+# Set only then: a build script that runs cargo inherits it.
+dirs=$(cargo metadata --format-version 1 --no-deps --locked) || die 1 "cargo metadata failed"
+if jq -e '(.build_directory // .target_directory) != .target_directory' <<<"$dirs" >/dev/null; then
+  export CARGO_BUILD_BUILD_DIR=$CARGO_TARGET_DIR
+fi
 for variant in "${order[@]}"; do
   log=$out/warm-up-$variant.log
-  export CARGO_TARGET_DIR=$work/target
   step - check --workspace --locked
   rm -rf "$CARGO_TARGET_DIR"
 done
