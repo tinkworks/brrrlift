@@ -1,0 +1,28 @@
+diff --git a/compiler/rustc_codegen_cranelift/src/unwind_module.rs b/compiler/rustc_codegen_cranelift/src/unwind_module.rs
+--- a/compiler/rustc_codegen_cranelift/src/unwind_module.rs
++++ b/compiler/rustc_codegen_cranelift/src/unwind_module.rs
+@@ -28,5 +28,24 @@ impl<T: Module> UnwindModule<T> {
+ impl UnwindModule<ObjectModule> {
+     pub(crate) fn finish(self) -> ObjectProduct {
++        let anonymous_data: Vec<DataId> = self
++            .module
++            .declarations()
++            .get_data_objects()
++            .filter(|(_, data)| data.name.is_none())
++            .map(|(id, _)| id)
++            .collect();
+         let mut product = self.module.finish();
++        // LLVM's private globals have no symbol. Here relocations need one, but not its name: with
++        // the `.Ldata12` cranelift makes up, gdb labels each address that points to the data, and
++        // it skips an ELF symbol without a name. Only ELF is known to take a nameless symbol.
++        if product.object.format() == object::BinaryFormat::Elf {
++            for id in anonymous_data {
++                let symbol = product.data_symbol(id);
++                let symbol = product.object.symbol_mut(symbol);
++                if !symbol.is_undefined() {
++                    symbol.name.clear();
++                }
++            }
++        }
+         self.unwind_context.emit(&mut product);
+         product

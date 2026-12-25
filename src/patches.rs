@@ -51,6 +51,11 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     // registers restored, on every way out. Also `git diff -U2`, without `index` lines. `patches/checks/asm.sh` compares
     // each case with LLVM's.
     ("0009-asm-labels", include_str!("../patches/0009-asm-labels.patch")),
+    // Anonymous data (string literals, vtables, promoted constants) without a symbol name in ELF objects: gdb printed
+    // `0x5555555bb128 <.Ldata8f>` for a pointer to it, where LLVM's build, whose private globals have no symbol, prints
+    // the address alone (#54). The symbols stay, for the relocations. Also `git diff -U2`, without `index` lines.
+    // `patches/checks/debug-types.sh` compares gdb's output with LLVM's, names included.
+    ("0010-anonymous-data-names", include_str!("../patches/0010-anonymous-data-names.patch")),
 ];
 
 /// The first 12 hex digits of a SHA-256 of every patch's name and text, in order: what `brrrlift build` keys the

@@ -60,6 +60,9 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
 - `asm!` with a `label` block (asm goto) compiles on the backend
   ([#38](https://github.com/tinkworks/brrrlift/issues/38)). It needs build `-18` or later, or one built with this
   version.
+- Linux: gdb no longer labels addresses in the backend's constants without a name `<.Ldata92>`
+  ([#54](https://github.com/tinkworks/brrrlift/issues/54)). It needs a build that has patch 0010, or one built with this
+  version.
 - gdb and lldb show a closure's captured variables, a coroutine's state (`async` functions and blocks), which function a
   function item is, and the variant of an enum with a 128-bit tag such as `Option<u128>`, where they showed raw bytes
   ([#55](https://github.com/tinkworks/brrrlift/issues/55)). An enum whose variants differ only above the tag's low 32
