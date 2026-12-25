@@ -56,6 +56,10 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     // the address alone (#54). The symbols stay, for the relocations. Also `git diff -U2`, without `index` lines.
     // `patches/checks/debug-types.sh` compares gdb's output with LLVM's, names included.
     ("0010-anonymous-data-names", include_str!("../patches/0010-anonymous-data-names.patch")),
+    // The last of `min` and `max` (#58): the AVX-512 `ps`, `pd` and FP16 `ph` forms and the masked scalar ones, with x86's
+    // answer for NaN and ±0 as in 0002 and 0007; and `_mm_minpos_epu16`. A program that reached one aborted. Without
+    // `index` lines. `patches/checks/x86-intrinsics.rs` compares each with the instruction itself, on a CPU that has it.
+    ("0011-x86-min-max-avx512-minpos", include_str!("../patches/0011-x86-min-max-avx512-minpos.patch")),
 ];
 
 /// The first 12 hex digits of a SHA-256 of every patch's name and text, in order: what `brrrlift build` keys the
@@ -229,6 +233,40 @@ mod tests {
         assert_eq!(llvm_names(patch, '+'), listed, "the patch's added lines and PATCH_0007_INTRINSICS name different intrinsics");
         assert!(llvm_names(patch, '-').is_empty(), "0007 only adds: it changes no line an earlier patch or upstream has");
         for (llvm, rust) in PATCH_0007_INTRINSICS {
+            assert!(check.contains(rust), "the check never calls {rust}, which lowers to {llvm}");
+        }
+    }
+
+    /// Every LLVM intrinsic name on a line the eleventh patch adds, and the `std::arch` function that lowers to it.
+    const PATCH_0011_INTRINSICS: &[(&str, &str)] = &[
+        ("llvm.x86.avx512.min.ps.512", "_mm512_min_ps"),
+        ("llvm.x86.avx512.max.ps.512", "_mm512_max_ps"),
+        ("llvm.x86.avx512.min.pd.512", "_mm512_min_pd"),
+        ("llvm.x86.avx512.max.pd.512", "_mm512_max_pd"),
+        ("llvm.x86.avx512.mask.min.ss.round", "_mm_mask_min_ss"),
+        ("llvm.x86.avx512.mask.max.ss.round", "_mm_mask_max_ss"),
+        ("llvm.x86.avx512.mask.min.sd.round", "_mm_mask_min_sd"),
+        ("llvm.x86.avx512.mask.max.sd.round", "_mm_mask_max_sd"),
+        ("llvm.x86.avx512fp16.min.ph.128", "_mm_min_ph"),
+        ("llvm.x86.avx512fp16.max.ph.128", "_mm_max_ph"),
+        ("llvm.x86.avx512fp16.min.ph.256", "_mm256_min_ph"),
+        ("llvm.x86.avx512fp16.max.ph.256", "_mm256_max_ph"),
+        ("llvm.x86.avx512fp16.min.ph.512", "_mm512_min_ph"),
+        ("llvm.x86.avx512fp16.max.ph.512", "_mm512_max_ph"),
+        ("llvm.x86.avx512fp16.mask.min.sh.round", "_mm_mask_min_sh"),
+        ("llvm.x86.avx512fp16.mask.max.sh.round", "_mm_mask_max_sh"),
+        ("llvm.x86.sse41.phminposuw", "_mm_minpos_epu16"),
+    ];
+
+    #[test]
+    fn the_x86_intrinsics_check_calls_every_intrinsic_the_eleventh_patch_adds() {
+        let patch = PATCHES.iter().find(|(name, _)| name.starts_with("0011")).unwrap().1;
+        let check = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("patches/checks/x86-intrinsics.rs")).unwrap();
+        let mut listed: Vec<&str> = PATCH_0011_INTRINSICS.iter().map(|(llvm, _)| *llvm).collect();
+        listed.sort_unstable();
+        assert_eq!(llvm_names(patch, '+'), listed, "the patch's added lines and PATCH_0011_INTRINSICS name different intrinsics");
+        assert!(llvm_names(patch, '-').is_empty(), "0011 only adds: it changes no line an earlier patch or upstream has");
+        for (llvm, rust) in PATCH_0011_INTRINSICS {
             assert!(check.contains(rust), "the check never calls {rust}, which lowers to {llvm}");
         }
     }

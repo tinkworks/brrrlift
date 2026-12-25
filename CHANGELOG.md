@@ -68,6 +68,10 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
   ([#55](https://github.com/tinkworks/brrrlift/issues/55)). An enum whose variants differ only above the tag's low 32
   bits, or that has a niche in 128 bits (`Option<NonZeroU128>`), is still bytes. It needs a build later than `-18`, or
   one built with this version.
+- x86_64: a program that calls an AVX-512 or AVX512-FP16 `min` or `max` (`_mm512_min_ps`, `_mm_mask_min_ss`, `_mm_min_ph`
+  and their siblings) or `_mm_minpos_epu16` no longer aborts on the backend
+  ([#58](https://github.com/tinkworks/brrrlift/issues/58)). It needs a build that has patch 0011, or one built with this
+  version.
 
 ## [0.1.0] - 2026-12-21
 

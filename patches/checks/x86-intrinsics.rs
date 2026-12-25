@@ -1,10 +1,11 @@
-// Calls each x86 intrinsic patches/0001, 0002 and 0007 add or change, on edge and pseudo-random inputs, and prints every lane
+// Calls each x86 intrinsic patches/0001, 0002, 0007 and 0011 add or change, on edge and pseudo-random inputs, and prints every lane
 // of every result as bits: built with LLVM and with the Cranelift backend, the two outputs must be identical. `min` and
 // `max` also get NaN in either operand and in both, and +0 and -0 in both orders, where x86 returns the second
-// operand; every form of them is also asserted equal to the instruction itself, run through `asm!`, and so is
-// `__rdtscp`. `rcp` and `rsqrt` assert their error bound on normal inputs instead: the hardware's approximation is not
+// operand; every form of them is also asserted equal to the instruction itself, run through `asm!`, and so are
+// `__rdtscp` and `_mm_minpos_epu16`. `rcp` and `rsqrt` assert their error bound on normal inputs instead: the hardware's approximation is not
 // the exact value. The 256- and 512-bit `clmulepi64` (0001) are asserted equal to a carry-less multiply in software, each
-// on a CPU that has it; on another, stderr says that it wasn't checked. Without the patches the Cranelift build aborts, naming the first intrinsic it lacks. Exits 2 on a
+// on a CPU that has it, and so the AVX-512 and FP16 `min` and `max` (0011) to their instruction; on another, stderr says that
+// it wasn't checked. Without the patches the Cranelift build aborts, naming the first intrinsic it lacks. Exits 2 on a
 // host without AVX2 and F16C, where nothing is checked.
 // Backends runs it: `rustc --edition 2021 -O x86-intrinsics.rs`, then the same with `-Zcodegen-backend=<backend>`.
 #![allow(clippy::all)]
@@ -113,28 +114,7 @@ macro_rules! against_insn {
 // either sign; Rust's `f64::min` doesn't, so a lowering through it or Cranelift's `fmin` fails here.
 #[target_feature(enable = "avx2,f16c,avx")]
 unsafe fn min_max_against_insn(next: &mut dyn FnMut() -> u64) {
-    let special64: [u64; 16] = [
-        0x7ff8_0000_0000_0001, // NaN with a payload
-        0xfff8_0000_0000_0002, // -NaN
-        0x7ff0_0000_0000_0003, // signaling NaN
-        0xfff4_0000_0000_0004, // -signaling NaN
-        0x0000_0000_0000_0000, // +0
-        0x8000_0000_0000_0000, // -0
-        0x3ff0_0000_0000_0000, // 1
-        0xbff0_0000_0000_0000, // -1
-        0x7ff0_0000_0000_0000, // inf
-        0xfff0_0000_0000_0000, // -inf
-        0x0000_0000_0000_0001, // smallest subnormal
-        0x800f_ffff_ffff_ffff, // -largest subnormal
-        0x0010_0000_0000_0000, // smallest normal
-        0x8000_0000_0000_0001, // -smallest subnormal
-        0x7fef_ffff_ffff_ffff, // MAX
-        0xffef_ffff_ffff_ffff, // MIN
-    ];
-    let special32: [u32; 16] = [
-        0x7fc0_0001, 0xffc0_0002, 0x7f80_0003, 0xffa0_0004, 0x0000_0000, 0x8000_0000, 0x3f80_0000, 0xbf80_0000,
-        0x7f80_0000, 0xff80_0000, 0x0000_0001, 0x807f_ffff, 0x0080_0000, 0x8000_0001, 0x7f7f_ffff, 0xff7f_ffff,
-    ];
+    let (special64, special32) = (SPECIAL_F64, SPECIAL_F32);
     // Each pair of specials, then random bits, then random bits against specials, four f64 or eight f32 lanes a step.
     let mut pairs64: Vec<(u64, u64)> = special64.iter().flat_map(|&x| special64.iter().map(move |&y| (x, y))).collect();
     let mut pairs32: Vec<(u32, u32)> = special32.iter().flat_map(|&x| special32.iter().map(move |&y| (x, y))).collect();
@@ -183,6 +163,215 @@ unsafe fn min_max_against_insn(next: &mut dyn FnMut() -> u64) {
         steps += 1;
     }
     println!("min and max match the instruction: {} f64 and {} f32 pairs in {steps} steps", pairs64.len(), pairs32.len());
+}
+
+// Lanes of `$uint`'s bits, as bytes: every pair of 16 special values, then 4096 pairs of random bits and of random
+// bits against a special value. Gives `a`'s bytes, `b`'s, and how many of each
+// are the special pairs'.
+macro_rules! lane_pairs {
+    ($uint:ty, $special:expr, $next:expr) => {{
+        let special: [$uint; 16] = $special;
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for x in special {
+            for y in special {
+                a.extend(x.to_le_bytes());
+                b.extend(y.to_le_bytes());
+            }
+        }
+        let specials = a.len();
+        for i in 0..4096 {
+            let (r, s) = ($next(), $next());
+            let x = special[(s % 16) as usize];
+            let (x, y) = [(r as $uint, (s >> 8) as $uint), (x, r as $uint), (r as $uint, x)][i % 3];
+            a.extend(x.to_le_bytes());
+            b.extend(y.to_le_bytes());
+        }
+        (a, b, specials)
+    }};
+}
+
+// Each intrinsic of one family against its instruction, `$insn dst{k1}, a, b` with `src` in dst, for every
+// `size_of::<$ty>()` bytes of `$pairs`. The unmasked forms are the instruction with every mask bit set, the `maskz` ones
+// with 0 in dst. The masks are random but for the first two, which are all ones and all zeros. The scalar forms
+// read mask bit 0 alone. Operands go through memory, as in `against_insn`.
+macro_rules! masked_family {
+    (
+        $pairs:expr, $next:expr, $ty:ty, $mask:ty, $kmov:literal, $w:literal, $insn:literal,
+        plain: [$($plain:ident)?], mask: $masked:ident, maskz: $maskz:ident,
+        round: [$($round:ident $mask_round:ident $maskz_round:ident)?]
+    ) => {{
+        let size = std::mem::size_of::<$ty>();
+        let (all_a, all_b, specials) = $pairs;
+        for (i, (a, b)) in all_a.chunks_exact(size).zip(all_b.chunks_exact(size)).enumerate() {
+            let src: [u64; 8] = std::array::from_fn(|_| $next());
+            let src: $ty = std::ptr::read_unaligned(src.as_ptr().cast());
+            let zero: $ty = std::mem::zeroed();
+            let a: $ty = std::ptr::read_unaligned(a.as_ptr().cast());
+            let b: $ty = std::ptr::read_unaligned(b.as_ptr().cast());
+            let k: $mask = [<$mask>::MAX, 0, $next() as $mask][i.min(2)];
+            let insn = |src: &$ty, k: $mask| {
+                let mut out = [0u8; 64];
+                std::arch::asm!(
+                    concat!("vmovups ", $w, "0, [{src}]\nvmovups ", $w, "1, [{a}]\nvmovups ", $w, "2, [{b}]"),
+                    concat!($kmov, " k1, {k:e}\n", $insn, " ", $w, "0{{k1}}, ", $w, "1, ", $w, "2"),
+                    concat!("vmovups [{o}], ", $w, "0"),
+                    src = in(reg) src,
+                    a = in(reg) &a,
+                    b = in(reg) &b,
+                    k = in(reg) u32::from(k),
+                    o = in(reg) out.as_mut_ptr(),
+                    out("xmm0") _,
+                    out("xmm1") _,
+                    out("xmm2") _,
+                    out("k1") _,
+                    options(nostack),
+                );
+                out
+            };
+            let check = |name: &str, got: $ty, want: [u8; 64]| {
+                let mut o = [0u8; 64];
+                std::ptr::copy_nonoverlapping((&got as *const $ty).cast::<u8>(), o.as_mut_ptr(), size);
+                let hex = |v: &[u8]| v[..size].iter().rev().map(|b| format!("{b:02x}")).collect::<String>();
+                assert!(o == want, "{name}, step {i}, mask {k:#x}: {}, the instruction gives {}", hex(&o), hex(&want));
+                if i * size < *specials {
+                    println!("{name} {}", hex(&o));
+                }
+            };
+            let (unmasked, merged, zeroed) = (insn(&zero, <$mask>::MAX), insn(&src, k), insn(&zero, k));
+            $(check(stringify!($plain), $plain(a, b), unmasked);)?
+            check(stringify!($masked), $masked(src, k, a, b), merged);
+            check(stringify!($maskz), $maskz(k, a, b), zeroed);
+            $(
+                check(stringify!($round), $round::<_MM_FROUND_NO_EXC>(a, b), unmasked);
+                check(stringify!($mask_round), $mask_round::<_MM_FROUND_NO_EXC>(src, k, a, b), merged);
+                check(stringify!($maskz_round), $maskz_round::<_MM_FROUND_NO_EXC>(k, a, b), zeroed);
+            )?
+        }
+    }};
+}
+
+const SPECIAL_F64: [u64; 16] = [
+    0x7ff8_0000_0000_0001, // NaN with a payload
+    0xfff8_0000_0000_0002, // -NaN
+    0x7ff0_0000_0000_0003, // signaling NaN
+    0xfff4_0000_0000_0004, // -signaling NaN
+    0x0000_0000_0000_0000, // +0
+    0x8000_0000_0000_0000, // -0
+    0x3ff0_0000_0000_0000, // 1
+    0xbff0_0000_0000_0000, // -1
+    0x7ff0_0000_0000_0000, // inf
+    0xfff0_0000_0000_0000, // -inf
+    0x0000_0000_0000_0001, // smallest subnormal
+    0x800f_ffff_ffff_ffff, // -largest subnormal
+    0x0010_0000_0000_0000, // smallest normal
+    0x8000_0000_0000_0001, // -smallest subnormal
+    0x7fef_ffff_ffff_ffff, // MAX
+    0xffef_ffff_ffff_ffff, // MIN
+];
+const SPECIAL_F32: [u32; 16] = [
+    0x7fc0_0001, 0xffc0_0002, 0x7f80_0003, 0xffa0_0004, 0x0000_0000, 0x8000_0000, 0x3f80_0000, 0xbf80_0000,
+    0x7f80_0000, 0xff80_0000, 0x0000_0001, 0x807f_ffff, 0x0080_0000, 0x8000_0001, 0x7f7f_ffff, 0xff7f_ffff,
+];
+// The same kinds of value in half precision: quiet and signaling NaNs, zeros, ones, infinities, subnormals, limits.
+const SPECIAL_F16: [u16; 16] = [
+    0x7e01, 0xfe02, 0x7c03, 0xfd04, 0x0000, 0x8000, 0x3c00, 0xbc00, 0x7c00, 0xfc00, 0x0001, 0x83ff, 0x0400, 0x8001, 0x7bff,
+    0xfbff,
+];
+
+#[target_feature(enable = "avx512f")]
+unsafe fn min_max_avx512(next: &mut dyn FnMut() -> u64) {
+    let ps = lane_pairs!(u32, SPECIAL_F32, next);
+    let pd = lane_pairs!(u64, SPECIAL_F64, next);
+    masked_family!(&ps, next, __m512, __mmask16, "kmovw", "zmm", "vminps",
+        plain: [_mm512_min_ps], mask: _mm512_mask_min_ps, maskz: _mm512_maskz_min_ps,
+        round: [_mm512_min_round_ps _mm512_mask_min_round_ps _mm512_maskz_min_round_ps]);
+    masked_family!(&ps, next, __m512, __mmask16, "kmovw", "zmm", "vmaxps",
+        plain: [_mm512_max_ps], mask: _mm512_mask_max_ps, maskz: _mm512_maskz_max_ps,
+        round: [_mm512_max_round_ps _mm512_mask_max_round_ps _mm512_maskz_max_round_ps]);
+    masked_family!(&pd, next, __m512d, __mmask8, "kmovw", "zmm", "vminpd",
+        plain: [_mm512_min_pd], mask: _mm512_mask_min_pd, maskz: _mm512_maskz_min_pd,
+        round: [_mm512_min_round_pd _mm512_mask_min_round_pd _mm512_maskz_min_round_pd]);
+    masked_family!(&pd, next, __m512d, __mmask8, "kmovw", "zmm", "vmaxpd",
+        plain: [_mm512_max_pd], mask: _mm512_mask_max_pd, maskz: _mm512_maskz_max_pd,
+        round: [_mm512_max_round_pd _mm512_mask_max_round_pd _mm512_maskz_max_round_pd]);
+    // The scalar forms take lane 0 of the pairs, so each special pair needs a vector of its own.
+    let (ss, sd) = (spread(&ps, 4, 16), spread(&pd, 8, 16));
+    masked_family!(&ss, next, __m128, __mmask8, "kmovw", "xmm", "vminss",
+        plain: [], mask: _mm_mask_min_ss, maskz: _mm_maskz_min_ss,
+        round: [_mm_min_round_ss _mm_mask_min_round_ss _mm_maskz_min_round_ss]);
+    masked_family!(&ss, next, __m128, __mmask8, "kmovw", "xmm", "vmaxss",
+        plain: [], mask: _mm_mask_max_ss, maskz: _mm_maskz_max_ss,
+        round: [_mm_max_round_ss _mm_mask_max_round_ss _mm_maskz_max_round_ss]);
+    masked_family!(&sd, next, __m128d, __mmask8, "kmovw", "xmm", "vminsd",
+        plain: [], mask: _mm_mask_min_sd, maskz: _mm_maskz_min_sd,
+        round: [_mm_min_round_sd _mm_mask_min_round_sd _mm_maskz_min_round_sd]);
+    masked_family!(&sd, next, __m128d, __mmask8, "kmovw", "xmm", "vmaxsd",
+        plain: [], mask: _mm_mask_max_sd, maskz: _mm_maskz_max_sd,
+        round: [_mm_max_round_sd _mm_mask_max_round_sd _mm_maskz_max_round_sd]);
+    println!("AVX-512 min and max match the instruction");
+}
+
+#[target_feature(enable = "avx512fp16,avx512bw,avx512vl")]
+unsafe fn min_max_fp16(next: &mut dyn FnMut() -> u64) {
+    let ph = lane_pairs!(u16, SPECIAL_F16, next);
+    masked_family!(&ph, next, __m128h, __mmask8, "kmovd", "xmm", "vminph",
+        plain: [_mm_min_ph], mask: _mm_mask_min_ph, maskz: _mm_maskz_min_ph, round: []);
+    masked_family!(&ph, next, __m128h, __mmask8, "kmovd", "xmm", "vmaxph",
+        plain: [_mm_max_ph], mask: _mm_mask_max_ph, maskz: _mm_maskz_max_ph, round: []);
+    masked_family!(&ph, next, __m256h, __mmask16, "kmovd", "ymm", "vminph",
+        plain: [_mm256_min_ph], mask: _mm256_mask_min_ph, maskz: _mm256_maskz_min_ph, round: []);
+    masked_family!(&ph, next, __m256h, __mmask16, "kmovd", "ymm", "vmaxph",
+        plain: [_mm256_max_ph], mask: _mm256_mask_max_ph, maskz: _mm256_maskz_max_ph, round: []);
+    masked_family!(&ph, next, __m512h, __mmask32, "kmovd", "zmm", "vminph",
+        plain: [_mm512_min_ph], mask: _mm512_mask_min_ph, maskz: _mm512_maskz_min_ph,
+        round: [_mm512_min_round_ph _mm512_mask_min_round_ph _mm512_maskz_min_round_ph]);
+    masked_family!(&ph, next, __m512h, __mmask32, "kmovd", "zmm", "vmaxph",
+        plain: [_mm512_max_ph], mask: _mm512_mask_max_ph, maskz: _mm512_maskz_max_ph,
+        round: [_mm512_max_round_ph _mm512_mask_max_round_ph _mm512_maskz_max_round_ph]);
+    let sh = spread(&ph, 2, 16);
+    masked_family!(&sh, next, __m128h, __mmask8, "kmovd", "xmm", "vminsh",
+        plain: [_mm_min_sh], mask: _mm_mask_min_sh, maskz: _mm_maskz_min_sh,
+        round: [_mm_min_round_sh _mm_mask_min_round_sh _mm_maskz_min_round_sh]);
+    masked_family!(&sh, next, __m128h, __mmask8, "kmovd", "xmm", "vmaxsh",
+        plain: [_mm_max_sh], mask: _mm_mask_max_sh, maskz: _mm_maskz_max_sh,
+        round: [_mm_max_round_sh _mm_mask_max_round_sh _mm_maskz_max_round_sh]);
+    println!("FP16 min and max match the instruction");
+}
+
+// One vector of `size` bytes for each lane of `lane` bytes: that lane first, then the ones after it, cyclically.
+fn spread((a, b, specials): &(Vec<u8>, Vec<u8>, usize), lane: usize, size: usize) -> (Vec<u8>, Vec<u8>, usize) {
+    let each = |v: &[u8]| -> Vec<u8> {
+        (0..v.len()).step_by(lane).flat_map(|at| v[at..].iter().chain(v).copied().take(size).collect::<Vec<u8>>()).collect()
+    };
+    (each(a), each(b), specials / lane * size)
+}
+
+// `_mm_minpos_epu16` against the instruction: random lanes, lanes of few values (the first of equal ones wins), the
+// smallest in each place, and values on both sides of the sign bit.
+#[target_feature(enable = "sse4.1")]
+unsafe fn minpos_against_insn(next: &mut dyn FnMut() -> u64) {
+    for round in 0..512 {
+        let mut v: [u16; 8] = std::array::from_fn(|_| next() as u16);
+        match round % 4 {
+            0 => v = v.map(|x| x & 1),
+            1 => v = v.map(|x| 0xffff - (x & 1)),
+            2 => v = std::array::from_fn(|i| if i == round / 4 % 8 { 0x7fff } else { 0x8000 | v[i] }),
+            _ => {}
+        }
+        if round < 2 {
+            v = [[0; 8], [0xffff; 8]][round];
+        }
+        let v = std::hint::black_box(v);
+        let mut want = [0u16; 8];
+        std::arch::asm!(
+            "movups xmm0, [{v}]", "phminposuw xmm0, xmm0", "movups [{o}], xmm0",
+            v = in(reg) &v, o = in(reg) &mut want, out("xmm0") _, options(nostack),
+        );
+        let mut got = [0u16; 8];
+        _mm_storeu_si128(got.as_mut_ptr().cast(), _mm_minpos_epu16(_mm_loadu_si128(v.as_ptr().cast())));
+        assert_eq!(got, want, "_mm_minpos_epu16({v:x?}), against the instruction");
+        println!("minpos {got:x?}");
+    }
 }
 
 // `__rdtscp` against the instruction: the counter between two `rdtscp`s run through `asm!` (each waits for every
@@ -290,6 +479,17 @@ unsafe fn run() {
         x
     };
     min_max_against_insn(&mut next);
+    minpos_against_insn(&mut next);
+    if is_x86_feature_detected!("avx512f") {
+        min_max_avx512(&mut next);
+    } else {
+        eprintln!("not checked: the AVX-512 min and max (this CPU has no AVX-512)");
+    }
+    if is_x86_feature_detected!("avx512fp16") && is_x86_feature_detected!("avx512vl") {
+        min_max_fp16(&mut next);
+    } else {
+        eprintln!("not checked: the FP16 min and max (this CPU has no AVX512-FP16)");
+    }
     clmul_lanes(&mut next);
     let counts: [i64; 9] = [0, 1, 3, 7, 15, 16, 31, 32, 63];
     let big: [i64; 4] = [64, 65, 1 << 40, -1];

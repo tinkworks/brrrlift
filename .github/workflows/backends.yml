@@ -92,9 +92,9 @@ jobs:
         env:
           BRRRLIFT_TOOLCHAIN: ${{ matrix.toolchain }}
         run: cargo test --locked --test cli -- --ignored --exact unix::the_two_back_ends_fit_together_in_one_program
-      # Every lane of each intrinsic patches/0002 and 0007 add or change is bit-identical on the backend and on LLVM, `min`
-      # and `max` with NaN and +-0 included, and every `min` and `max` form and `__rdtscp` agree with the instruction run
-      # through `asm!`; `rcp` and `rsqrt` are held to their error bound on normal inputs instead (x86_64 hosts only).
+      # Every lane of each intrinsic patches/0002, 0007 and 0011 add or change is bit-identical on the backend and on LLVM, `min`
+      # and `max` with NaN and +-0 included, and every `min` and `max` form, `_mm_minpos_epu16` and `__rdtscp` agree with the instruction run
+      # through `asm!` (the AVX-512 and FP16 forms where the runner's CPU has them); `rcp` and `rsqrt` are held to their error bound on normal inputs instead (x86_64 hosts only).
       - name: x86 intrinsics match LLVM
         if: runner.arch == 'X64'
         run: |
