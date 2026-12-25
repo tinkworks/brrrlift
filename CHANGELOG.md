@@ -58,7 +58,7 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
   build made with this version. In `global_asm!` and naked functions, a `sym` naming a function that isn't exported from
   its codegen unit now fails at link time, where it was a compile error.
 - `asm!` with a `label` block (asm goto) compiles on the backend
-  ([#38](https://github.com/tinkworks/brrrlift/issues/38)). It needs a build that has patch 0009, or one built with this
+  ([#38](https://github.com/tinkworks/brrrlift/issues/38)). It needs build `-18` or later, or one built with this
   version.
 
 ## [0.1.0] - 2026-12-21

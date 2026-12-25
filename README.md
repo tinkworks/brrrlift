@@ -337,9 +337,9 @@ releases need. Releases that exist now were published before the setting, so the
     only) and `const` operands, at opt-level 0 and 3, and so do `global_asm!` and naked functions, on all three hosts
     (`patches/checks/asm.sh`).
   - `label` blocks of `asm!` (asm goto) compile with patch 0009
-    ([#38](https://github.com/tinkworks/brrrlift/issues/38)); in a build without it they are a compile error. The
-    backend calls each `asm!` as a function, so a jump to a label is a return and a branch in the caller. So far run on
-    x86_64 Linux, and as aarch64 Linux programs under qemu (2026-12-25), not on macOS.
+    ([#38](https://github.com/tinkworks/brrrlift/issues/38)), and give LLVM's results on all three hosts; in builds up
+    to `-17` of 1.99.1 and 1.100.1 they are a compile error. The backend calls each `asm!` as a function, so a jump to
+    a label is a return and a branch in the caller.
   - `sym` operands of `asm!`, naming a function or a static, are upstream's `inline_asm_sym` feature, which brrrlift turns
     on ([#37](https://github.com/tinkworks/brrrlift/issues/37)), and give LLVM's results on all three hosts; in builds up
     to `-16` of 1.99.1 and 1.100.1 they are a compile error. The address a function's `sym` gives is that of a wrapper
