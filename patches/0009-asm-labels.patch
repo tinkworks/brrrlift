@@ -1,0 +1,260 @@
+diff --git a/compiler/rustc_codegen_cranelift/src/base.rs b/compiler/rustc_codegen_cranelift/src/base.rs
+--- a/compiler/rustc_codegen_cranelift/src/base.rs
++++ b/compiler/rustc_codegen_cranelift/src/base.rs
+@@ -566,16 +566,4 @@ fn codegen_fn_body(fx: &mut FunctionCx<'_, '_, '_>, start_block: Block) {
+                 }
+ 
+-                let have_labels = if options.contains(InlineAsmOptions::NORETURN) {
+-                    !targets.is_empty()
+-                } else {
+-                    targets.len() > 1
+-                };
+-                if have_labels {
+-                    fx.tcx.dcx().span_fatal(
+-                        source_info.span,
+-                        "cranelift doesn't support labels in inline assembly.",
+-                    );
+-                }
+-
+                 crate::inline_asm::codegen_inline_asm_terminator(
+                     fx,
+@@ -584,5 +572,5 @@ fn codegen_fn_body(fx: &mut FunctionCx<'_, '_, '_>, start_block: Block) {
+                     operands,
+                     *options,
+-                    targets.first().copied(),
++                    targets,
+                 );
+             }
+diff --git a/compiler/rustc_codegen_cranelift/src/inline_asm.rs b/compiler/rustc_codegen_cranelift/src/inline_asm.rs
+--- a/compiler/rustc_codegen_cranelift/src/inline_asm.rs
++++ b/compiler/rustc_codegen_cranelift/src/inline_asm.rs
+@@ -38,4 +38,9 @@ pub(crate) enum CInlineAsmOperand<'tcx> {
+         symbol: String,
+     },
++    /// A `label` block. The assembly jumps to a landing pad in the wrapper function, which returns
++    /// `target_index` for the caller to switch on.
++    Label {
++        target_index: usize,
++    },
+ }
+ 
+@@ -46,6 +51,11 @@ pub(crate) fn codegen_inline_asm_terminator<'tcx>(
+     operands: &[InlineAsmOperand<'tcx>],
+     options: InlineAsmOptions,
+-    destination: Option<mir::BasicBlock>,
++    targets: &[mir::BasicBlock],
+ ) {
++    // Without `noreturn` the first target is where the assembly falls through to. All others are
++    // `label` blocks.
++    let destination =
++        if options.contains(InlineAsmOptions::NORETURN) { None } else { targets.first().copied() };
++
+     // Used by panic_abort on Windows, but uses a syntax which only happens to work with
+     // asm!() by accident and breaks with the GNU assembler as well as global_asm!() for
+@@ -216,11 +226,21 @@ pub(crate) fn codegen_inline_asm_terminator<'tcx>(
+                 CInlineAsmOperand::Symbol { symbol: fx.tcx.symbol_name(instance).name.to_owned() }
+             }
+-            InlineAsmOperand::Label { .. } => {
+-                span_bug!(span, "asm! label operands are not yet supported");
+-            }
++            InlineAsmOperand::Label { target_index } => CInlineAsmOperand::Label { target_index },
+         })
+         .collect::<Vec<_>>();
+ 
+-    codegen_inline_asm_inner(fx, template, &operands, options);
++    let taken_target = codegen_inline_asm_inner(fx, template, &operands, options);
++
++    if let Some(taken_target) = taken_target {
++        let mut switch = ::cranelift_frontend::Switch::new();
++        for operand in &operands {
++            if let CInlineAsmOperand::Label { target_index } = *operand {
++                switch.set_entry(target_index as u128, fx.get_block(targets[target_index]));
++            }
++        }
++        let fallthrough_block = fx.bcx.create_block();
++        switch.emit(&mut fx.bcx, taken_target, fallthrough_block);
++        fx.bcx.switch_to_block(fallthrough_block);
++    }
+ 
+     match destination {
+@@ -235,4 +255,5 @@ pub(crate) fn codegen_inline_asm_terminator<'tcx>(
+ }
+ 
++/// Returns the index of the target the assembly went to if it has `label` operands.
+ pub(crate) fn codegen_inline_asm_inner<'tcx>(
+     fx: &mut FunctionCx<'_, '_, 'tcx>,
+@@ -240,5 +261,5 @@ pub(crate) fn codegen_inline_asm_inner<'tcx>(
+     operands: &[CInlineAsmOperand<'tcx>],
+     options: InlineAsmOptions,
+-) {
++) -> Option<Value> {
+     // FIXME add .eh_frame unwind info directives
+ 
+@@ -288,9 +309,12 @@ pub(crate) fn codegen_inline_asm_inner<'tcx>(
+                 }
+             }
+-            CInlineAsmOperand::Const { value: _ } | CInlineAsmOperand::Symbol { symbol: _ } => {}
++            CInlineAsmOperand::Const { value: _ }
++            | CInlineAsmOperand::Symbol { symbol: _ }
++            | CInlineAsmOperand::Label { target_index: _ } => {}
+         }
+     }
+ 
+-    call_inline_asm(fx, &asm_name, asm_gen.stack_slot_size, inputs, outputs);
++    let has_labels = asm_gen.has_labels();
++    call_inline_asm(fx, &asm_name, asm_gen.stack_slot_size, inputs, outputs, has_labels)
+ }
+ 
+@@ -310,4 +334,19 @@ struct InlineAssemblyGenerator<'a, 'tcx> {
+ 
+ impl<'tcx> InlineAssemblyGenerator<'_, 'tcx> {
++    fn has_labels(&self) -> bool {
++        self.operands.iter().any(|operand| matches!(operand, CInlineAsmOperand::Label { .. }))
++    }
++
++    /// Whether control can come back from the assembly to the caller of the wrapper function.
++    fn can_return(&self) -> bool {
++        !self.options.contains(InlineAsmOptions::NORETURN) || self.has_labels()
++    }
++
++    /// The name of the landing pad for a `label` operand, local to the object file.
++    fn landing_pad_name(asm_name: &str, target_index: usize, binary_format: BinaryFormat) -> String {
++        let prefix = if binary_format == BinaryFormat::Macho { "L" } else { ".L" };
++        format!("{prefix}{asm_name}_label{target_index}")
++    }
++
+     fn allocate_registers(&mut self) {
+         let sess = self.tcx.sess;
+@@ -562,5 +601,5 @@ fn generate_asm_wrapper(&self, asm_name: &str) -> String {
+ 
+         // Save clobbered registers
+-        if !self.options.contains(InlineAsmOptions::NORETURN) {
++        if self.can_return() {
+             for (reg, slot) in self
+                 .registers
+@@ -648,4 +687,11 @@ fn generate_asm_wrapper(&self, asm_name: &str) -> String {
+                             generated_asm.push_str(symbol);
+                         }
++                        CInlineAsmOperand::Label { target_index } => {
++                            generated_asm.push_str(&Self::landing_pad_name(
++                                asm_name,
++                                target_index,
++                                binary_format,
++                            ));
++                        }
+                     }
+                 }
+@@ -668,29 +714,20 @@ fn generate_asm_wrapper(&self, asm_name: &str) -> String {
+ 
+         if !self.options.contains(InlineAsmOptions::NORETURN) {
+-            // Read output registers
+-            for (reg, slot) in self
+-                .registers
+-                .iter()
+-                .zip(self.stack_slots_output.iter().copied())
+-                .filter_map(|(r, s)| r.zip(s))
+-            {
+-                Self::save_register(&mut generated_asm, self.arch, reg, slot);
+-            }
+-
+-            // Restore clobbered registers
+-            for (reg, slot) in self
+-                .registers
+-                .iter()
+-                .zip(self.stack_slots_clobber.iter().copied())
+-                .filter_map(|(r, s)| r.zip(s))
+-            {
+-                Self::restore_register(&mut generated_asm, self.arch, reg, slot);
+-            }
+-
+-            Self::epilogue(&mut generated_asm, self.arch);
++            // Falling through is the first target
++            let taken_target = if self.has_labels() { Some(0) } else { None };
++            self.return_to_caller(&mut generated_asm, taken_target);
+         } else {
+             Self::epilogue_noreturn(&mut generated_asm, self.arch);
+         }
+ 
++        // The landing pads of the `label` operands
++        for operand in self.operands {
++            if let CInlineAsmOperand::Label { target_index } = *operand {
++                let name = Self::landing_pad_name(asm_name, target_index, binary_format);
++                writeln!(generated_asm, "{name}:").unwrap();
++                self.return_to_caller(&mut generated_asm, Some(target_index));
++            }
++        }
++
+         if is_x86 {
+             generated_asm.push_str(".att_syntax\n");
+@@ -714,4 +751,41 @@ fn generate_asm_wrapper(&self, asm_name: &str) -> String {
+     }
+ 
++    /// Stores the outputs, restores what the assembly clobbered and returns from the wrapper
++    /// function, with the index of the target to continue at if the assembly has `label` operands.
++    fn return_to_caller(&self, generated_asm: &mut String, taken_target: Option<usize>) {
++        // Read output registers
++        for (reg, slot) in self
++            .registers
++            .iter()
++            .zip(self.stack_slots_output.iter().copied())
++            .filter_map(|(r, s)| r.zip(s))
++        {
++            Self::save_register(generated_asm, self.arch, reg, slot);
++        }
++
++        // Restore clobbered registers
++        for (reg, slot) in self
++            .registers
++            .iter()
++            .zip(self.stack_slots_clobber.iter().copied())
++            .filter_map(|(r, s)| r.zip(s))
++        {
++            Self::restore_register(generated_asm, self.arch, reg, slot);
++        }
++
++        // The return register is clobbered by any call, so it isn't one of those restored above.
++        if let Some(taken_target) = taken_target {
++            match self.arch {
++                InlineAsmArch::X86_64 => writeln!(generated_asm, "    mov eax, {taken_target}"),
++                InlineAsmArch::AArch64 => writeln!(generated_asm, "    mov w0, #{taken_target}"),
++                InlineAsmArch::RiscV64 => writeln!(generated_asm, "    li a0, {taken_target}"),
++                _ => unimplemented!("return_to_caller for {:?}", self.arch),
++            }
++            .unwrap();
++        }
++
++        Self::epilogue(generated_asm, self.arch);
++    }
++
+     fn prologue(generated_asm: &mut String, arch: InlineAsmArch) {
+         match arch {
+@@ -884,5 +958,6 @@ fn call_inline_asm<'tcx>(
+     inputs: Vec<(Size, Value)>,
+     outputs: Vec<(Size, CPlace<'tcx>)>,
+-) {
++    has_labels: bool,
++) -> Option<Value> {
+     let stack_slot =
+         fx.create_stack_slot(u32::try_from(slot_size.bytes().next_multiple_of(16)).unwrap(), 16);
+@@ -896,5 +971,5 @@ fn call_inline_asm<'tcx>(
+                 call_conv: CallConv::SystemV,
+                 params: vec![AbiParam::new(fx.pointer_type)],
+-                returns: vec![],
++                returns: if has_labels { vec![AbiParam::new(types::I32)] } else { vec![] },
+             },
+         )
+@@ -915,5 +990,6 @@ fn call_inline_asm<'tcx>(
+     let stack_slot_addr = stack_slot.get_addr(fx);
+     // FIXME use try_call once unwinding inline assembly is supported
+-    fx.bcx.ins().call(inline_asm_func, &[stack_slot_addr]);
++    let call = fx.bcx.ins().call(inline_asm_func, &[stack_slot_addr]);
++    let taken_target = fx.bcx.inst_results(call).first().copied();
+ 
+     for (offset, place) in outputs {
+@@ -931,4 +1007,6 @@ fn call_inline_asm<'tcx>(
+         place.write_cvalue(fx, CValue::by_val(value, place.layout()));
+     }
++
++    taken_target
+ }
+ 
