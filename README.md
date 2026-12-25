@@ -39,7 +39,8 @@ scripts/measure.sh https://github.com/auto-mobile-oss/simee 5a0a56b9c992
 | One-line change in `sim-core`, `cargo build` | 18.4 s | 18.5 s | +2.1% (-4.1 to +10.4) | NO REAL DIFFERENCE |
 | `cargo check --all-targets` after the build | 79.6 s | 80.3 s | +0.5% (-3.2 to +14.9) | NO REAL DIFFERENCE |
 
-Every run is a report in [`docs/build-steps-runs`](docs/build-steps-runs). An earlier table here, 3 runs by hand on another
+Every run is a report in [`docs/build-steps-runs`](docs/build-steps-runs). With the optimized packages on
+LLVM little of this is left: [`docs/ci-jobs.md`](docs/ci-jobs.md). An earlier table here, 3 runs by hand on another
 VM on 2026-12-19 ([mek#359](https://github.com/tinkworks/mek/issues/359)), had the first two steps at -26.5% and -26.8%,
 and called both rebuilds "within noise".
 
