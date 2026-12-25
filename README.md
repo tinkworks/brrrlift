@@ -284,11 +284,12 @@ releases need. Releases that exist now were published before the setting, so the
 - `scripts/check-panics.sh` compares a program that catches panics in some 30 ways with LLVM's, builds a
   `no_std` crate with `panic = "abort"` as a program, a staticlib in a C program and a library in a std program, and runs
   for each backend before it is published. A panic can't start in or cross inline assembly (upstream's limit).
-- brrrlift carries eight patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
+- brrrlift carries nine patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
   form Apple's linker takes (0004); it also makes objects built with `panic = "abort"`, there and on Linux, name
   `rust_eh_personality` only where LLVM's do.
-  Four, a call's line in a backtrace (0003), debug info on macOS (0005), debug info types (0006) and arguments and
-  local variables (0008), are under "Inline asm, backtraces and debuggers" below. Three are for x86: the 256- and
+  Five, a call's line in a backtrace (0003), debug info on macOS (0005), debug info types (0006), arguments and
+  local variables (0008) and `asm!`'s `label` blocks (0009), are under "Inline asm, backtraces and debuggers" below.
+  Three are for x86: the 256- and
   512-bit `pclmulqdq` intrinsics,
   without which crc32fast (png, zip) aborted on a host with VPCLMULQDQ, and 24 more x86 intrinsics (the shifts by a
   count in a register, `rcp`, `rsqrt` and the 256-bit `min`, `max`, `cvt.ps2dq` and `vcvtps2ph`), without which
@@ -323,8 +324,11 @@ releases need. Releases that exist now were published before the setting, so the
   - `asm!` gives LLVM's results with inputs, outputs, `inout` and `lateout`, fixed and scratch registers,
     `clobber_abi("C")`, `options(pure, nomem, nostack, preserves_flags, readonly, att_syntax)` (`att_syntax` on x86_64
     only) and `const` operands, at opt-level 0 and 3, and so do `global_asm!` and naked functions, on all three hosts
-    (`patches/checks/asm.sh`). `label` blocks don't compile (asm goto,
-    [#38](https://github.com/tinkworks/brrrlift/issues/38)).
+    (`patches/checks/asm.sh`).
+  - `label` blocks of `asm!` (asm goto) compile with patch 0009
+    ([#38](https://github.com/tinkworks/brrrlift/issues/38)); in a build without it they are a compile error. The
+    backend calls each `asm!` as a function, so a jump to a label is a return and a branch in the caller. So far run on
+    x86_64 Linux, and as aarch64 Linux programs under qemu (2026-12-25), not on macOS.
   - `sym` operands of `asm!`, naming a function or a static, are upstream's `inline_asm_sym` feature, which brrrlift turns
     on ([#37](https://github.com/tinkworks/brrrlift/issues/37)); in a build without it they are a compile error. So far
     run on x86_64 Linux only. In `global_asm!` and `naked_asm!` a `sym` naming a function that isn't exported from its

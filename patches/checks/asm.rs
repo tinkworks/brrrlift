@@ -3,11 +3,13 @@
 // The cases: inputs and outputs (`in`, `out`, `inout`, `inlateout`, `lateout`, fixed registers), a scratch register
 // (`out(reg) _`), `clobber_abi("C")` around asm that zeroes every caller-saved register, `options(pure, nomem,
 // nostack, preserves_flags, readonly, att_syntax)` (aarch64 has no AT&T syntax), a `const` operand, `sym` operands
-// naming a private function, a generic one and a static, `global_asm!` and a naked function. Two more are behind a cfg,
-// because they don't build on the Cranelift backend: `--cfg asm_global_sym` (a `sym` operand of `global_asm!` naming a
-// function only its own codegen unit uses, which the backend doesn't export) and `--cfg asm_label` (a `label` block,
-// asm goto). Backends runs it with asm.sh.
+// naming a private function, a generic one and a static, `label` blocks (asm goto: one and two, with
+// `noreturn`, with callee-saved registers overwritten), `global_asm!` and a naked function. One more is behind a cfg,
+// because it doesn't build on the Cranelift backend: `--cfg asm_global_sym` (a `sym` operand of `global_asm!` naming a
+// function only its own codegen unit uses, which the backend doesn't export). `--cfg asm_label_output` adds a `label`
+// block with an output, which rustc has as an unstable feature only. Backends runs it with asm.sh.
 #![allow(clippy::all)]
+#![cfg_attr(asm_label_output, feature(asm_goto_with_outputs))]
 use std::arch::{asm, global_asm, naked_asm};
 
 static mut COUNTER: u64 = 0;
@@ -144,9 +146,53 @@ mod arch {
     }
 
     // asm goto: jumps to the label block when x is zero.
-    #[cfg(asm_label)]
     pub fn is_zero(x: u64) -> bool {
         unsafe { asm!("test {0}, {0}", "jz {1}", in(reg) x, label { return true; }, options(nomem, nostack)) };
+        false
+    }
+
+    // Two label blocks and the way past them, with an output that each of the three reads.
+    #[cfg(asm_label_output)]
+    pub fn label_compare(a: u64, b: u64) -> (i32, u64) {
+        let diff: u64;
+        let mut order = 0;
+        unsafe {
+            asm!(
+                "mov {d}, {a}", "sub {d}, {b}", "jb {less}", "ja {more}",
+                a = in(reg) a, b = in(reg) b, d = out(reg) diff,
+                less = label { order = -1; }, more = label { order = 1; },
+                options(nomem, nostack),
+            );
+        }
+        (order, diff)
+    }
+
+    // `noreturn`: only the label blocks go on.
+    pub fn label_noreturn(x: u64) -> u64 {
+        unsafe {
+            asm!(
+                "test {x}, {x}", "jz {zero}", "jmp {other}",
+                x = in(reg) x, zero = label { return 10; }, other = label { return 20; },
+                options(noreturn, nomem, nostack),
+            )
+        }
+    }
+
+    // Overwrites the registers a callee must save, then jumps: the caller's values in them must survive.
+    pub fn label_clobber(x: u64) -> bool {
+        unsafe {
+            asm!(
+                "xor r12d, r12d", "xor r13d, r13d", "xor r14d, r14d", "xor r15d, r15d", "test rdi, rdi", "jnz {l}",
+                in("rdi") x, l = label { return true; },
+                out("r12") _, out("r13") _, out("r14") _, out("r15") _,
+                options(nomem, nostack),
+            )
+        };
+        false
+    }
+
+    pub fn label_att(x: u32) -> bool {
+        unsafe { asm!("testl {0:e}, {0:e}", "jz {1}", in(reg) x, label { return true; }, options(att_syntax, nomem, nostack)) };
         false
     }
 }
@@ -283,9 +329,53 @@ mod arch {
         r
     }
 
-    #[cfg(asm_label)]
     pub fn is_zero(x: u64) -> bool {
         unsafe { asm!("cbz {0}, {1}", in(reg) x, label { return true; }, options(nomem, nostack)) };
+        false
+    }
+
+    #[cfg(asm_label_output)]
+    pub fn label_compare(a: u64, b: u64) -> (i32, u64) {
+        let diff: u64;
+        let mut order = 0;
+        unsafe {
+            asm!(
+                "subs {d}, {a}, {b}", "b.lo {less}", "b.hi {more}",
+                a = in(reg) a, b = in(reg) b, d = out(reg) diff,
+                less = label { order = -1; }, more = label { order = 1; },
+                options(nomem, nostack),
+            );
+        }
+        (order, diff)
+    }
+
+    pub fn label_noreturn(x: u64) -> u64 {
+        unsafe {
+            asm!(
+                "cbz {x}, {zero}", "b {other}",
+                x = in(reg) x, zero = label { return 10; }, other = label { return 20; },
+                options(noreturn, nomem, nostack),
+            )
+        }
+    }
+
+    pub fn label_clobber(x: u64) -> bool {
+        unsafe {
+            asm!(
+                "mov x20, #0", "mov x21, #0", "mov x22, #0", "mov x23, #0", "mov x24, #0",
+                "mov x25, #0", "mov x26, #0", "mov x27, #0", "mov x28, #0", "cbnz x0, {l}",
+                in("x0") x, l = label { return true; },
+                out("x20") _, out("x21") _, out("x22") _, out("x23") _, out("x24") _,
+                out("x25") _, out("x26") _, out("x27") _, out("x28") _,
+                options(nomem, nostack),
+            )
+        };
+        false
+    }
+
+    // aarch64 has no AT&T syntax: the same test on a 32-bit register operand.
+    pub fn label_att(x: u32) -> bool {
+        unsafe { asm!("cbz {0:w}, {1}", in(reg) x, label { return true; }, options(nomem, nostack)) };
         false
     }
 }
@@ -325,9 +415,22 @@ fn main() {
     check("sym-generic-u64", call_sym_generic::<u64>(bb(34)), 42);
     #[cfg(asm_global_sym)]
     check("global-sym", unsafe { brrrlift_asm_global_sym(bb(40)) }, 42);
-    #[cfg(asm_label)]
-    {
-        check("label-taken", is_zero(bb(0)), true);
-        check("label-not-taken", is_zero(bb(1)), false);
-    }
+    check("label-taken", is_zero(bb(0)), true);
+    check("label-not-taken", is_zero(bb(1)), false);
+    #[cfg(asm_label_output)]
+    check("label-output-less", label_compare(bb(40), bb(42)), (-1, 2u64.wrapping_neg()));
+    #[cfg(asm_label_output)]
+    check("label-output-more", label_compare(bb(42), bb(40)), (1, 2));
+    #[cfg(asm_label_output)]
+    check("label-output-past", label_compare(bb(42), bb(42)), (0, 0));
+    check("label-noreturn-first", label_noreturn(bb(0)), 10);
+    check("label-noreturn-second", label_noreturn(bb(1)), 20);
+    check("label-att", (label_att(bb(0)), label_att(bb(1))), (true, false));
+    // As many values live across the asm as above, on the way through the label and past it.
+    let ints: [u64; 12] = std::array::from_fn(|i| bb(i as u64 * 3 + 1));
+    let (i0, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11) =
+        (ints[0], ints[1], ints[2], ints[3], ints[4], ints[5], ints[6], ints[7], ints[8], ints[9], ints[10], ints[11]);
+    let taken = (label_clobber(bb(1)), label_clobber(bb(0)));
+    check("label-clobber", taken, (true, false));
+    check("label-clobber-ints", i0 + i1 + i2 + i3 + i4 + i5 + i6 + i7 + i8 + i9 + i10 + i11, 210);
 }
