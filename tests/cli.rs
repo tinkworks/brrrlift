@@ -1462,12 +1462,18 @@ mod unix {
         let wrapper = b.dir.join("wrapper");
         script(&wrapper, &format!("#!/bin/sh\necho \"$*\" >>{}/wrapped\nexec \"$@\"\n", b.dir.display()));
         let config = format!("[build]\nbuild-dir = \"build-out\"\nrustc-wrapper = \"{}\"\n", wrapper.display());
-        let package = "[package]\nname = \"one\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[lib]\npath = \"lib.rs\"\n[workspace]\n";
+        let package = "[package]\nname = \"one\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[lib]\npath = \"lib.rs\"\n[dependencies]\ntwo = { path = \"two\" }\n[workspace]\n";
         fs::create_dir_all(b.dir.join("repo/.cargo")).unwrap();
+        fs::create_dir_all(b.dir.join("repo/two/src")).unwrap();
         for (file, contents) in [
             (".cargo/config.toml", config.as_str()),
             ("Cargo.toml", package),
-            ("Cargo.lock", "version = 4\n\n[[package]]\nname = \"one\"\nversion = \"0.0.0\"\n"),
+            (
+                "Cargo.lock",
+                "version = 4\n\n[[package]]\nname = \"one\"\nversion = \"0.0.0\"\ndependencies = [\n \"two\",\n]\n\n[[package]]\nname = \"two\"\nversion = \"0.0.0\"\n",
+            ),
+            ("two/Cargo.toml", "[package]\nname = \"two\"\nversion = \"0.0.0\"\nedition = \"2024\"\n"),
+            ("two/src/lib.rs", ""),
         ] {
             fs::write(b.dir.join("repo").join(file), contents).unwrap();
         }
@@ -1479,7 +1485,8 @@ mod unix {
         for run in ["llvm-1", "llvm-2", "clif-1", "clif-2"] {
             let log = b.read(&format!("out/{run}.log"));
             let clean = log.split("== first nextest").next().unwrap();
-            assert!(clean.contains("Compiling one "), "{run}'s clean build found it built: {log}");
+            // `two` isn't edited: `one` is compiled again after each edit wherever its crates are.
+            assert!(clean.contains("Compiling two "), "{run}'s clean build found it built: {log}");
         }
         assert_eq!(b.read("wrapped"), "", "the config's wrapper ran");
     }
