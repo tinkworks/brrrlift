@@ -326,10 +326,11 @@ releases need. Releases that exist now were published before the setting, so the
     (`patches/checks/asm.sh`). `label` blocks don't compile (asm goto,
     [#38](https://github.com/tinkworks/brrrlift/issues/38)).
   - `sym` operands of `asm!`, naming a function or a static, are upstream's `inline_asm_sym` feature, which brrrlift turns
-    on ([#37](https://github.com/tinkworks/brrrlift/issues/37)); in a build without it they are a compile error. So far
-    run on x86_64 Linux only. In `global_asm!` and `naked_asm!` a `sym` naming a function that isn't exported from its
-    codegen unit compiles but doesn't link ("undefined symbol", upstream's limit): `#[no_mangle]` on the function, or
-    LLVM for that crate, is the way round.
+    on ([#37](https://github.com/tinkworks/brrrlift/issues/37)), and give LLVM's results on all three hosts; in builds up
+    to `-16` of 1.99.1 and 1.100.1 they are a compile error. The address a function's `sym` gives is that of a wrapper
+    calling it, where LLVM gives the function's own. In `global_asm!` and `naked_asm!` a `sym` naming a function that
+    isn't exported from its codegen unit compiles but doesn't link ("undefined symbol", upstream's limit):
+    `#[no_mangle]` on the function, or LLVM for that crate, is the way round.
   - On Linux, a panic's backtrace, and a captured one, name LLVM's functions, files, lines and columns, through
     generic functions, closures, a trait object, a `Drop`, a dependency and a chain of calls over several lines, with
     full debuginfo (all four compared) and with line tables only (files, lines and columns)
