@@ -297,6 +297,7 @@ releases need. Releases that exist now were published before the setting, so the
   compares every lane of each with LLVM's, bit for bit, `min` and `max` with NaN and ±0 in both orders; `rcp` and
   `rsqrt` return the exact quotient, not the hardware's approximation, and are only held to its error bound on
   normal inputs (on a subnormal input, and for `rcp` a result too small to be normal, they differ from the hardware).
+  It also holds every lane of the two `pclmulqdq` forms to a carry-less multiply in software, on a CPU that has them.
   The third (0007) adds the rest of `min` and `max`, the 128- and 256-bit `pd` forms and the scalar `ss` and `sd` forms,
   with the same answer for NaN and ±0, and `__rdtscp`. Without it `_mm_min_pd` and `_mm_max_pd` aborted, and with
   them 19 of wide's tests, which use them with SSE2 alone
