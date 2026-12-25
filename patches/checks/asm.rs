@@ -2,22 +2,31 @@
 // its result; each case also asserts the value it must give, so a build where both back ends are wrong fails too.
 // The cases: inputs and outputs (`in`, `out`, `inout`, `inlateout`, `lateout`, fixed registers), a scratch register
 // (`out(reg) _`), `clobber_abi("C")` around asm that zeroes every caller-saved register, `options(pure, nomem,
-// nostack, preserves_flags, readonly, att_syntax)` (aarch64 has no AT&T syntax), a `const` operand, `global_asm!` and
-// a naked function. Two more are behind a cfg, because the Cranelift backend refuses to compile them: `--cfg asm_sym`
-// (a `sym` operand naming a function and a static, which upstream builds only with its `inline_asm_sym` feature) and
-// `--cfg asm_label` (a `label` block, asm goto). Backends runs it with asm.sh.
+// nostack, preserves_flags, readonly, att_syntax)` (aarch64 has no AT&T syntax), a `const` operand, `sym` operands
+// naming a private function, a generic one and a static, `global_asm!` and a naked function. Two more are behind a cfg,
+// because they don't build on the Cranelift backend: `--cfg asm_global_sym` (a `sym` operand of `global_asm!` naming a
+// function only its own codegen unit uses, which the backend doesn't export) and `--cfg asm_label` (a `label` block,
+// asm goto). Backends runs it with asm.sh.
 #![allow(clippy::all)]
 use std::arch::{asm, global_asm, naked_asm};
 
-#[cfg(asm_sym)]
 static mut COUNTER: u64 = 0;
 
-#[cfg(asm_sym)]
 extern "C" fn bump(by: u64) -> u64 {
     unsafe {
         COUNTER += by;
         COUNTER
     }
+}
+
+extern "C" fn plus_size<T>(x: u64) -> u64 {
+    x + std::mem::size_of::<T>() as u64
+}
+
+// Named by nothing but `global_asm!`.
+#[cfg(asm_global_sym)]
+extern "C" fn plus_two(x: u64) -> u64 {
+    x + 2
 }
 
 const SHIFT: u32 = 3;
@@ -30,6 +39,13 @@ mod arch {
     global_asm!(".globl brrrlift_asm_triple", "brrrlift_asm_triple:", "lea rax, [rdi + rdi*2]", "ret");
     extern "C" {
         pub fn brrrlift_asm_triple(x: u64) -> u64;
+    }
+
+    #[cfg(asm_global_sym)]
+    global_asm!(".globl brrrlift_asm_global_sym", "brrrlift_asm_global_sym:", "jmp {f}", f = sym plus_two);
+    #[cfg(asm_global_sym)]
+    extern "C" {
+        pub fn brrrlift_asm_global_sym(x: u64) -> u64;
     }
 
     #[unsafe(naked)]
@@ -107,15 +123,20 @@ mod arch {
     }
 
     // A call from asm through a `sym` operand.
-    #[cfg(asm_sym)]
     pub fn call_sym(by: u64) -> u64 {
         let r: u64;
         unsafe { asm!("call {f}", f = sym bump, in("rdi") by, lateout("rax") r, clobber_abi("C")) };
         r
     }
 
+    // The same, naming a function generic in the caller's own type parameter.
+    pub fn call_sym_generic<T>(x: u64) -> u64 {
+        let r: u64;
+        unsafe { asm!("call {f}", f = sym plus_size::<T>, in("rdi") x, lateout("rax") r, clobber_abi("C")) };
+        r
+    }
+
     // A `sym` operand naming a static, read with `readonly`.
-    #[cfg(asm_sym)]
     pub fn read_static() -> u64 {
         let r: u64;
         unsafe { asm!("mov {r}, qword ptr [rip + {s}]", s = sym COUNTER, r = out(reg) r, options(readonly, nostack, preserves_flags)) };
@@ -142,6 +163,15 @@ mod arch {
     global_asm!(".globl brrrlift_asm_triple", ".p2align 2", "brrrlift_asm_triple:", "add x0, x0, x0, lsl #1", "ret");
     extern "C" {
         pub fn brrrlift_asm_triple(x: u64) -> u64;
+    }
+
+    #[cfg(all(asm_global_sym, target_vendor = "apple"))]
+    global_asm!(".globl _brrrlift_asm_global_sym", ".p2align 2", "_brrrlift_asm_global_sym:", "b {f}", f = sym plus_two);
+    #[cfg(all(asm_global_sym, not(target_vendor = "apple")))]
+    global_asm!(".globl brrrlift_asm_global_sym", ".p2align 2", "brrrlift_asm_global_sym:", "b {f}", f = sym plus_two);
+    #[cfg(asm_global_sym)]
+    extern "C" {
+        pub fn brrrlift_asm_global_sym(x: u64) -> u64;
     }
 
     #[unsafe(naked)]
@@ -228,14 +258,18 @@ mod arch {
         }
     }
 
-    #[cfg(asm_sym)]
     pub fn call_sym(by: u64) -> u64 {
         let r: u64;
         unsafe { asm!("bl {f}", f = sym bump, inlateout("x0") by => r, clobber_abi("C")) };
         r
     }
 
-    #[cfg(asm_sym)]
+    pub fn call_sym_generic<T>(x: u64) -> u64 {
+        let r: u64;
+        unsafe { asm!("bl {f}", f = sym plus_size::<T>, inlateout("x0") x => r, clobber_abi("C")) };
+        r
+    }
+
     pub fn read_static() -> u64 {
         let r: u64;
         #[cfg(target_vendor = "apple")]
@@ -284,12 +318,13 @@ fn main() {
     clobber_c();
     check("clobber_abi-ints", i0 + i1 + i2 + i3 + i4 + i5 + i6 + i7 + i8 + i9 + i10 + i11, 210);
     check("clobber_abi-floats", f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9, 50.0);
-    #[cfg(asm_sym)]
-    {
-        check("sym-fn", call_sym(bb(40)), 40);
-        check("sym-fn-again", call_sym(bb(2)), 42);
-        check("sym-static", read_static(), 42);
-    }
+    check("sym-fn", call_sym(bb(40)), 40);
+    check("sym-fn-again", call_sym(bb(2)), 42);
+    check("sym-static", read_static(), 42);
+    check("sym-generic-u8", call_sym_generic::<u8>(bb(41)), 42);
+    check("sym-generic-u64", call_sym_generic::<u64>(bb(34)), 42);
+    #[cfg(asm_global_sym)]
+    check("global-sym", unsafe { brrrlift_asm_global_sym(bb(40)) }, 42);
     #[cfg(asm_label)]
     {
         check("label-taken", is_zero(bb(0)), true);

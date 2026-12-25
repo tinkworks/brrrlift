@@ -154,7 +154,7 @@ $ readelf -p .comment target/brrrlift/debug/simee | grep cranelift
 
 | Command | |
 | --- | --- |
-| `brrrlift build [--toolchain T] [--out DIR]` | fetches only `compiler/rustc_codegen_cranelift` at the compiler's commit (about 10 MB, a second) into a directory of its own for that commit and these patches, and again when a patch changed, applies `patches/`, adds `rustc-dev` and `llvm-tools`, builds it (with `unwinding` on Linux and Apple silicon), compiles and runs a smoke program (which catches a panic where it unwinds), installs it. `--out` also writes the release asset and its `SHA256SUMS` line |
+| `brrrlift build [--toolchain T] [--out DIR]` | fetches only `compiler/rustc_codegen_cranelift` at the compiler's commit (about 10 MB, a second) into a directory of its own for that commit and these patches, and again when a patch changed, applies `patches/`, adds `rustc-dev` and `llvm-tools`, builds it (with `inline_asm_sym`, and `unwinding` on Linux and Apple silicon), compiles and runs a smoke program (which catches a panic where it unwinds), installs it. `--out` also writes the release asset and its `SHA256SUMS` line |
 | `brrrlift install [--toolchain T] [--tag TAG]` | downloads the newest build for the toolchain from this repository's releases (or `TAG`, such as `rustc-1.100.1-5`), checks the SHA-256, installs it |
 | `brrrlift path [--tag TAG]` | the installed backend for this directory's compiler: the newest build installed, or `TAG` |
 | `brrrlift env [--all-cranelift [--tag TAG]]` | the `NAME=value` environment that makes cargo build as `brrrlift cargo` does, for CI and other tools |
@@ -323,9 +323,13 @@ releases need. Releases that exist now were published before the setting, so the
   - `asm!` gives LLVM's results with inputs, outputs, `inout` and `lateout`, fixed and scratch registers,
     `clobber_abi("C")`, `options(pure, nomem, nostack, preserves_flags, readonly, att_syntax)` (`att_syntax` on x86_64
     only) and `const` operands, at opt-level 0 and 3, and so do `global_asm!` and naked functions, on all three hosts
-    (`patches/checks/asm.sh`). Two forms don't compile: `sym` operands, which upstream has behind a feature brrrlift
-    doesn't turn on yet ([#37](https://github.com/tinkworks/brrrlift/issues/37)), and `label` blocks (asm goto,
+    (`patches/checks/asm.sh`). `label` blocks don't compile (asm goto,
     [#38](https://github.com/tinkworks/brrrlift/issues/38)).
+  - `sym` operands of `asm!`, naming a function or a static, are upstream's `inline_asm_sym` feature, which brrrlift turns
+    on ([#37](https://github.com/tinkworks/brrrlift/issues/37)); in a build without it they are a compile error. So far
+    run on x86_64 Linux only. In `global_asm!` and `naked_asm!` a `sym` naming a function that isn't exported from its
+    codegen unit compiles but doesn't link ("undefined symbol", upstream's limit): `#[no_mangle]` on the function, or
+    LLVM for that crate, is the way round.
   - On Linux, a panic's backtrace, and a captured one, name LLVM's functions, files, lines and columns, through
     generic functions, closures, a trait object, a `Drop`, a dependency and a chain of calls over several lines, with
     full debuginfo (all four compared) and with line tables only (files, lines and columns)

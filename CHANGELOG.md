@@ -54,6 +54,9 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
 - gdb and lldb show arguments and local variables in an unoptimized program with full debuginfo built with the backend
   ([#36](https://github.com/tinkworks/brrrlift/issues/36)): the value, or that there is none. It needs a build that has
   patch 0008, or one built with this version.
+- `asm!` with a `sym` operand compiles on the backend ([#37](https://github.com/tinkworks/brrrlift/issues/37)). It needs a
+  build made with this version. In `global_asm!` and naked functions, a `sym` naming a function that isn't exported from
+  its codegen unit now fails at link time, where it was a compile error.
 
 ## [0.1.0] - 2026-12-21
 
