@@ -244,7 +244,7 @@ one in the middle would hide every later build. The workflow refuses to publish 
 A release is a draft until all its files and its `SHA256SUMS` are uploaded, and only then published, so a run that
 stops half way leaves a draft: downloads can't see it, `brrrlift install` doesn't offer it, and the next run replaces
 that draft. To see what a run would publish, run the workflow with `dry_run`: it builds and tests everything and
-prints the tag and the files, and creates nothing.
+prints the tag and the files, and creates nothing. A dry run never waits for a publishing run or cancels one.
 
 ### Pin a file
 

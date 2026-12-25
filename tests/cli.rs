@@ -1351,6 +1351,14 @@ mod unix {
         }
     }
 
+    /// A concurrency group holds one waiting run, and a newer one cancels it.
+    #[test]
+    fn a_dry_run_never_waits_in_the_publishing_runs_group() {
+        let workflow = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/.github/workflows/backends.yml")).unwrap();
+        let groups: Vec<_> = workflow.lines().filter_map(|l| l.trim_start().strip_prefix("group: ")).collect();
+        assert_eq!(groups, ["${{ inputs.dry_run && format('backends-dry-run-{0}', github.run_id) || 'backends' }}"]);
+    }
+
     /// `scripts/measure.sh` on a repository of one file, with a fake cargo, brrrlift and perf-report first on PATH.
     /// Each cargo call is a line of `calls`: which back end, what `lib.rs` holds beyond its first line, the arguments.
     struct BuildSteps {

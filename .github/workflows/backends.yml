@@ -21,8 +21,10 @@ on:
         type: boolean
         default: false
 
+# Publishing runs share one group: the script numbers a build from the releases it lists, so two never run at once.
+# A group holds one waiting run and a newer one cancels it, so each dry run, which publishes nothing, has its own.
 concurrency:
-  group: backends
+  group: ${{ inputs.dry_run && format('backends-dry-run-{0}', github.run_id) || 'backends' }}
   cancel-in-progress: false
 
 permissions:
