@@ -373,3 +373,7 @@ done
 Each line it prints is one run: build seconds, test seconds, both exit codes, the target directory's size. Compare
 tests by name with the logs it keeps in `measure-out/`. Run it three times at least, as above: the hosted runners'
 speed varies from hour to hour, and a pair says little.
+
+For the build steps alone, `scripts/measure.sh --variants llvm,clif,mixed <repository> <commit>` runs on arm64 as it
+does on x86_64 and has perf-report say which differences are real (`mixed` keeps optimized packages on LLVM). It
+clones the repository and builds its root workspace, so not simee's `desktop/`. Not run on arm64 yet.
