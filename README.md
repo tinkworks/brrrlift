@@ -295,11 +295,11 @@ releases need. Releases that exist now were published before the setting, so the
 - `scripts/check-panics.sh` compares a program that catches panics in some 30 ways with LLVM's, builds a
   `no_std` crate with `panic = "abort"` as a program, a staticlib in a C program and a library in a std program, and runs
   for each backend before it is published. A panic can't start in or cross inline assembly (upstream's limit).
-- brrrlift carries nine patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
+- brrrlift carries ten patches until upstream has them (`patches/`). One is for Apple silicon: the unwind tables in the
   form Apple's linker takes (0004); it also makes objects built with `panic = "abort"`, there and on Linux, name
   `rust_eh_personality` only where LLVM's do.
-  Five, a call's line in a backtrace (0003), debug info on macOS (0005), debug info types (0006), arguments and
-  local variables (0008) and `asm!`'s `label` blocks (0009), are under "Inline asm, backtraces and debuggers" below.
+  Six, a call's line in a backtrace (0003), debug info on macOS (0005), debug info types (0006), arguments and
+  local variables (0008), `asm!`'s `label` blocks (0009) and anonymous data without a symbol name (0010), are under "Inline asm, backtraces and debuggers" below.
   Three are for x86: the 256- and
   512-bit `pclmulqdq` intrinsics,
   without which crc32fast (png, zip) aborted on a host with VPCLMULQDQ, and 24 more x86 intrinsics (the shifts by a
@@ -391,6 +391,9 @@ releases need. Releases that exist now were published before the setting, so the
     build lldb shows a `Some(1 << 100)` as `None`. An enum without fields does if a value needs more than 64 bits.
     With `debug = 1` there are no types and no statics, as on LLVM. Builds before `-11` show every struct and enum as
     raw bytes, and a `&str` or a slice as a bare pointer ([#49](https://github.com/tinkworks/brrrlift/issues/49)).
+  - On Linux, with patch 0010, gdb prints a pointer to a string literal, vtable or other constant without a name as the
+    address alone, as on LLVM. Builds before the patch add a label, `0x5555555bdee8 <.Ldata92>`; the address is right
+    ([#54](https://github.com/tinkworks/brrrlift/issues/54)). The object keeps the symbol, without its name.
 - `opt-level` overrides do less: Cranelift's optimizer is not LLVM's.
 - Windows hosts: the names are there, the build has not been run.
 - Keep shipped artifacts on LLVM.
