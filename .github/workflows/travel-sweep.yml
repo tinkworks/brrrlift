@@ -109,7 +109,8 @@ jobs:
           sweep() {
             local n l items err
             again=0
-            items=$(read_items) || { echo "::warning::the labels could not be read"; return 0; }
+            # Not read is not "all taken": the looks after a dispatch go on.
+            items=$(read_items) || { echo "::warning::the labels could not be read"; again=1; return 0; }
             while read -r n l; do
               [ -n "$n" ] || continue
               # A claim takes the label off first. Gone means a worker has it: adding it again would start a second one.
