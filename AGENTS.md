@@ -86,9 +86,11 @@ cargo fmt --check && cargo lint && cargo t
 ```
 
 CI also runs `cargo deny`, repo-rules (`repo-rules.toml`), lock-rules, `cargo shear`, actionlint, zizmor,
-shellcheck and typos. `ci` is the one check to require. `ci/tools.txt` and `ci/tools.sha256` pin repo-rules and
-lock-rules, released binaries that `scripts/pinned-binary.sh` downloads and checks; they are copied from the
-template, so a bump is made there and copied out, never here.
+shellcheck and typos. On a pull request it also runs nagz on what the change adds. nagz is advisory: it only warns and
+never fails the job, and a warning on a file in `patches/checks` can be one to ignore. `ci` is the one check to require.
+`ci/tools.txt` and `ci/tools.sha256` pin lock-rules, nagz, release-plan and repo-rules, released binaries that
+`scripts/pinned-binary.sh` downloads and checks; they are copied from the template, so a bump is made there and copied
+out, never here.
 
 ## Releasing
 
