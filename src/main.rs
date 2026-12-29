@@ -7,6 +7,7 @@ mod limits;
 mod patches;
 mod plan;
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, Read, Write};
@@ -174,7 +175,7 @@ fn run(cli: Cli) -> Result<(), Fail> {
             {
                 claim_target_dir(&dir, mode.get(), |part, file| fs::hard_link(part, file))?;
                 if mode.get() == plan::Mode::AllCranelift {
-                    tell_of_old_backends(&dir, &vars, &args)?;
+                    limit_backends(&dir, &vars, &args)?;
                 }
             }
             let status = cargo().args(&args).envs(vars).status().map_err(|e| format!("can't run cargo: {e}"))?;
@@ -199,9 +200,13 @@ fn run(cli: Cli) -> Result<(), Fail> {
 /// The file in a target directory that lists the backends `brrrlift cargo` built with there, one SHA-256 a line.
 const BACKENDS_FILE: &str = "brrrlift-backends";
 
+/// How many backends may build in one target directory: `brrrlift cargo` refuses the next, so what they leave has a limit.
+const MOST_BACKENDS: usize = 5;
+
 /// Notes that the backend `id` builds in `dir`, and returns how many have, when it is a new one beside others: cargo
-/// gives each one's crates names of their own, so they pile up. Nothing is removed here: cargo holds no lock while it runs
-/// the tests it built, so an old backend's programs may be in use.
+/// gives each one's crates names of their own, so they pile up. One past `MOST_BACKENDS` is counted, not noted: the caller
+/// refuses it. Nothing is removed here: cargo holds no lock while it runs the tests it built, so an old backend's programs
+/// may be in use.
 fn note_backend(dir: &Path, id: &str) -> std::io::Result<Option<usize>> {
     let mut file = fs::OpenOptions::new().read(true).append(true).create(true).open(dir.join(BACKENDS_FILE))?;
     let mut had = String::new();
@@ -209,22 +214,34 @@ fn note_backend(dir: &Path, id: &str) -> std::io::Result<Option<usize>> {
     if had.lines().any(|line| line == id) {
         return Ok(None);
     }
-    file.write_all(format!("{id}\n").as_bytes())?;
-    let others = had.lines().count();
+    // Two first builds at once may both have noted the same one.
+    let others = had.lines().collect::<BTreeSet<_>>().len();
+    if others < MOST_BACKENDS {
+        file.write_all(format!("{id}\n").as_bytes())?;
+    }
     Ok((others > 0).then_some(others + 1))
 }
 
-/// `note_backend` for the backend in `vars`, saying how to remove the old ones' crates. A list that can't be read or
-/// written is said and stops no build.
-fn tell_of_old_backends(dir: &Path, vars: &[(&'static str, OsString)], args: &[OsString]) -> Result<(), Fail> {
+/// `note_backend` for the backend in `vars`, saying how to remove the old ones' crates, and failing when that many have
+/// built there already. A list that can't be read or written is said and stops no build.
+fn limit_backends(dir: &Path, vars: &[(&'static str, OsString)], args: &[OsString]) -> Result<(), Fail> {
     let backend = vars.iter().find(|(name, _)| *name == "BRRRLIFT_BACKEND").map_or(Path::new(""), |(_, path)| Path::new(path));
     match note_backend(dir, &backend_id(backend)?) {
         Ok(None) => {}
         Ok(Some(n)) => {
             let flag = plan::target_dir_flag(args).map_or_else(String::new, |d| format!(" --target-dir {}", d.display()));
+            if n > MOST_BACKENDS {
+                return Err(format!(
+                    "{} may hold the crates of {MOST_BACKENDS} backends, and this one is new there: no more may pile up. \
+                     `brrrlift cargo --all-cranelift clean{flag}` removes them all, when no build or test runs there; or give this \
+                     build another target directory",
+                    dir.display()
+                )
+                .into());
+            }
             eprintln!(
                 "brrrlift: {} may hold the crates of {n} backends: `brrrlift cargo --all-cranelift clean{flag}` removes them all, \
-                 when no build or test runs there",
+                 when no build or test runs there (at most {MOST_BACKENDS} may build there)",
                 dir.display()
             );
         }

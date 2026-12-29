@@ -787,16 +787,28 @@ mod unix {
             assert!(out.status.success(), "{}", text(&out.stderr));
             assert!(text(&out.stderr).contains(&format!("may hold the crates of {n} backends")), "{}", text(&out.stderr));
         }
+        // They don't pile up without a limit: a sixth is refused, each time, and compiles nothing.
+        s.replace_backend("6");
+        for _ in 0..2 {
+            let out = s.run(&["cargo", "--all-cranelift", "check"]);
+            let err = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{err}");
+            assert!(err.contains("of 5 backends, and this one is new there") && !err.contains("Checking"), "{err}");
+            assert!(err.contains("`brrrlift cargo --all-cranelift clean`"), "{err}");
+        }
+        assert!(s.run(&["cargo", "--all-cranelift", "check", "--quiet", "--target-dir", "other"]).status.success());
         // Every backend's are there still, and nothing is said about one that built here before.
         s.replace_backend("2");
         let out = s.run(&["cargo", "--all-cranelift", "check"]);
         let err = text(&out.stderr);
         assert!(out.status.success() && !err.contains("Checking") && !err.contains("brrrlift:"), "{err}");
-        // What it says to run does remove them, and the count starts again.
+        // What it says to run does remove them, and the count starts again, for the refused one too.
+        s.replace_backend("6");
         assert!(s.run(&["cargo", "--all-cranelift", "clean", "--quiet"]).status.success());
         assert!(!s.ws.join("target/brrrlift").exists());
-        let err = text(&s.run(&["cargo", "--all-cranelift", "check", "--quiet"]).stderr);
-        assert!(!err.contains("may hold"), "{err}");
+        let out = s.run(&["cargo", "--all-cranelift", "check", "--quiet"]);
+        let err = text(&out.stderr);
+        assert!(out.status.success() && !err.contains("may hold"), "{err}");
     }
 
     #[test]

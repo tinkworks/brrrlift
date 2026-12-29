@@ -197,8 +197,9 @@ answers cargo, which is part of every crate's fingerprint; the same bytes instal
 - The old backend's crates stay beside the new ones, so going back to it compiles nothing (not with a beta compiler, nor,
   with cargo 1.99.1, a `cdylib` and what uses it). They pile up: brrrlift removes none, because a test started before may
   still need them. When a new backend builds where others did, `brrrlift cargo` says how many there may be and what
-  removes them: `brrrlift cargo --all-cranelift clean`. Builds with `brrrlift env` go to the same `target/brrrlift` and aren't
-  counted.
+  removes them: `brrrlift cargo --all-cranelift clean`. A target directory takes 5 backends: `brrrlift cargo` refuses to
+  build with a sixth there (exit 1) until it is cleaned, or in another target directory. Builds with `brrrlift env` go to
+  the same `target/brrrlift` and are neither counted nor refused.
 - With a beta compiler and a backend built here again at the same path, every crate is compiled again, but rustc may take
   parts from the old backend's incremental files: remove `target/brrrlift/debug/incremental`, or set `CARGO_INCREMENTAL=0`.
 
