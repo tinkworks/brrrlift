@@ -175,7 +175,7 @@ fn run(cli: Cli) -> Result<(), Fail> {
             {
                 claim_target_dir(&dir, mode.get(), |part, file| fs::hard_link(part, file))?;
                 if mode.get() == plan::Mode::AllCranelift {
-                    limit_backends(&dir, &vars, &args)?;
+                    limit_backends(&dir, &vars, toolchain.as_deref(), &args)?;
                 }
             }
             let status = cargo().args(&args).envs(vars).status().map_err(|e| format!("can't run cargo: {e}"))?;
@@ -224,23 +224,23 @@ fn note_backend(dir: &Path, id: &str) -> std::io::Result<Option<usize>> {
 
 /// `note_backend` for the backend in `vars`, saying how to remove the old ones' crates, and failing when that many have
 /// built there already. A list that can't be read or written is said and stops no build.
-fn limit_backends(dir: &Path, vars: &[(&'static str, OsString)], args: &[OsString]) -> Result<(), Fail> {
+fn limit_backends(dir: &Path, vars: &[(&'static str, OsString)], toolchain: Option<&str>, args: &[OsString]) -> Result<(), Fail> {
     let backend = vars.iter().find(|(name, _)| *name == "BRRRLIFT_BACKEND").map_or(Path::new(""), |(_, path)| Path::new(path));
     match note_backend(dir, &backend_id(backend)?) {
         Ok(None) => {}
         Ok(Some(n)) => {
-            let flag = plan::target_dir_flag(args).map_or_else(String::new, |d| format!(" --target-dir {}", d.display()));
+            let clean = plan::clean_command(toolchain, args);
             if n > MOST_BACKENDS {
                 return Err(format!(
                     "{} may hold the crates of {MOST_BACKENDS} backends, and this one is new there: no more may pile up. \
-                     `brrrlift cargo --all-cranelift clean{flag}` removes them all, when no build or test runs there; or give this \
+                     `{clean}` removes them all, when no build or test runs there; or give this \
                      build another target directory",
                     dir.display()
                 )
                 .into());
             }
             eprintln!(
-                "brrrlift: {} may hold the crates of {n} backends: `brrrlift cargo --all-cranelift clean{flag}` removes them all, \
+                "brrrlift: {} may hold the crates of {n} backends: `{clean}` removes them all, \
                  when no build or test runs there (at most {MOST_BACKENDS} may build there)",
                 dir.display()
             );

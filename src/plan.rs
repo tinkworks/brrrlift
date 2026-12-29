@@ -288,6 +288,22 @@ pub(crate) fn target_dir_flag(args: &[OsString]) -> Option<OsString> {
     cargo_options(args, "--target-dir").into_iter().next().map(|(dir, _)| dir)
 }
 
+/// The command that empties the target directory a `--all-cranelift` build with `toolchain` and `args` used. It finds the
+/// compiler, its backend and the workspace as that build did, so it repeats what named them.
+pub(crate) fn clean_command(toolchain: Option<&str>, args: &[OsString]) -> String {
+    let mut out = String::from("brrrlift cargo");
+    if let Some(t) = toolchain {
+        out += &format!(" --toolchain {t}");
+    }
+    out += " --all-cranelift clean";
+    for name in ["--manifest-path", "--target-dir"] {
+        if let Some((value, _)) = cargo_options(args, name).first() {
+            out += &format!(" {name} {}", value.display());
+        }
+    }
+    out
+}
+
 /// `cargo metadata`'s arguments for the workspace and the config that `args` use.
 pub(crate) fn metadata_args(args: &[OsString]) -> Vec<OsString> {
     let mut out: Vec<OsString> = args.first().filter(|a| a.as_encoded_bytes().starts_with(b"+")).cloned().into_iter().collect();
@@ -619,6 +635,14 @@ mod tests {
         assert_eq!(target_dir_flag(&os(&["build", "--target-dir=a"])), Some("a".into()));
         assert_eq!(target_dir_flag(&os(&["run", "--", "--target-dir", "a"])), None);
         assert_eq!(target_dir_flag(&os(&["build", "--target-dir"])), None, "cargo says what is missing");
+    }
+
+    #[test]
+    fn the_clean_command_names_the_builds_toolchain_workspace_and_directory() {
+        assert_eq!(clean_command(None, &os(&["build"])), "brrrlift cargo --all-cranelift clean");
+        assert_eq!(clean_command(Some("1.99.1"), &os(&["build"])), "brrrlift cargo --toolchain 1.99.1 --all-cranelift clean");
+        let args = os(&["test", "--target-dir=mine", "--manifest-path", "d/Cargo.toml", "--", "--manifest-path", "no"]);
+        assert_eq!(clean_command(None, &args), "brrrlift cargo --all-cranelift clean --manifest-path d/Cargo.toml --target-dir mine");
     }
 
     #[test]

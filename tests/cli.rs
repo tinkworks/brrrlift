@@ -827,6 +827,39 @@ mod unix {
         assert!(out.status.success() && text(&out.stderr).contains("can't note the backend in mine"), "{}", text(&out.stderr));
     }
 
+    /// The command must find the compiler, its backend and the workspace that the build found.
+    #[test]
+    fn the_command_that_removes_old_backends_repeats_the_toolchain_and_the_manifest() {
+        let s = Switch::new(small_workspace("named_command"));
+        fs::create_dir_all(s.dir.join("bin")).unwrap();
+        // `rustup run pinned rustc` is the real rustc, and cargo is told to use the same one.
+        script(&s.dir.join("bin/rustup"), "#!/bin/sh\n[ \"$1 $2\" = 'run pinned' ] || exit 1\nshift 3\nexec \"$RUSTC\" \"$@\"\n");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let sysroot = Command::new(rustc).args(["--print", "sysroot"]).current_dir(&s.ws).output().unwrap();
+        let rustc = Path::new(text(&sysroot.stdout).trim()).join("bin/rustc");
+        let path = std::env::join_paths(
+            std::iter::once(s.dir.join("bin")).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+        )
+        .unwrap();
+        // From outside the workspace.
+        let run = |args: &[&str]| s.command(args).current_dir(&s.dir).env("PATH", &path).env("RUSTC", &rustc).output().unwrap();
+        let check = || run(&["cargo", "--toolchain", "pinned", "--all-cranelift", "check", "--quiet", "--manifest-path", "ws/Cargo.toml"]);
+        let named = "brrrlift cargo --toolchain pinned --all-cranelift clean --manifest-path ws/Cargo.toml";
+        for n in 1..=6 {
+            s.replace_backend(&n.to_string());
+            let out = check();
+            let err = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(i32::from(n == 6)), "{n}: {err}");
+            assert_eq!(err.contains(&format!("`{named}`")), n > 1, "{n}: {err}");
+        }
+        // As it is printed, it works, and the refused build goes on.
+        let out = run(&named.split(' ').skip(1).collect::<Vec<_>>());
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(!s.dir.join("target/brrrlift").exists());
+        let out = check();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+    }
+
     /// The same through `brrrlift env`, whose output is often kept: the file that is there when cargo runs counts.
     #[test]
     fn another_backend_compiles_every_crate_again_with_an_env_printed_before() {
