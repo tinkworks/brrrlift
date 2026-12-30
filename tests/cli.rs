@@ -856,6 +856,40 @@ mod unix {
         assert!(out.status.success(), "{}", text(&out.stderr));
     }
 
+    /// Pasted into a shell, the command cleans the directory that was built in: one with a space and a quote in its name, and
+    /// one whose `CACHEDIR.TAG` is a symlink, which cargo takes for no tag.
+    #[test]
+    fn the_command_that_removes_old_backends_works_in_a_shell() {
+        let s = Switch::new(small_workspace("pasted_command"));
+        let mine = "it's my dir";
+        let bin = Path::new(env!("CARGO_BIN_EXE_brrrlift")).parent().unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+        )
+        .unwrap();
+        for (linked, start) in [(false, "brrrlift cargo "), (true, "CARGO_TARGET_DIR=")] {
+            let check = |backend: &str| {
+                s.replace_backend(backend);
+                let out = s.run(&["cargo", "--all-cranelift", "check", "--quiet", "--target-dir", mine]);
+                assert!(out.status.success(), "{}", text(&out.stderr));
+                text(&out.stderr)
+            };
+            assert!(!check("1").contains("may hold"), "nothing is left from before");
+            if linked {
+                let tag = s.ws.join(mine).join("CACHEDIR.TAG");
+                fs::rename(&tag, s.dir.join("tag")).unwrap();
+                std::os::unix::fs::symlink(s.dir.join("tag"), &tag).unwrap();
+            }
+            let err = check("2");
+            let named = err.split('`').nth(1).unwrap_or_default();
+            assert!(named.starts_with(start), "{err}");
+            let out =
+                clean_command("sh", &["-c", named], &s.ws).env("BRRRLIFT_HOME", s.dir.join("home")).env("PATH", &path).output().unwrap();
+            assert!(out.status.success(), "{named}: {}", text(&out.stderr));
+            assert!(!s.ws.join(mine).exists(), "{named}");
+        }
+    }
+
     /// The command must find the compiler, its backend and the workspace that the build found.
     #[test]
     fn the_command_that_removes_old_backends_repeats_the_toolchain_and_the_manifest() {
