@@ -151,7 +151,7 @@ fn traded(first: u64, second: u64, third: u64) -> u64 {
     let one = passed(second, first);
     let two = first.wrapping_mul(third) ^ 36;
     black_box(passed(third, first));
-    stop(); // first second third one two
+    stop(); // first second third one
     first ^ third ^ two ^ second ^ one
 }
 
