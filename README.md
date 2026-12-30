@@ -378,7 +378,8 @@ releases need. Releases that exist now were published before the setting, so the
   - With patch 0008 both debuggers show a function's arguments and local variables, in their scopes, in a build with full
     debuginfo. A variable has its value or none (gdb: `<optimized out>`, lldb: `<variable not
     available>`): none before it is assigned, after it or a part of it is moved, after it is dropped, and, for a
-    number, pointer or pair kept in registers, once the code no longer needs all of it. LLVM's debug builds keep every
+    number, pointer or pair kept in registers, once the code no longer needs all of it (builds up to `-27` can show
+    another value for a few instructions then). LLVM's debug builds keep every
     variable to the end of the function, so they show more, and also what is in memory before a variable is assigned
     and after it is moved.
     In an optimized build more variables have none: a number or pointer that Cranelift computes in another way or doesn't

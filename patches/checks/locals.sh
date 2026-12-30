@@ -51,7 +51,7 @@ program=locals
 behind=(text items object record items text)
 
 # The functions of optimized.rs, each with a breakpoint: `nexti` goes over a call unless it meets one there.
-functions=(joined chosen overwritten moved nested changed unread swapped)
+functions=(joined chosen overwritten moved nested changed unread traded swapped)
 
 # More rounds than either build needs: the ones after the program's end print nothing locals.py reads.
 gdb_session() { # <stops, steps, addresses or instructions> <program>

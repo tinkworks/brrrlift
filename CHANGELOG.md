@@ -64,6 +64,10 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
   version.
 - gdb and lldb no longer show wrong values for what a coroutine captured at the first instructions of its body when it is
   resumed.
+- gdb and lldb no longer show another value for a variable in a register at an instruction right before a call, a jump or
+  the next statement, where the code has already put something else there
+  ([#100](https://github.com/tinkworks/brrrlift/issues/100)). Builds up to `-27` can, also without optimizations. It needs a
+  later build, or one built with this version.
 - `asm!` with a `sym` operand compiles on the backend ([#37](https://github.com/tinkworks/brrrlift/issues/37)). It needs a
   build made with this version. In `global_asm!` and naked functions, a `sym` naming a function that isn't exported from
   its codegen unit now fails at link time, where it was a compile error.
