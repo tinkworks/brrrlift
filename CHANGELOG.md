@@ -56,8 +56,8 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
   ([#36](https://github.com/tinkworks/brrrlift/issues/36)): the value, or that there is none. It needs a build that has
   patch 0008, or one built with this version.
 - gdb and lldb show the variables that an `async` function, block or other coroutine keeps while it is suspended, also
-  seen from inside its body ([#99](https://github.com/tinkworks/brrrlift/issues/99)). It needs a build made with this
-  version.
+  seen from inside its body ([#99](https://github.com/tinkworks/brrrlift/issues/99)). It needs build `-27` or later, or
+  one built with this version.
 - `asm!` with a `sym` operand compiles on the backend ([#37](https://github.com/tinkworks/brrrlift/issues/37)). It needs a
   build made with this version. In `global_asm!` and naked functions, a `sym` naming a function that isn't exported from
   its codegen unit now fails at link time, where it was a compile error.

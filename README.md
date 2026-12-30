@@ -382,8 +382,8 @@ releases need. Releases that exist now were published before the setting, so the
     variable to the end of the function, so they show more, and also what is in memory before a variable is assigned
     and after it is moved. Without a value yet: all variables in an optimized build, where only names and types are there.
     The variables that an `async` function, block or other coroutine keeps while it is suspended show in its body in
-    each state, and in the code that drops it suspended, up to its last drop. Backends without the fix of
-    [#99](https://github.com/tinkworks/brrrlift/issues/99) have no value for them. A function with scopes nested more
+    each state, and in the code that drops it suspended, up to its last drop. Builds up to `-26` of 1.99.1 and
+    1.100.1 have no value for them ([#99](https://github.com/tinkworks/brrrlift/issues/99)). A function with scopes nested more
     than 2,000 deep (each `let` is one) has no variables. A closure that uses only what is behind a `&str`, slice,
     `&dyn` or `Box` of one captures that: its variable is a `str`, without a length, so gdb prints its address, as on
     LLVM. Builds up to `-25` show no value for it ([#98](https://github.com/tinkworks/brrrlift/issues/98)).
