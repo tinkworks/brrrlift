@@ -17,10 +17,18 @@ FRAME = re.compile(r"^(?:frame )?#\d+:? +(?:0x\w+ (?:in )?)?(?:\S+`)?(.*?)(?: ?\
 # lldb's `(type) name = value` or gdb's `name = value`. More lines of the value follow it.
 VARIABLE = re.compile(r"^(?:(\(.*?\)) )?([a-z_]\w*) = (.*)")
 NO_NAME = re.compile(r"^\(.*?\)  = ")
+# lldb shows one variant of a coroutine whatever state it is in, so also memory that holds nothing yet or no longer. gdb
+# shows the state's, and names no types here.
+COROUTINE = re.compile(r"\{(?:async|coroutine|gen)\w*_env#")
+# What lldb has in the place of a variable it can't read: it doesn't say which.
+UNREADABLE = "error: "
+# What lldb says once about a file's debug info, wherever it reads it first; `llvm-dwarfdump --verify` checks that.
+ABOUT_FILE = re.compile(r"^error: \S+ 0x[0-9a-f]+: ")
 
 
 def read(path):
-    """The stops in a transcript, as `(function, line, {(name, type, which of that name): value})`."""
+    """The stops in a transcript, as `(function, line, {(name, type, which of that name): value})`. The key `None` is
+    there if the debugger couldn't read a variable."""
     stops, place, values = [], None, None
     with open(path, errors="replace") as transcript:
         for line in transcript:
@@ -38,6 +46,10 @@ def read(path):
                 place = None  # The next stop names its own: after the program's end there is none.
             elif line == "==end" or line.startswith("(lldb)") or values is None:
                 values = None
+            elif line.startswith("*** Some of the displayed variables have more members") or ABOUT_FILE.match(line):
+                continue  # The first is said once too, after the first such variables.
+            elif line.startswith(UNREADABLE):
+                values.append([None, None, line])
             elif variable := VARIABLE.match(line):
                 values.append([variable[2], variable[1], variable[3]])
             elif NO_NAME.match(line) or line in ("No locals.", "No arguments."):
@@ -58,15 +70,19 @@ def last_name(function):
 def numbered(values):
     found = {}
     for name, kind, value in values:
-        which = sum(1 for other in found if other[:2] == (name, kind))
+        if name is None:
+            found[None] = value
+            continue
+        which = sum(1 for other in found if other and other[:2] == (name, kind))
         # Addresses differ between the builds.
         found[name, kind, which] = re.sub(r"0x[0-9a-f]{5,}", "0x_", value)
     return found
 
 
 class Comparison:
-    def __init__(self):
-        self.same = self.none = self.alone = 0
+    def __init__(self, stepping):
+        self.stepping = stepping
+        self.same = self.none = self.alone = self.coroutines = self.unreadable = 0
         self.errors = []
 
     def error(self, function, line, text):
@@ -75,15 +91,24 @@ class Comparison:
     def compare(self, function, line, llvm, clif):
         """`llvm` has the values of each stop at this place."""
         for key, value in clif.items():
+            if key is None:
+                self.error(function, line, f"a variable can't be read on the backend: {value}")
+                continue
             name = key[0]
             theirs = [stop[key] for stop in llvm if key in stop]
             if value.startswith(NONE):
                 self.none += 1
             elif value in theirs:
                 self.same += 1
-            elif theirs and all(other.startswith(NONE) for other in theirs):
+            elif not theirs and any(None in stop for stop in llvm):
+                self.unreadable += 1
+            # Stepping in lldb, the backend's may stop at a line once more than LLVM's, where a variable already is in
+            # scope. gdb, which gives no types, has no such stop.
+            elif all(other.startswith(NONE) for other in theirs) and (theirs or (self.stepping and key[1])):
                 self.alone += 1
                 print(f"only on the backend: {function}, line {line}: {name} = {value.splitlines()[0]}")
+            elif theirs and COROUTINE.search(key[1] or ""):
+                self.coroutines += 1
             else:
                 self.error(function, line, f"{name} is {value} on the backend, {theirs} on LLVM")
 
@@ -104,11 +129,12 @@ def stops(source, llvm, clif, result):
     pairs = [(llvm[i + n], clif[k + n]) for i, k, length in matcher.get_matching_blocks() for n in range(length)]
     for (function, line, theirs), (_, _, ours) in pairs:
         result.compare(function, line, [theirs], ours)
-        if sorted(key[0] for key in theirs) != sorted(key[0] for key in ours):
-            result.error(function, line, f"variables {sorted(ours)} on the backend, {sorted(theirs)} on LLVM")
+        named, named_ours = (sorted(key for key in build if key) for build in (theirs, ours))
+        if None not in theirs and [key[0] for key in named] != [key[0] for key in named_ours]:
+            result.error(function, line, f"variables {named_ours} on the backend, {named} on LLVM")
         for name in lines[line - 1].partition("//")[2].split():
             asked += 1
-            values = [value for key, value in ours.items() if key[0] == name.lstrip("!")]
+            values = [value for key, value in ours.items() if key and key[0] == name.lstrip("!")]
             shown = [value for value in values if not value.startswith(NONE)]
             if not values or bool(shown) == name.startswith("!"):
                 result.error(function, line, f"`{name}` is asked for, the backend's is {values}")
@@ -131,13 +157,16 @@ def steps(llvm, clif, result):
     # LLVM's code goes back to some lines the backend's doesn't.
     llvm, clif = lines(llvm), lines(clif)
     matcher = difflib.SequenceMatcher(None, [at for at, _ in llvm], [at for at, _ in clif], autojunk=False)
-    both = 0
-    for theirs, ours, length in matcher.get_matching_blocks():
-        for (at, values), (_, stops_here) in zip(llvm[theirs : theirs + length], clif[ours : ours + length]):
-            both += 1
-            for stop in stops_here:
-                result.compare(*at, values, stop)
-    return both
+    pairs = [(i + n, k + n) for i, k, length in matcher.get_matching_blocks() for n in range(length)]
+    # LLVM's may also step into a call there that the backend's doesn't, and come back to the line with more variables:
+    # what it shows there anywhere between the places before and after that both stop at.
+    ends = [-1, *(theirs for theirs, _ in pairs), len(llvm)]
+    for before, after, (_, ours) in zip(ends, ends[2:], pairs):
+        at, stops_here = clif[ours]
+        values = [stop for place, stops in llvm[before + 1 : after] if place == at for stop in stops]
+        for stop in stops_here:
+            result.compare(*at, values, stop)
+    return len(pairs)
 
 
 def addresses(source, llvm, clif):
@@ -172,7 +201,7 @@ def main():
     if mode == "addresses":
         sys.exit(addresses(source, llvm, clif))
     llvm, clif = read(llvm), read(clif)
-    result = Comparison()
+    result = Comparison(mode == "steps")
     if mode == "stops":
         count, least, what = stops(source, llvm, clif, result), 100, "variables asked for by name"
     else:
@@ -184,7 +213,8 @@ def main():
         sys.exit(f"::error::only {count} {what}, {result.same} values compared")
     print(
         f"{mode}: {count} {what}; {result.same} values the same, {result.none} times none on the backend, "
-        f"{result.alone} times only there, {len(result.errors)} errors"
+        f"{result.alone} times only there, {result.coroutines} coroutines whose memory differs, "
+        f"{result.unreadable} times not readable on LLVM, {len(result.errors)} errors"
     )
     sys.exit(bool(result.errors))
 
