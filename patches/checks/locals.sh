@@ -72,24 +72,28 @@ gdb_session() { # <stops, steps or addresses> <program>
 
 lldb_session() { # <stops, steps or addresses> <program>
   # What rust-lldb does: load rustc's formatters first.
-  local args=(--no-lldbinit --batch --one-line-before-file "command script import \"$sysroot/lib/rustlib/etc/lldb_lookup.py\"")
+  # The commands are in a file: lldb writes those of `-o` into a pipe before it reads any, and waits forever once they
+  # are more than the pipe holds (64 KiB). Those after the program's end fail, which must not stop the ones before it.
+  local commands=() args=(--no-lldbinit --batch --one-line-before-file "command script import \"$sysroot/lib/rustlib/etc/lldb_lookup.py\""
+    --one-line-before-file 'settings set interpreter.stop-command-source-on-error false' --source "$2.$1.lldb")
   if [[ $1 == stops ]]; then
-    args+=(-o 'breakpoint set --name locals::stop' -o run)
+    commands+=('breakpoint set --name locals::stop' run)
     for ((i = 0; i < 110; i++)); do
-      for f in 1 2 3; do args+=(-o "frame select $f" -o 'frame variable'); done
-      args+=(-o continue)
+      for f in 1 2 3; do commands+=("frame select $f" 'frame variable'); done
+      commands+=(continue)
     done
   elif [[ $1 == addresses ]]; then
-    args+=(-o 'breakpoint set --name locals::is_at' -o run)
+    commands+=('breakpoint set --name locals::is_at' run)
     for name in "${behind[@]}"; do
-      args+=(-o 'frame select 0' -o "script print('==passed $name')" -o 'frame variable pointer'
-        -o 'frame select 1' -o "script print('==shown $name')" -o "frame variable &$name" -o "script print('==end')" -o continue)
+      commands+=('frame select 0' "script print('==passed $name')" 'frame variable pointer'
+        'frame select 1' "script print('==shown $name')" "frame variable &$name" "script print('==end')" continue)
     done
   else
-    args+=(-o 'settings set target.process.thread.step-avoid-regexp ^(std|core|alloc|<alloc|<core|<std|<&|<bool|<.. as core)'
-      -o 'breakpoint set --name locals::main' -o run)
-    for ((i = 0; i < 1500; i++)); do args+=(-o 'frame select 0' -o 'frame variable' -o 'thread step-in'); done
+    commands+=('settings set target.process.thread.step-avoid-regexp ^(std|core|alloc|<alloc|<core|<std|<&|<bool|<.. as core)'
+      'breakpoint set --name locals::main' run)
+    for ((i = 0; i < 1500; i++)); do commands+=('frame select 0' 'frame variable' 'thread step-in'); done
   fi
+  printf '%s\n' "${commands[@]}" >"$2.$1.lldb"
   limited 280 xcrun lldb "${args[@]}" "$2"
 }
 
