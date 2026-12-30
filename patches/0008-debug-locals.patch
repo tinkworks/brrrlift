@@ -161,7 +161,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs b/compi
 new file mode 100644
 --- /dev/null
 +++ b/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs
-@@ -0,0 +1,2539 @@
+@@ -0,0 +1,2563 @@
 +//! Debuginfo for arguments and local variables: `DW_TAG_formal_parameter` and `DW_TAG_variable` in
 +//! their lexical scopes, with full debuginfo only, as from the LLVM backend.
 +//!
@@ -199,7 +199,8 @@ new file mode 100644
 +//! - Cranelift leaves out a store that a later one overwrites. In between, memory has an older value
 +//!   ([`Memory::stale`]).
 +//! - rustc makes one local of two whose values are never needed at the same time: a variable's then goes on to hold
-+//!   another one's value ([`keep_their_values`]).
++//!   another one's value ([`keep_their_values`]). A generic function of another crate comes with the MIR of that
++//!   crate's build, so this can also be so without optimizations here: the standard library's are optimized.
 +//!
 +//! A value that Cranelift computes in another way, or finds computed already, loses its label, and the variable
 +//! its value. What stays: a variable declared without a value (`let x;`) can show the one it gets before it is
@@ -566,7 +567,8 @@ new file mode 100644
 +        return;
 +    };
 +    let mir = fx.mir;
-+    let kept = tracker.optimized.then(|| keep_their_values(mir));
++    let kept = (tracker.optimized || !mir.source.def_id().is_local())
++        .then(|| keep_their_values(mir, tracker.optimized));
 +    for var in &mir.var_debug_info {
 +        // The variables of a function that MIR inlining put into this one would need an entry for that
 +        // function (`DW_TAG_inlined_subroutine`): without it they would look like this function's. A
@@ -649,10 +651,17 @@ new file mode 100644
 +/// another one and not needed after that, rustc's `DestinationPropagation` makes one of the two. That is seen by
 +/// what it doesn't do: it leaves alone a local that is borrowed, and removes the `StorageLive` and `StorageDead`
 +/// of those it joins. One that is assigned only once has the same value under each of its names.
-+fn keep_their_values(mir: &Body<'_>) -> DenseBitSet<Local> {
++///
++/// Without `optimized`, this crate's build isn't, but the one `mir` comes from may have been. MIR built without
++/// optimizations has no storage markers, and all its locals are their variables' alone. Optimized MIR has some, unless
++/// it joined every local that had one, as in a function of a few lines. There two things still tell a joined local: it
++/// has more than one name, or is a parameter without `mut` that is assigned. One joined with a temporary only can't be
++/// told from a variable that is assigned twice, and keeps its place.
++fn keep_their_values(mir: &Body<'_>, optimized: bool) -> DenseBitSet<Local> {
 +    struct Find {
 +        assigned: IndexVec<Local, u32>,
 +        alone: DenseBitSet<Local>,
++        markers: bool,
 +    }
 +
 +    impl<'tcx> Visitor<'tcx> for Find {
@@ -679,6 +688,7 @@ new file mode 100644
 +        fn visit_local(&mut self, local: Local, context: PlaceContext, _: Location) {
 +            if context.is_storage_marker() {
 +                self.alone.insert(local);
++                self.markers = true;
 +            }
 +        }
 +    }
@@ -686,15 +696,29 @@ new file mode 100644
 +    let mut find = Find {
 +        assigned: IndexVec::from_elem(0, &mir.local_decls),
 +        alone: DenseBitSet::new_empty(mir.local_decls.len()),
++        markers: false,
 +    };
 +    // Its caller assigns an argument.
 +    for argument in mir.args_iter() {
 +        find.assigned[argument] = 1;
 +    }
 +    find.visit_body(mir);
++    let mut names: IndexVec<Local, u32> = IndexVec::from_elem(0, &mir.local_decls);
++    for var in &mir.var_debug_info {
++        if let VarDebugInfoContents::Place(place) = var.value
++            && let Some(local) = place.as_local()
++        {
++            names[local] += 1;
++        }
++    }
++    let is_joined = |local: Local| {
++        let is_argument = (1..=mir.arg_count).contains(&local.index());
++        names[local] > 1
++            || names[local] == 1 && is_argument && mir.local_decls[local].mutability.is_not()
++    };
 +    let mut kept = find.alone;
 +    for (local, &assigned) in find.assigned.iter_enumerated() {
-+        if assigned <= 1 {
++        if assigned <= 1 || !optimized && !find.markers && !is_joined(local) {
 +            kept.insert(local);
 +        }
 +    }

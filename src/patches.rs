@@ -48,7 +48,8 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     // instructions stay the same (#105), but the register allocator may choose other registers and moves, and on x86_64
     // a product with a constant reads it from memory. `patches/checks/same-code.sh` compares the instructions.
     // With optimizations Cranelift moves code and leaves out stores, and rustc makes one local of two: there a variable has
-    // a place only where none of that can have changed what it shows (#100).
+    // a place only where none of that can have changed what it shows (#100). A dependency's generic function can have such
+    // joined locals in an unoptimized build too: `std`'s MIR is optimized (#112).
     // `git diff -U2`, without `index` lines. `patches/checks/locals.sh` compares gdb's and lldb's view with LLVM's.
     ("0008-debug-locals", include_str!("../patches/0008-debug-locals.patch")),
     // `label` blocks in `asm!` (asm goto, #38). The backend compiles each `asm!` as a function of its own, which now
