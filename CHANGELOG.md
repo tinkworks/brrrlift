@@ -72,7 +72,7 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
   later build, or one built with this version.
 - gdb and lldb no longer show another variable's value in generic functions of the standard library, or of another
   dependency built with optimizations, in an unoptimized program built with the backend: such a variable has none now
-  ([#112](https://github.com/tinkworks/brrrlift/issues/112)). It needs a build later than `-29`, or one built with this
+  ([#112](https://github.com/tinkworks/brrrlift/issues/112)). It needs a build later than `-30`, or one built with this
   version.
 - `asm!` with a `sym` operand compiles on the backend ([#37](https://github.com/tinkworks/brrrlift/issues/37)). It needs a
   build made with this version. In `global_asm!` and naked functions, a `sym` naming a function that isn't exported from

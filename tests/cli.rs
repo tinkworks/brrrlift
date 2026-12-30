@@ -2057,7 +2057,6 @@ esac
         assert!(m.calls().is_empty(), "{:?}", m.calls());
     }
 
-    /// The script as `RUSTC_WRAPPER`, around a fake rustc that holds 60 MiB and runs a linker that holds 150 MiB.
     /// `locals.py instructions` on transcripts of gdb: a variable that LLVM's build doesn't have at a line isn't left out. It
     /// passes, and is printed, with a value that LLVM's shows for it elsewhere in the function, and is an error with another.
     #[test]
@@ -2106,6 +2105,7 @@ esac
         }
     }
 
+    /// The script as `RUSTC_WRAPPER`, around a fake rustc that holds 60 MiB and runs a linker that holds 150 MiB.
     #[test]
     fn the_memory_wrapper_records_rustc_and_its_link_apart_and_exits_as_rustc_did() {
         use std::os::unix::process::ExitStatusExt;

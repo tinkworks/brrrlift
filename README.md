@@ -392,7 +392,7 @@ releases need. Releases that exist now were published before the setting, so the
     A generic function of a dependency is compiled from the dependency's MIR, so in one that was built with optimizations, as
     the standard library is, a variable that is assigned more than once has none in an unoptimized build either. LLVM shows
     the other variable's value there: `mid` in the `merge` of a slice's `sort` is 40 where it is 100. Left, in such a function
-    of a few lines only: one that shares its place with a value without a name can show that. Builds up to `-29` show what
+    of a few lines only: one that shares its place with a value without a name can show that. Builds up to `-30` show what
     LLVM shows
     ([#112](https://github.com/tinkworks/brrrlift/issues/112)).
     The variables that an `async` function, block or other coroutine keeps while it is suspended show in its body in
