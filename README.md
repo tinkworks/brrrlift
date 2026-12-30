@@ -400,7 +400,12 @@ releases need. Releases that exist now were published before the setting, so the
     differ in lldb, which shows one variant of it whatever state it is in, and so memory that holds nothing: the check only
     counts those. It also builds that program and `patches/checks/optimized.rs` with `-O` on the backend, and goes through
     the second one instruction at a time: each value must be one that LLVM's unoptimized build has at that line.
-    The code is the same as without the patch. nagz's test build (`cargo test --workspace --no-run`, `debug = "full"`, not incremental, nagz at
+    The code is the same as without the patch, except where an `i128` or `u128` is in registers: there Cranelift may
+    choose other registers, with a move more or less, and on x86_64 a product with a constant reads it from memory.
+    `patches/checks/same-code.sh` compares the other instructions of 616 functions. On aarch64 such a number has no value
+    if it is a complement (`!x`) that only an `&`, `|` or `^` needs, or an `^` that only a `!` needs: Cranelift makes one
+    instruction of the two ([#105](https://github.com/tinkworks/brrrlift/issues/105)).
+    nagz's test build (`cargo test --workspace --no-run`, `debug = "full"`, not incremental, nagz at
     `0141d80`, 1.100.1, 2 cores of a 16-core Mac in use by other builds, 2026-12-22, median of 3) takes 20.9 s, 19.8 s
     without the patch and 27.2 s on LLVM; its objects and rlibs are 436 MB, 373 MB and 521 MB. Builds before the patch have
     no variables at all ([#36](https://github.com/tinkworks/brrrlift/issues/36)), and those up to `-24` of 1.99.1 and

@@ -43,8 +43,10 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     ("0007-x86-min-max-pd-rdtscp", include_str!("../patches/0007-x86-min-max-pd-rdtscp.patch")),
     // Arguments and local variables in debug info, in their scopes, each with a place only in the code where it surely
     // has its value: before it is assigned, after a move or drop, and once nothing needs a value kept in a register, the
-    // debugger says there is none (#36). The backend wrote none at all. The code stays the same byte for byte.
-    // Cranelift labels no 128-bit integer in registers, so each half of one is labeled on its own (#97).
+    // debugger says there is none (#36). The backend wrote none at all. The code stays the same, except as follows.
+    // Cranelift labels no 128-bit integer in registers, so each half of one is labeled on its own (#97). The
+    // instructions stay the same (#105), but the register allocator may choose other registers and moves, and on x86_64
+    // a product with a constant reads it from memory. `patches/checks/same-code.sh` compares the instructions.
     // With optimizations Cranelift moves code and leaves out stores, and rustc makes one local of two: there a variable has
     // a place only where none of that can have changed what it shows (#100).
     // `git diff -U2`, without `index` lines. `patches/checks/locals.sh` compares gdb's and lldb's view with LLVM's.

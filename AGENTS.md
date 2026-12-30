@@ -60,6 +60,8 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
   `optimized.rs` is built with `-O` and gone through by instruction: each function is a way an optimized build could show a wrong value.
   Must not break: a variable shows its value or that it has
   none, never bytes that aren't its value; and debug info doesn't grow with the square of a function's `let`s.
+- `patches/checks/same-code.sh`, `same-code.rs`: 616 functions with an `i128` or `u128` variable, built on the backend with full
+  debug info and with `debug = 1`. Must not break: patch 0008 makes Cranelift choose no other instructions.
 - `docs/ci-jobs.md`, `scripts/measure-job.sh`: which CI jobs and modes gain from Cranelift, measured, and the script
   that measures a job (`scripts/o0-only-wrapper.sh` is the mixed experiment's wrapper).
 - `scripts/measure.sh`: the README's build-time table: a repository's build steps on LLVM, Cranelift or mixed, one
