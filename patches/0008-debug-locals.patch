@@ -161,7 +161,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs b/compi
 new file mode 100644
 --- /dev/null
 +++ b/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs
-@@ -0,0 +1,1533 @@
+@@ -0,0 +1,1537 @@
 +//! Debuginfo for arguments and local variables: `DW_TAG_formal_parameter` and `DW_TAG_variable` in
 +//! their lexical scopes, with full debuginfo only, as from the LLVM backend.
 +//!
@@ -517,8 +517,9 @@ new file mode 100644
 +    fx.func_debug_cx.as_mut().unwrap().variables = Some(tracker);
 +}
 +
-+/// Where `place` is. Unknown for what needs more than fields and pointers to sized types: the variables
-+/// an `async` block keeps in its state are only there in some states.
++/// Where `place` is. Unknown for what needs more than fields and pointers: the variables an `async` block
++/// keeps in its state are only there in some states. Of a `str`, slice or `dyn`, as a closure captures what
++/// is behind such a pointer, it is where the data starts: its type has no length, as LLVM's.
 +fn place_of<'tcx>(
 +    fx: &FunctionCx<'_, '_, 'tcx>,
 +    place: mir::Place<'tcx>,
@@ -558,6 +559,8 @@ new file mode 100644
 +    };
 +    for elem in place.projection {
 +        match elem {
++            // The offset of a field behind a `dyn` pointer can depend on the vtable.
++            PlaceElem::Field(..) if !layout.is_sized() => return unknown,
 +            PlaceElem::Field(field, _) => {
 +                let offset = layout.fields.offset(field.index()).bytes();
 +                layout = layout.field(fx, field.index());
@@ -582,12 +585,13 @@ new file mode 100644
 +            PlaceElem::Deref => {
 +                let Some(pointee) = layout.ty.builtin_deref(true) else { return unknown };
 +                layout = fx.layout_of(pointee);
-+                if !layout.is_sized() {
-+                    return unknown;
-+                }
++                // The address is the first part of a wide pointer, before the length or vtable.
 +                match &mut at {
 +                    Place::Memory { offsets, .. } => offsets.push(0),
-+                    Place::Values(parts) if parts.len() == 1 => {
++                    Place::Values(parts)
++                        if parts.len() == 1 || parts.len() == 2 && !layout.is_sized() =>
++                    {
++                        sources.truncate(1);
 +                        at = Place::Memory { base: Base::Source, offsets: smallvec![0] };
 +                    }
 +                    _ => return unknown,
