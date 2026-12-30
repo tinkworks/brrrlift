@@ -376,9 +376,12 @@ releases need. Releases that exist now were published before the setting, so the
     number, pointer or pair kept in a register, once the code no longer needs it. LLVM's debug builds keep every
     variable to the end of the function, so they show more, and also what is in memory before a variable is assigned
     and after it is moved. Without a value yet: an `i128` or `u128` that isn't in memory, a `str`, slice or `dyn` that a
-    closure captured, variables an `async` block or other coroutine keeps, and all of them in an optimized build, where
-    only names and types are there. A function with scopes nested more than 2,000 deep (each `let` is one) has no
-    variables. `patches/checks/locals.sh` stops a program 63 times and steps through all of it, and fails if the backend's
+    closure captured, and all of them in an optimized build, where only names and types are there. The variables that an
+    `async` function, block or other coroutine keeps while it is suspended show in its body in each state, and in the
+    code that drops it suspended, up to its last drop. Backends without the fix of
+    [#99](https://github.com/tinkworks/brrrlift/issues/99) have no value for them. A function with scopes nested more
+    than 2,000 deep (each `let` is one) has no variables. `patches/checks/locals.sh` stops a program 96 times and steps
+    through all of it, and fails if the backend's
     build shows another value than LLVM's; where LLVM's has none, it prints the backend's. The code is the same as
     without the patch. nagz's test build (`cargo test --workspace --no-run`, `debug = "full"`, not incremental, nagz at
     `0141d80`, 1.100.1, 2 cores of a 16-core Mac in use by other builds, 2026-12-22, median of 3) takes 20.9 s, 19.8 s

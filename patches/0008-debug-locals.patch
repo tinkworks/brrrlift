@@ -161,7 +161,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs b/compi
 new file mode 100644
 --- /dev/null
 +++ b/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs
-@@ -0,0 +1,1533 @@
+@@ -0,0 +1,1840 @@
 +//! Debuginfo for arguments and local variables: `DW_TAG_formal_parameter` and `DW_TAG_variable` in
 +//! their lexical scopes, with full debuginfo only, as from the LLVM backend.
 +//!
@@ -171,7 +171,8 @@ new file mode 100644
 +//! only where all of this is known to hold:
 +//!
 +//! - MIR: it is initialized on every path to the statement, and not moved out of or dropped
-+//!   ([`Tracker::find_spans`]).
++//!   ([`Tracker::find_spans`]). A coroutine's paths go on from where it was suspended to where it is
++//!   resumed ([`Effects::states`]).
 +//! - Its place: a stack slot, the memory a pointer argument points to, or an SSA value. Of an SSA
 +//!   variable it is known which value it holds there ([`Tracker::held_by_variable`]), and Cranelift says
 +//!   where that value is, by a label on each *value* ([`LiveValue`]). A label on each variable, which is
@@ -185,6 +186,8 @@ new file mode 100644
 +//! the MIR. Every instruction's source location names a [`Run`], which has the point.
 +//!
 +//! With optimizations variables have no place: Cranelift then moves instructions between statements.
++
++use std::collections::hash_map::Entry;
 +
 +use cranelift_codegen::flowgraph::ControlFlowGraph;
 +use cranelift_codegen::ir::{
@@ -203,7 +206,8 @@ new file mode 100644
 +use rustc_index::bit_set::DenseBitSet;
 +use rustc_middle::mir::Location;
 +use rustc_middle::mir::interpret::Scalar as ConstScalar;
-+use rustc_middle::mir::visit::Visitor;
++use rustc_middle::mir::visit::{MutatingUseContext, PlaceContext, Visitor};
++use rustc_middle::ty::{CoroutineArgs, CoroutineArgsExt};
 +use rustc_session::config::{DebugInfo, OptLevel};
 +use rustc_target::spec::Arch;
 +use smallvec::{SmallVec, smallvec};
@@ -311,6 +315,18 @@ new file mode 100644
 +    held: SmallVec<[Held; 2]>,
 +}
 +
++/// What is initialized, and moved out of, on its own.
++#[derive(Copy, Clone, PartialEq, Eq, Hash)]
++enum Owner {
++    Local(Local),
++    /// A field of the coroutine that the function is the body of: of a variant, for a variable it keeps while
++    /// it is suspended, or else one it captured.
++    Saved(Option<VariantIdx>, FieldIdx),
++}
++
++/// The variables each owner has, by their index.
++type ByOwner = FxHashMap<Owner, SmallVec<[usize; 1]>>;
++
 +struct Variable {
 +    name: StringId,
 +    ty: UnitEntryId,
@@ -319,7 +335,7 @@ new file mode 100644
 +    line: u64,
 +    argument: Option<u16>,
 +    scope: SourceScope,
-+    local: Option<Local>,
++    owner: Option<Owner>,
 +    place: Place,
 +    sources: SmallVec<[Source; 2]>,
 +    spans: Vec<Span>,
@@ -329,13 +345,15 @@ new file mode 100644
 +    /// Whether variables get a place.
 +    placed: bool,
 +    tracked: DenseBitSet<Local>,
-+    first_points: IndexVec<BasicBlock, u32>,
++    effects: Effects,
++    coroutine: Option<Coroutine>,
++    /// For the code that drops a suspended coroutine: the variables that are initialized then, by state.
++    suspended: Suspended,
 +    point: u32,
 +    scope: SourceScope,
 +    point_blocks: Vec<u32>,
 +    source_locs: Vec<(SourcePosition, u32, SourceScope)>,
 +    events: Vec<Event>,
-+    effects: Vec<(u32, Local, Effect)>,
 +    variables: Vec<Variable>,
 +    scope_parents: IndexVec<SourceScope, Option<SourceScope>>,
 +    runs: Vec<Run>,
@@ -363,28 +381,20 @@ new file mode 100644
 +                tracked.insert(place.local);
 +            }
 +        }
-+        let mut points = 0;
-+        let first_points = mir
-+            .basic_blocks
-+            .iter()
-+            .map(|bb| {
-+                let first = points;
-+                points += u32::try_from(bb.statements.len()).unwrap() + 1;
-+                first
-+            })
-+            .collect();
++        let (effects, points) = Effects::none(mir);
 +        self.variables = Some(Box::new(Tracker {
 +            placed: tcx.sess.opts.optimize == OptLevel::No
 +                && matches!(tcx.sess.target.arch, Arch::X86_64 | Arch::AArch64)
 +                && tcx.data_layout.endian == rustc_abi::Endian::Little,
 +            tracked,
-+            first_points,
++            effects,
++            coroutine: Coroutine::of(mir),
++            suspended: FxHashMap::default(),
 +            point: NO_POINT,
 +            scope: OUTERMOST_SOURCE_SCOPE,
 +            point_blocks: vec![NO_BLOCK; points as usize],
 +            source_locs: vec![],
 +            events: vec![],
-+            effects: vec![],
 +            variables: vec![],
 +            scope_parents: mir.source_scopes.iter().map(|scope| scope.parent_scope).collect(),
 +            runs: vec![],
@@ -407,7 +417,7 @@ new file mode 100644
 +    /// statements.
 +    pub(crate) fn set_debug_point(&mut self, bb: BasicBlock, statement: usize) {
 +        if let Some(tracker) = self.func_debug_cx.as_mut().and_then(|cx| cx.variables.as_mut()) {
-+            tracker.point = tracker.first_points[bb] + u32::try_from(statement).unwrap();
++            tracker.point = tracker.effects.first_points[bb] + u32::try_from(statement).unwrap();
 +            tracker.scope =
 +                self.mir.source_info(Location { block: bb, statement_index: statement }).scope;
 +            tracker.point_blocks[tracker.point as usize] =
@@ -459,15 +469,19 @@ new file mode 100644
 +        {
 +            continue;
 +        }
-+        let (ty, local, place, sources, whole) = match var.value {
++        let (ty, owner, place, sources, whole) = match var.value {
 +            VarDebugInfoContents::Place(place) => {
 +                let ty = fx.monomorphize(place.ty(&mir.local_decls, fx.tcx).ty);
-+                let (at, sources) = if tracker.placed {
++                let owner = owner_of(tracker.coroutine.as_ref(), place).0;
++                // What is in a variant is only there in some states: without knowing them it has no place.
++                let in_unknown_state = matches!(owner, Owner::Local(_))
++                    && place.projection.iter().any(|elem| matches!(elem, PlaceElem::Downcast(..)));
++                let (at, sources) = if tracker.placed && !in_unknown_state {
 +                    place_of(fx, place)
 +                } else {
 +                    (Place::Unknown, smallvec![])
 +                };
-+                (ty, Some(place.local), at, sources, place.projection.is_empty())
++                (ty, Some(owner), at, sources, place.projection.is_empty())
 +            }
 +            VarDebugInfoContents::Const(constant) => {
 +                let ty = fx.monomorphize(constant.ty());
@@ -500,25 +514,163 @@ new file mode 100644
 +            line,
 +            argument: if whole { var.argument_index } else { None },
 +            scope: var.source_info.scope,
-+            local,
++            owner,
 +            place,
 +            sources,
 +            spans: vec![],
 +        });
 +    }
 +    if tracker.placed {
-+        let mut find = FindEffects { fx, tracker: &mut tracker, point: 0 };
-+        for (bb, data) in mir.basic_blocks.iter_enumerated() {
-+            find.visit_basic_block_data(bb, data);
++        let is_copy = |place: mir::Place<'tcx>| {
++            let ty = fx.monomorphize(place.ty(&mir.local_decls, fx.tcx).ty);
++            fx.tcx.type_is_copy_modulo_regions(ty::TypingEnv::fully_monomorphized(), ty)
++        };
++        let Tracker { effects, coroutine, tracked, .. } = &mut *tracker;
++        effects.find(mir, coroutine.as_ref(), Some(tracked), &is_copy);
++        if tracker.coroutine.is_some() {
++            tracker.suspended = suspended_before_drop(fx.tcx, fx.instance, &tracker.variables);
 +        }
-+        // By point; what a statement does to a local stays in order.
-+        tracker.effects.sort_by_key(|&(point, ..)| point);
 +    }
 +    fx.func_debug_cx.as_mut().unwrap().variables = Some(tracker);
 +}
 +
-+/// Where `place` is. Unknown for what needs more than fields and pointers to sized types: the variables
-+/// an `async` block keeps in its state are only there in some states.
++/// The variables a coroutine keeps that are initialized in each state it can be suspended in, if `instance` is
++/// the code that drops one: that has none of the code that initializes them.
++fn suspended_before_drop<'tcx>(
++    tcx: TyCtxt<'tcx>,
++    instance: Instance<'tcx>,
++    variables: &[Variable],
++) -> Suspended {
++    let InstanceKind::Shim(ty::ShimKind::DropGlue(_, Some(ty))) = instance.def else {
++        return FxHashMap::default();
++    };
++    let ty::Coroutine(def_id, args) = *ty.kind() else { return FxHashMap::default() };
++    // The `FnOnce` body of an async closure is another one, with other states.
++    let ty::Coroutine(_, own_args) = *tcx.type_of(def_id).skip_binder().kind() else {
++        return FxHashMap::default();
++    };
++    if own_args.as_coroutine().kind_ty() != args.as_coroutine().kind_ty() {
++        return FxHashMap::default();
++    }
++    let body = tcx.optimized_mir(def_id);
++    let Some(coroutine) = Coroutine::of(body) else { return FxHashMap::default() };
++    if too_large(body, variables.len()) {
++        return FxHashMap::default();
++    }
++    let is_copy = |place: mir::Place<'tcx>| {
++        let ty = place.ty(&body.local_decls, tcx).ty;
++        tcx.type_is_copy_modulo_regions(body.typing_env(tcx), ty)
++    };
++    let (mut effects, _) = Effects::none(body);
++    effects.find(body, Some(&coroutine), None, &is_copy);
++    let mut saved = by_owner(variables);
++    // This function's locals aren't that one's.
++    saved.retain(|owner, _| matches!(owner, Owner::Saved(..)));
++    effects.states(body, &saved, variables.len(), Some(&coroutine), FxHashMap::default()).1
++}
++
++fn by_owner(variables: &[Variable]) -> ByOwner {
++    let mut by_owner = ByOwner::default();
++    for (index, var) in variables.iter().enumerate() {
++        if let Some(owner) = var.owner {
++            by_owner.entry(owner).or_default().push(index);
++        }
++    }
++    by_owner
++}
++
++/// Whether the states of all blocks take more than 64 MB, twice that for a coroutine's.
++fn too_large(mir: &Body<'_>, variables: usize) -> bool {
++    mir.basic_blocks.len().saturating_mul(variables) > 1 << 28
++}
++
++/// How the body of a coroutine, or the code that drops one, gets at the coroutine. rustc has made a function
++/// of it that starts with a jump to where it was suspended.
++struct Coroutine {
++    /// The locals that point to it: the argument, and what the body copies out of its `Pin`.
++    pointers: SmallVec<[Local; 2]>,
++    /// The block that ends in that jump.
++    switch: BasicBlock,
++}
++
++impl Coroutine {
++    fn of<'tcx>(mir: &Body<'tcx>) -> Option<Self> {
++        if mir.arg_count == 0 {
++            return None;
++        }
++        let argument = Local::from_u32(1);
++        let mut ty = mir.local_decls[argument].ty;
++        if let ty::Adt(adt, args) = *ty.kind()
++            && adt.is_pin()
++        {
++            ty = args.type_at(0);
++        }
++        if !ty.builtin_deref(true)?.is_coroutine() {
++            return None;
++        }
++        let start = &mir.basic_blocks[START_BLOCK];
++        let mut coroutine = Coroutine { pointers: smallvec![argument], switch: START_BLOCK };
++        for statement in &start.statements {
++            if let Some((to, Rvalue::Use(Operand::Copy(from) | Operand::Move(from), ..))) =
++                statement.kind.as_assign()
++                && let Some(to) = to.as_local()
++                && from.local == argument
++                && matches!(from.projection[..], [PlaceElem::Field(FieldIdx::ZERO, _)])
++            {
++                coroutine.pointers.push(to);
++            }
++        }
++        let TerminatorKind::SwitchInt { discr, .. } = &start.terminator().kind else { return None };
++        let state = discr.place()?.as_local()?;
++        start
++            .statements
++            .iter()
++            .any(|statement| match statement.kind.as_assign() {
++                Some((to, Rvalue::Discriminant(of))) => {
++                    to.as_local() == Some(state) && coroutine.is(*of)
++                }
++                _ => false,
++            })
++            .then_some(coroutine)
++    }
++
++    /// What `place` is of the coroutine.
++    fn inside<'tcx>(&self, place: mir::Place<'tcx>) -> Option<&'tcx [PlaceElem<'tcx>]> {
++        if !self.pointers.contains(&place.local) {
++            return None;
++        }
++        match &place.projection[..] {
++            [PlaceElem::Deref, inside @ ..] => Some(inside),
++            // The pointer in the argument's `Pin`.
++            [PlaceElem::Field(FieldIdx::ZERO, _), PlaceElem::Deref, inside @ ..]
++                if place.local == self.pointers[0] =>
++            {
++                Some(inside)
++            }
++            _ => None,
++        }
++    }
++
++    fn is(&self, place: mir::Place<'_>) -> bool {
++        self.inside(place).is_some_and(|inside| inside.is_empty())
++    }
++}
++
++/// What `place` belongs to, and which part of that it is.
++fn owner_of<'tcx>(
++    coroutine: Option<&Coroutine>,
++    place: mir::Place<'tcx>,
++) -> (Owner, &'tcx [PlaceElem<'tcx>]) {
++    match coroutine.and_then(|coroutine| coroutine.inside(place)) {
++        Some([PlaceElem::Downcast(_, variant), PlaceElem::Field(field, _), rest @ ..]) => {
++            (Owner::Saved(Some(*variant), *field), rest)
++        }
++        Some([PlaceElem::Field(field, _), rest @ ..]) => (Owner::Saved(None, *field), rest),
++        _ => (Owner::Local(place.local), &place.projection[..]),
++    }
++}
++
++/// Where `place` is. Unknown for what needs more than fields, variants and pointers to sized types.
 +fn place_of<'tcx>(
 +    fx: &FunctionCx<'_, '_, 'tcx>,
 +    place: mir::Place<'tcx>,
@@ -558,6 +710,7 @@ new file mode 100644
 +    };
 +    for elem in place.projection {
 +        match elem {
++            PlaceElem::Downcast(_, variant) => layout = layout.for_variant(fx, variant),
 +            PlaceElem::Field(field, _) => {
 +                let offset = layout.fields.offset(field.index()).bytes();
 +                layout = layout.field(fx, field.index());
@@ -602,17 +755,93 @@ new file mode 100644
 +    if matches!(&at, Place::Values(parts) if parts.is_empty()) { unknown } else { (at, sources) }
 +}
 +
-+/// Fills `Tracker::effects`.
-+struct FindEffects<'a, 'm, 'clif, 'tcx> {
-+    fx: &'a FunctionCx<'m, 'clif, 'tcx>,
-+    tracker: &'a mut Tracker,
++/// What the statements of a body do to variables.
++struct Effects {
++    first_points: IndexVec<BasicBlock, u32>,
++    /// By point; what a statement does to an owner is in order.
++    all: Vec<(u32, Owner, Effect)>,
++}
++
++impl Effects {
++    /// None yet, and the number of points.
++    fn none(mir: &Body<'_>) -> (Self, u32) {
++        let mut points = 0;
++        let first_points = mir
++            .basic_blocks
++            .iter()
++            .map(|bb| {
++                let first = points;
++                points += u32::try_from(bb.statements.len()).unwrap() + 1;
++                first
++            })
++            .collect();
++        (Effects { first_points, all: vec![] }, points)
++    }
++
++    /// Without `tracked` those on locals are left out.
++    fn find<'tcx>(
++        &mut self,
++        mir: &Body<'tcx>,
++        coroutine: Option<&Coroutine>,
++        tracked: Option<&DenseBitSet<Local>>,
++        is_copy: &dyn Fn(mir::Place<'tcx>) -> bool,
++    ) {
++        let mut read = FindRead(DenseBitSet::new_empty(mir.local_decls.len()));
++        read.visit_body(mir);
++        let read = read.0;
++        let mut find =
++            FindEffects { mir, coroutine, tracked, read, is_copy, effects: self, point: 0 };
++        for (bb, data) in mir.basic_blocks.iter_enumerated() {
++            find.visit_basic_block_data(bb, data);
++        }
++        self.all.sort_by_key(|&(point, ..)| point);
++    }
++}
++
++/// Finds the locals that are read, and not only for what they point to.
++struct FindRead(DenseBitSet<Local>);
++
++impl<'tcx> Visitor<'tcx> for FindRead {
++    fn visit_place(&mut self, place: &mir::Place<'tcx>, context: PlaceContext, _: Location) {
++        let assigned = matches!(context, PlaceContext::MutatingUse(MutatingUseContext::Store));
++        if place.projection.first() != Some(&PlaceElem::Deref)
++            && !(assigned && place.projection.is_empty())
++        {
++            self.0.insert(place.local);
++        }
++    }
++}
++
++/// Fills [`Effects`].
++struct FindEffects<'a, 'tcx> {
++    mir: &'a Body<'tcx>,
++    coroutine: Option<&'a Coroutine>,
++    tracked: Option<&'a DenseBitSet<Local>>,
++    /// As [`FindRead`] has them.
++    read: DenseBitSet<Local>,
++    is_copy: &'a dyn Fn(mir::Place<'tcx>) -> bool,
++    effects: &'a mut Effects,
 +    point: u32,
 +}
 +
-+impl<'tcx> FindEffects<'_, '_, '_, 'tcx> {
-+    fn add(&mut self, local: Local, effect: Effect) {
-+        if self.tracker.tracked.contains(local) {
-+            self.tracker.effects.push((self.point, local, effect));
++impl<'tcx> FindEffects<'_, 'tcx> {
++    fn is_tracked(&self, owner: Owner) -> bool {
++        match owner {
++            Owner::Local(local) => self.tracked.is_some_and(|tracked| tracked.contains(local)),
++            Owner::Saved(..) => true,
++        }
++    }
++
++    fn add(&mut self, owner: Owner, effect: Effect) {
++        if self.is_tracked(owner) {
++            self.effects.all.push((self.point, owner, effect));
++        }
++    }
++
++    /// `effect` on `place`, if that is all of what a variable is in.
++    fn add_whole(&mut self, place: mir::Place<'tcx>, effect: Effect) {
++        if let (owner, []) = owner_of(self.coroutine, place) {
++            self.add(owner, effect);
 +        }
 +    }
 +
@@ -625,55 +854,62 @@ new file mode 100644
 +    ) -> bool {
 +        // At the start of the block, after the drop flags are set.
 +        let assigns = |bb: BasicBlock| {
-+            let mut statements = self.fx.mir.basic_blocks[bb].statements.iter();
++            let mut statements = self.mir.basic_blocks[bb].statements.iter();
 +            statements
 +                .any(|statement| statement.kind.as_assign().is_some_and(|(to, _)| *to == place))
 +        };
-+        place.as_local().is_none()
++        !owner_of(self.coroutine, place).1.is_empty()
 +            && assigns(target)
 +            && !matches!(unwind, UnwindAction::Cleanup(cleanup) if !assigns(cleanup))
 +    }
 +}
 +
-+impl<'tcx> Visitor<'tcx> for FindEffects<'_, '_, '_, 'tcx> {
++/// Whether part of what a variable is in is behind a pointer.
++fn is_indirect(part: &[PlaceElem<'_>]) -> bool {
++    part.contains(&PlaceElem::Deref)
++}
++
++impl<'tcx> Visitor<'tcx> for FindEffects<'_, 'tcx> {
 +    fn visit_statement(&mut self, statement: &Statement<'tcx>, location: Location) {
-+        self.point = self.tracker.first_points[location.block] + location.statement_index as u32;
++        self.point = self.effects.first_points[location.block] + location.statement_index as u32;
 +        match &statement.kind {
 +            StatementKind::Assign(assign) => {
-+                self.visit_rvalue(&assign.1, location);
-+                if let Some(local) = assign.0.as_local() {
-+                    self.add(local, Effect::Assigned);
++                // To get at what a pointer in the coroutine points to, MIR copies the pointer first. That one is
++                // no move, whatever its type.
++                let to_look_behind = matches!(assign.1, Rvalue::Use(Operand::Copy(_), ..))
++                    && assign.0.as_local().is_some_and(|to| !self.read.contains(to));
++                if !to_look_behind {
++                    self.visit_rvalue(&assign.1, location);
 +                }
++                self.add_whole(assign.0, Effect::Assigned);
 +            }
 +            StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
-+                self.add(*local, Effect::Gone)
++                self.add(Owner::Local(*local), Effect::Gone)
 +            }
 +            _ => self.super_statement(statement, location),
 +        }
 +    }
 +
 +    fn visit_terminator(&mut self, terminator: &Terminator<'tcx>, location: Location) {
-+        self.point = self.tracker.first_points[location.block] + location.statement_index as u32;
++        self.point = self.effects.first_points[location.block] + location.statement_index as u32;
 +        self.super_terminator(terminator, location);
 +        match &terminator.kind {
 +            // What is behind a pointer isn't the variable's, and an assigned field has its new value next.
-+            TerminatorKind::Drop { place, target, unwind, .. }
-+                if !place.is_indirect() && !self.assigned_next(*place, *target, *unwind) =>
-+            {
-+                self.add(place.local, Effect::Gone)
++            TerminatorKind::Drop { place, target, unwind, .. } => {
++                let (owner, part) = owner_of(self.coroutine, *place);
++                if !is_indirect(part) && !self.assigned_next(*place, *target, *unwind) {
++                    self.add(owner, Effect::Gone)
++                }
 +            }
 +            TerminatorKind::Call { destination, .. } => {
-+                if let Some(local) = destination.as_local() {
-+                    self.add(local, Effect::Returned);
-+                }
++                self.add_whole(*destination, Effect::Returned)
 +            }
 +            TerminatorKind::InlineAsm { operands, .. } => {
 +                for operand in operands {
 +                    if let InlineAsmOperand::Out { place: Some(place), .. }
 +                    | InlineAsmOperand::InOut { out_place: Some(place), .. } = operand
-+                        && let Some(local) = place.as_local()
 +                    {
-+                        self.add(local, Effect::Returned);
++                        self.add_whole(*place, Effect::Returned);
 +                    }
 +                }
 +            }
@@ -683,18 +919,16 @@ new file mode 100644
 +
 +    fn visit_operand(&mut self, operand: &Operand<'tcx>, _: Location) {
 +        let (Operand::Copy(place) | Operand::Move(place)) = operand else { return };
-+        if !self.tracker.tracked.contains(place.local) {
++        let (owner, part) = owner_of(self.coroutine, *place);
++        if !self.is_tracked(owner) {
 +            return;
 +        }
 +        // MIR's copy propagation makes a move of what isn't used again a copy. It is a move by its type.
 +        // Not so behind a pointer: `(*self).field += 1` copies the `&mut` in `field`, and `self` stays.
-+        let moved = matches!(operand, Operand::Move(_))
-+            || !place.is_indirect() && {
-+                let ty = self.fx.monomorphize(place.ty(&self.fx.mir.local_decls, self.fx.tcx).ty);
-+                !self.fx.tcx.type_is_copy_modulo_regions(ty::TypingEnv::fully_monomorphized(), ty)
-+            };
++        let moved =
++            matches!(operand, Operand::Move(_)) || !is_indirect(part) && !(self.is_copy)(*place);
 +        if moved {
-+            self.add(place.local, Effect::Gone);
++            self.add(owner, Effect::Gone);
 +        }
 +    }
 +}
@@ -702,6 +936,177 @@ new file mode 100644
 +/// Which variables are initialized on every path here. That also ends what one held in an earlier round of a
 +/// loop: the path to its first round comes to the same place without a value.
 +type State = DenseBitSet<usize>;
++
++/// The variables a coroutine keeps that are initialized wherever it is suspended in a state.
++type Suspended = FxHashMap<VariantIdx, State>;
++
++impl Effects {
++    /// The variables that are initialized before each block, by data flow over the MIR; `None` for a block
++    /// nothing leads to. And those that are where a coroutine is suspended, by the state it is then in: where
++    /// it goes on from that state it has those, and none of the function's own locals. `suspended` is what is
++    /// already known of that.
++    fn states(
++        &self,
++        mir: &Body<'_>,
++        by_owner: &ByOwner,
++        count: usize,
++        coroutine: Option<&Coroutine>,
++        mut suspended: Suspended,
++    ) -> (IndexVec<BasicBlock, Option<State>>, Suspended) {
++        let mut entry: State = DenseBitSet::new_filled(count);
++        let mut saved: State = DenseBitSet::new_empty(count);
++        for (&owner, variables) in by_owner {
++            let initialized = match owner {
++                Owner::Local(local) => local != RETURN_PLACE && local.index() <= mir.arg_count,
++                Owner::Saved(variant, _) => variant.is_none(),
++            };
++            for &var in variables {
++                if !initialized {
++                    entry.remove(var);
++                }
++                if matches!(owner, Owner::Saved(..)) {
++                    saved.insert(var);
++                }
++            }
++        }
++        let mut states: IndexVec<BasicBlock, Option<State>> =
++            IndexVec::from_elem(None, &mir.basic_blocks);
++        states[START_BLOCK] = Some(entry);
++
++        let order: Vec<BasicBlock> = traversal::reverse_postorder(mir).map(|(bb, _)| bb).collect();
++        let mut stale: DenseBitSet<BasicBlock> = DenseBitSet::new_empty(mir.basic_blocks.len());
++        stale.insert(START_BLOCK);
++        while !stale.is_empty() {
++            for &bb in &order {
++                if !stale.remove(bb) {
++                    continue;
++                }
++                let mut state = states[bb].clone().unwrap();
++                self.step(mir, bb, by_owner, &mut state, |_| {});
++
++                let data = &mir.basic_blocks[bb];
++                let terminator = data.terminator();
++                let cleanup = match terminator.unwind() {
++                    Some(&UnwindAction::Cleanup(cleanup)) => Some(cleanup),
++                    _ => None,
++                };
++                let mut join = |target: BasicBlock, state: &State| {
++                    let changed = match &mut states[target] {
++                        None => {
++                            states[target] = Some(state.clone());
++                            true
++                        }
++                        Some(old) => old.intersect(state),
++                    };
++                    if changed {
++                        stale.insert(target);
++                    }
++                };
++                let mut resumed_again = false;
++                if let Some(coroutine) = coroutine {
++                    if bb == coroutine.switch
++                        && let TerminatorKind::SwitchInt { targets, .. } = &terminator.kind
++                    {
++                        // One that was never suspended has what it captured, one that has ended nothing.
++                        let mut others = state.clone();
++                        others.subtract(&saved);
++                        for (value, target) in targets.iter() {
++                            if value == CoroutineArgs::UNRESUMED as u128 {
++                                join(target, &state);
++                            } else if value < CoroutineArgs::RESERVED_VARIANTS as u128 {
++                                join(target, &others);
++                            } else if let Some(kept) =
++                                suspended.get(&VariantIdx::from_usize(value as usize))
++                            {
++                                let mut resumed = others.clone();
++                                resumed.union(kept);
++                                join(target, &resumed);
++                            }
++                        }
++                        join(targets.otherwise(), &others);
++                        continue;
++                    }
++                    for statement in &data.statements {
++                        if let StatementKind::SetDiscriminant { place, variant_index } =
++                            &statement.kind
++                            && variant_index.as_usize() >= CoroutineArgs::RESERVED_VARIANTS
++                            && coroutine.is(**place)
++                        {
++                            let mut kept = state.clone();
++                            kept.intersect(&saved);
++                            let changed = match suspended.entry(*variant_index) {
++                                Entry::Vacant(entry) => {
++                                    entry.insert(kept);
++                                    true
++                                }
++                                Entry::Occupied(mut entry) => entry.get_mut().intersect(&kept),
++                            };
++                            if changed {
++                                resumed_again = true;
++                            }
++                        }
++                    }
++                }
++                if let Some(cleanup) = cleanup {
++                    join(cleanup, &state);
++                }
++                let point = self.first_points[bb] + data.statements.len() as u32;
++                for &(_, owner, effect) in self.at(point) {
++                    if effect == Effect::Returned {
++                        for &var in by_owner.get(&owner).into_iter().flatten() {
++                            state.insert(var);
++                        }
++                    }
++                }
++                for target in terminator.successors().filter(|&target| Some(target) != cleanup) {
++                    join(target, &state);
++                }
++                if resumed_again && let Some(coroutine) = coroutine {
++                    stale.insert(coroutine.switch);
++                }
++            }
++        }
++        (states, suspended)
++    }
++
++    fn at(&self, point: u32) -> &[(u32, Owner, Effect)] {
++        let from = self.all.partition_point(|&(p, ..)| p < point);
++        let len = self.all[from..].partition_point(|&(p, ..)| p == point);
++        &self.all[from..from + len]
++    }
++
++    /// Takes `state` from before the block to after its terminator, on the way out if that unwinds: what
++    /// a call returns isn't assigned yet.
++    fn step(
++        &self,
++        mir: &Body<'_>,
++        bb: BasicBlock,
++        by_owner: &ByOwner,
++        state: &mut State,
++        mut change: impl FnMut(Change),
++    ) {
++        let data = &mir.basic_blocks[bb];
++        let first = self.first_points[bb];
++        let last = first + data.statements.len() as u32;
++        let mut effects =
++            self.all[self.all.partition_point(|&(p, ..)| p < first)..].iter().peekable();
++        for point in first..=last {
++            while let Some(&(_, owner, effect)) = effects.next_if(|&&(p, ..)| p == point) {
++                for &var in by_owner.get(&owner).into_iter().flatten() {
++                    if effect == Effect::Assigned {
++                        if state.insert(var) {
++                            change(Change::Start(var, point + 1));
++                        }
++                    } else {
++                        if state.remove(var) {
++                            change(Change::End(var, point + 1, point == last));
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
 +
 +impl Tracker {
 +    fn locate(&mut self, mir: &Body<'_>, func: &mut Function) {
@@ -788,74 +1193,14 @@ new file mode 100644
 +    /// Fills each variable's `spans`, by data flow over the MIR.
 +    fn find_spans(&mut self, mir: &Body<'_>) {
 +        let count = self.variables.len();
-+        // The states of all blocks, 64 MB at most.
-+        if mir.basic_blocks.len().saturating_mul(count) > 1 << 28 {
++        if too_large(mir, count) {
 +            self.variables.iter_mut().for_each(|var| var.place = Place::Unknown);
 +            return;
 +        }
-+        let mut by_local: IndexVec<Local, SmallVec<[usize; 1]>> =
-+            mir.local_decls.iter().map(|_| smallvec![]).collect();
-+        for (index, var) in self.variables.iter().enumerate() {
-+            if let Some(local) = var.local {
-+                by_local[local].push(index);
-+            }
-+        }
-+
-+        let mut entry: State = DenseBitSet::new_empty(count);
-+        for (index, var) in self.variables.iter().enumerate() {
-+            if var.local.is_none_or(|local| local != RETURN_PLACE && local.index() <= mir.arg_count)
-+            {
-+                entry.insert(index);
-+            }
-+        }
-+        let mut states: IndexVec<BasicBlock, Option<State>> =
-+            IndexVec::from_elem(None, &mir.basic_blocks);
-+        states[START_BLOCK] = Some(entry);
-+
-+        let order: Vec<BasicBlock> = traversal::reverse_postorder(mir).map(|(bb, _)| bb).collect();
-+        let mut stale: DenseBitSet<BasicBlock> = DenseBitSet::new_empty(mir.basic_blocks.len());
-+        stale.insert(START_BLOCK);
-+        while !stale.is_empty() {
-+            for &bb in &order {
-+                if !stale.remove(bb) {
-+                    continue;
-+                }
-+                let mut state = states[bb].clone().unwrap();
-+                self.step(mir, bb, &by_local, &mut state, |_| {});
-+
-+                let terminator = mir.basic_blocks[bb].terminator();
-+                let cleanup = match terminator.unwind() {
-+                    Some(&UnwindAction::Cleanup(cleanup)) => Some(cleanup),
-+                    _ => None,
-+                };
-+                let mut join = |target: BasicBlock, state: &State| {
-+                    let changed = match &mut states[target] {
-+                        None => {
-+                            states[target] = Some(state.clone());
-+                            true
-+                        }
-+                        Some(old) => old.intersect(state),
-+                    };
-+                    if changed {
-+                        stale.insert(target);
-+                    }
-+                };
-+                if let Some(cleanup) = cleanup {
-+                    join(cleanup, &state);
-+                }
-+                let point = self.first_points[bb] + mir.basic_blocks[bb].statements.len() as u32;
-+                for &(_, local, effect) in self.effects_at(point) {
-+                    if effect == Effect::Returned {
-+                        for &var in &by_local[local] {
-+                            state.insert(var);
-+                        }
-+                    }
-+                }
-+                for target in terminator.successors().filter(|&target| Some(target) != cleanup) {
-+                    join(target, &state);
-+                }
-+            }
-+        }
++        let by_owner = by_owner(&self.variables);
++        let suspended = std::mem::take(&mut self.suspended);
++        let (states, _) =
++            self.effects.states(mir, &by_owner, count, self.coroutine.as_ref(), suspended);
 +
 +        // The same steps once more, on the states found, to write down where each value starts and ends.
 +        let mut open: Vec<Option<u32>> = vec![None; count];
@@ -873,7 +1218,7 @@ new file mode 100644
 +            }
 +        };
 +        for (bb, state) in states.iter_enumerated() {
-+            let point = self.first_points[bb];
++            let point = self.effects.first_points[bb];
 +            let mut state = state.clone().unwrap_or_else(|| DenseBitSet::new_empty(count));
 +            let mut ended = here.clone();
 +            ended.subtract(&state);
@@ -881,51 +1226,13 @@ new file mode 100644
 +            let mut started = state.clone();
 +            started.subtract(&here);
 +            started.iter().for_each(|var| change(Change::Start(var, point)));
-+            self.step(mir, bb, &by_local, &mut state, &mut change);
++            self.effects.step(mir, bb, &by_owner, &mut state, &mut change);
 +            here = state;
 +            last_point = point + mir.basic_blocks[bb].statements.len() as u32 + 1;
 +        }
 +        here.iter().for_each(|var| change(Change::End(var, last_point, false)));
 +        for (var, span) in spans {
 +            self.variables[var].spans.push(span);
-+        }
-+    }
-+
-+    fn effects_at(&self, point: u32) -> &[(u32, Local, Effect)] {
-+        let from = self.effects.partition_point(|&(p, ..)| p < point);
-+        let len = self.effects[from..].partition_point(|&(p, ..)| p == point);
-+        &self.effects[from..from + len]
-+    }
-+
-+    /// Takes `state` from before the block to after its terminator, on the way out if that unwinds: what
-+    /// a call returns isn't assigned yet.
-+    fn step(
-+        &self,
-+        mir: &Body<'_>,
-+        bb: BasicBlock,
-+        by_local: &IndexVec<Local, SmallVec<[usize; 1]>>,
-+        state: &mut State,
-+        mut change: impl FnMut(Change),
-+    ) {
-+        let data = &mir.basic_blocks[bb];
-+        let first = self.first_points[bb];
-+        let last = first + data.statements.len() as u32;
-+        let mut effects =
-+            self.effects[self.effects.partition_point(|&(p, ..)| p < first)..].iter().peekable();
-+        for point in first..=last {
-+            while let Some(&(_, local, effect)) = effects.next_if(|&&(p, ..)| p == point) {
-+                for &var in &by_local[local] {
-+                    if effect == Effect::Assigned {
-+                        if state.insert(var) {
-+                            change(Change::Start(var, point + 1));
-+                        }
-+                    } else {
-+                        if state.remove(var) {
-+                            change(Change::End(var, point + 1, point == last));
-+                        }
-+                    }
-+                }
-+            }
 +        }
 +    }
 +
