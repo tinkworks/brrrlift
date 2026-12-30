@@ -2,7 +2,8 @@
 # Builds locals.rs with `-g`, with LLVM and with the Cranelift backend, and prints the arguments and local variables of
 # its functions in gdb on Linux and in lldb on macOS: at each of its calls of `stop`, in the three functions around it,
 # and then step by step through the whole program. locals.py compares the two builds: every value the backend's shows must be one LLVM's shows there, and
-# each variable that locals.rs asks for must have its value (or none, where the backend must not show one). Then:
+# each variable that locals.rs asks for must have its value (or none, where the backend must not show one). The `str`,
+# slice, `dyn` and struct with such a tail that a closure captured must be at the address the program has for each. Then:
 # `llvm-dwarfdump --verify` finds no errors in the backend's objects, `debug = 1` has no variables, and the object of a
 # function with many variables isn't much larger than LLVM's.
 #
@@ -43,36 +44,51 @@ compile() { # <output> <flags...>
   RUSTC_BOOTSTRAP=1 rustup run "$toolchain" rustc --edition 2021 "$@" locals.rs -o "$out"
 }
 
+# The variables whose address locals.rs passes to `is_at`, in the order of the calls.
+behind=(text items object record items text)
+
 # More rounds than either build needs: the ones after the program's end print nothing locals.py reads.
-gdb_session() { # <stops or steps> <program>
+gdb_session() { # <stops, steps or addresses> <program>
   local args=(-ex 'set pagination off' -ex 'set debuginfod enabled off' -ex 'set print frame-arguments none'
     -ex 'set print elements 20' -ex 'set print symbol off') show=(-ex 'echo ==variables\n' -ex 'info args' -ex 'info locals' -ex 'echo ==end\n')
   if [[ $1 == stops ]]; then
     args+=(-ex 'break locals::stop' -ex run)
-    for ((i = 0; i < 80; i++)); do
+    for ((i = 0; i < 85; i++)); do
       for f in 1 2 3; do args+=(-ex "frame $f" "${show[@]}"); done
       args+=(-ex continue)
     done
+  elif [[ $1 == addresses ]]; then
+    args+=(-ex 'break locals::is_at' -ex run)
+    for name in "${behind[@]}"; do
+      args+=(-ex 'frame 0' -ex "echo ==passed $name\n" -ex 'print pointer'
+        -ex 'frame 1' -ex "echo ==shown $name\n" -ex "print &$name" -ex 'echo ==end\n' -ex continue)
+    done
   else
     args+=(-ex 'skip -rfu ^(std|core|alloc)::' -ex 'break locals::main' -ex run)
-    for ((i = 0; i < 580; i++)); do args+=(-ex 'frame 0' "${show[@]}" -ex step); done
+    for ((i = 0; i < 620; i++)); do args+=(-ex 'frame 0' "${show[@]}" -ex step); done
   fi
   limited 280 rustup run "$toolchain" rust-gdb -q -nx -batch "${args[@]}" "$2"
 }
 
-lldb_session() { # <stops or steps> <program>
+lldb_session() { # <stops, steps or addresses> <program>
   # What rust-lldb does: load rustc's formatters first.
   local args=(--no-lldbinit --batch --one-line-before-file "command script import \"$sysroot/lib/rustlib/etc/lldb_lookup.py\"")
   if [[ $1 == stops ]]; then
     args+=(-o 'breakpoint set --name locals::stop' -o run)
-    for ((i = 0; i < 80; i++)); do
+    for ((i = 0; i < 85; i++)); do
       for f in 1 2 3; do args+=(-o "frame select $f" -o 'frame variable'); done
       args+=(-o continue)
+    done
+  elif [[ $1 == addresses ]]; then
+    args+=(-o 'breakpoint set --name locals::is_at' -o run)
+    for name in "${behind[@]}"; do
+      args+=(-o 'frame select 0' -o "script print('==passed $name')" -o 'frame variable pointer'
+        -o 'frame select 1' -o "script print('==shown $name')" -o "frame variable &$name" -o "script print('==end')" -o continue)
     done
   else
     args+=(-o 'settings set target.process.thread.step-avoid-regexp ^(std|core|alloc|<alloc|<core|<std|<&|<bool|<.. as core)'
       -o 'breakpoint set --name locals::main' -o run)
-    for ((i = 0; i < 580; i++)); do args+=(-o 'frame select 0' -o 'frame variable' -o 'thread step-in'); done
+    for ((i = 0; i < 620; i++)); do args+=(-o 'frame select 0' -o 'frame variable' -o 'thread step-in'); done
   fi
   limited 280 xcrun lldb "${args[@]}" "$2"
 }
@@ -80,7 +96,7 @@ lldb_session() { # <stops or steps> <program>
 fail=0
 compile llvm -g
 compile clif -g -Zcodegen-backend="$backend"
-for mode in stops steps; do
+for mode in stops steps addresses; do
   for b in llvm clif; do
     code=0
     "${debugger}_session" "$mode" "./$b" >"$b.$mode" 2>&1 || code=$?

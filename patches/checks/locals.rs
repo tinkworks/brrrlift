@@ -188,6 +188,48 @@ fn closures(base: u32) {
     black_box((count, pair));
 }
 
+struct Record<T: ?Sized> {
+    id: u64,
+    rest: T,
+}
+struct Token;
+
+/// Where a variable of the calling closure is: locals.sh has the names, in the order of these calls.
+#[inline(never)]
+fn is_at(pointer: *const ()) {
+    black_box(pointer);
+}
+
+// A closure that only uses what is behind a pointer captures that: the variable is a `str`, not a `&str`. lldb shows
+// bytes up to a zero, so these end in one.
+fn captured_unsized(text: Box<str>, items: &mut [u16], object: &dyn std::fmt::Debug, record: &Record<[u8]>) {
+    let by_reference = || {
+        stop(); // text items object record
+        is_at(text.as_ptr().cast());
+        is_at(items.as_ptr().cast());
+        is_at((&raw const *object).cast());
+        is_at((&raw const *record).cast());
+        black_box(record.id);
+    };
+    by_reference();
+    let mut by_mutable = || {
+        items[0] += 1;
+        stop(); // items
+        is_at(items.as_ptr().cast());
+        items[1] += 1;
+    };
+    by_mutable();
+    // It is called with its captures, and they are one wide pointer: no memory holds it.
+    let token = Token;
+    let once = || {
+        let taken = token;
+        stop(); // text
+        is_at(text.as_ptr().cast());
+        black_box((&taken, text.len()));
+    };
+    once();
+}
+
 fn generic<T: Copy + std::fmt::Debug, const N: usize>(items: [T; N]) -> T {
     let first = items[0];
     stop(); // items first
@@ -345,6 +387,7 @@ fn main() {
         matched(&shape);
     }
     closures(40);
+    captured_unsized("behind\0".into(), &mut [7, 8, 9], &Unit, &Record { id: 21, rest: [1, 2, 3, 0] });
     black_box(generic([1u8, 2, 3]));
     black_box(generic([1.5f64, 2.5]));
     aligned(Aligned(64), 6);
