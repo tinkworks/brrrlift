@@ -202,9 +202,10 @@ answers cargo, which is part of every crate's fingerprint; the same bytes instal
   the same `target/brrrlift` and are neither counted nor refused. A backend is counted before cargo runs, so a build that
   cargo then rejects (an unknown flag) takes one of the 5 places too. Commands that compile nothing (`cargo fmt`,
   `cargo pkgid`) are neither counted nor refused.
-- cargo refuses to clean a directory that `--target-dir` names when it has no valid `CACHEDIR.TAG`, as one that was there before
-  the first build. `brrrlift cargo` then names `CARGO_TARGET_DIR=DIR brrrlift cargo --all-cranelift clean`, which works
-  there, and removes every other file in the directory too.
+- cargo refuses to clean a directory that `--target-dir` names when it has no valid `CACHEDIR.TAG` (a symlink is none), as
+  one that was there before the first build. `brrrlift cargo` then names
+  `CARGO_TARGET_DIR=DIR brrrlift cargo --all-cranelift clean`, which works there, and removes every other file in the
+  directory too.
 - With a beta compiler and a backend built here again at the same path, every crate is compiled again, but rustc may take
   parts from the old backend's incremental files: remove `target/brrrlift/debug/incremental`, or set `CARGO_INCREMENTAL=0`.
 

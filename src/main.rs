@@ -557,10 +557,12 @@ fn claim_target_dir(dir: &Path, mode: plan::Mode, link: impl Fn(&Path, &Path) ->
 /// without one, and backup tools skip one that has it.
 const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# Created by brrrlift, for cargo's target directory.\n";
 
-/// Whether `dir` has a `CACHEDIR.TAG` that cargo takes for one: by its signature, the start of its first line.
+/// Whether `dir` has a `CACHEDIR.TAG` that cargo takes for one: a regular file, not a symlink to one, that starts
+/// with its signature, the first line.
 fn has_cachedir_tag(dir: &Path) -> bool {
     let signature = CACHEDIR_TAG.lines().next().unwrap_or_default();
-    fs::read(dir.join("CACHEDIR.TAG")).is_ok_and(|tag| tag.starts_with(signature.as_bytes()))
+    let tag = dir.join("CACHEDIR.TAG");
+    fs::symlink_metadata(&tag).is_ok_and(|m| m.is_file()) && fs::read(&tag).is_ok_and(|tag| tag.starts_with(signature.as_bytes()))
 }
 
 /// The property list "com.apple.backupd", in hex: the value of the attribute that keeps a folder out of Time Machine.
