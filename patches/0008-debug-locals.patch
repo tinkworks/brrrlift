@@ -161,7 +161,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs b/compi
 new file mode 100644
 --- /dev/null
 +++ b/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs
-@@ -0,0 +1,1537 @@
+@@ -0,0 +1,1689 @@
 +//! Debuginfo for arguments and local variables: `DW_TAG_formal_parameter` and `DW_TAG_variable` in
 +//! their lexical scopes, with full debuginfo only, as from the LLVM backend.
 +//!
@@ -178,14 +178,16 @@ new file mode 100644
 +//!   what the labels are made for, would be wrong: Cranelift lets it run from the instruction that
 +//!   computes a value to the next labeled one in the order of the code, whatever the control flow.
 +//!
-+//! None of it changes the code: labels and source locations are all that differ. An SSA value nothing
-+//! needs any more is gone, though, and with it the variable, until it is assigned again.
++//! None of it changes the code: labels and source locations are all that differ, and for an `i128` or
++//! `u128` instructions that become no code ([`Tracker::split_values`]). An SSA value nothing needs any more
++//! is gone, though, and with it the variable, until it is assigned again.
 +//!
 +//! Statements are told apart by their *point*, a number for each statement and terminator in the order of
 +//! the MIR. Every instruction's source location names a [`Run`], which has the point.
 +//!
 +//! With optimizations variables have no place: Cranelift then moves instructions between statements.
 +
++use cranelift_codegen::cursor::{Cursor, FuncCursor};
 +use cranelift_codegen::flowgraph::ControlFlowGraph;
 +use cranelift_codegen::ir::{
 +    InstructionData, Opcode, RelSourceLoc, StackSlot, ValueDef, ValueLabel, ValueLabelAssignments,
@@ -268,6 +270,8 @@ new file mode 100644
 +#[derive(Clone)]
 +enum Source {
 +    Variable(ClifVariable),
++    /// The high half of a 128-bit integer. The low half is the source before it, the variable itself.
++    High,
 +    Value(Value),
 +}
 +
@@ -298,6 +302,8 @@ new file mode 100644
 +    Unknown,
 +    Const(Box<[u8]>),
 +    SlotAddress(StackSlot, i64),
++    /// The low (0) or high (1) half of a 128-bit integer, until [`Tracker::split_values`] replaces it.
++    Half(Value, usize),
 +    /// Cranelift knows where it is, under this label.
 +    Labeled(u32),
 +}
@@ -528,21 +534,35 @@ new file mode 100644
 +    let Some(&cplace) = fx.local_map.get(place.local) else { return unknown };
 +    let mut layout = cplace.layout();
 +    let mut sources: SmallVec<[Source; 2]> = smallvec![];
++    // A 128-bit integer is in two registers.
++    let mut push =
++        |variable, ty, (offset, size): (u64, u64), parts: &mut SmallVec<[(u64, u64); 2]>| {
++            sources.push(Source::Variable(variable));
++            if ty == types::I128 {
++                sources.push(Source::High);
++                parts.extend([(offset, 8), (offset + 8, 8)]);
++            } else {
++                parts.push((offset, size));
++            }
++        };
 +    let mut at = match cplace.debug_place() {
 +        DebugPlace::Unsized => return unknown,
 +        DebugPlace::Variable(variable) => {
-+            sources.push(Source::Variable(variable));
-+            Place::Values(smallvec![(0, layout.size.bytes())])
++            let mut parts = smallvec![];
++            let ty = fx.clif_type(layout.ty).unwrap();
++            push(variable, ty, (0, layout.size.bytes()), &mut parts);
++            Place::Values(parts)
 +        }
 +        DebugPlace::Pair(first, second) => {
 +            let BackendRepr::ScalarPair { a, b, b_offset } = layout.backend_repr else {
 +                return unknown;
 +            };
-+            sources.extend([Source::Variable(first), Source::Variable(second)]);
-+            Place::Values(smallvec![
-+                (0, a.size(&fx.tcx.data_layout).bytes()),
-+                (b_offset.bytes(), b.size(&fx.tcx.data_layout).bytes()),
-+            ])
++            let (first_ty, second_ty) = fx.clif_pair_type(layout.ty).unwrap();
++            let mut parts = smallvec![];
++            let (a, b) = (a.size(&fx.tcx.data_layout), b.size(&fx.tcx.data_layout));
++            push(first, first_ty, (0, a.bytes()), &mut parts);
++            push(second, second_ty, (b_offset.bytes(), b.bytes()), &mut parts);
++            Place::Values(parts)
 +        }
 +        DebugPlace::Memory(base, offset) => {
 +            let Ok(offset) = u64::try_from(offset) else { return unknown };
@@ -715,6 +735,7 @@ new file mode 100644
 +        }
 +        self.find_spans(mir);
 +        self.find_values(func);
++        self.split_values(func);
 +
 +        let values_labels = func.dfg.values_labels.as_mut().unwrap();
 +        for held in self.variables.iter().flat_map(|var| &var.spans).flat_map(|span| &span.held) {
@@ -946,6 +967,16 @@ new file mode 100644
 +        for var in &mut variables {
 +            for source in &var.sources {
 +                let values = match source {
++                    Source::High => {
++                        for span in &mut var.spans {
++                            let high = match span.held.last() {
++                                Some(&Held::Half(value, 0)) => Held::Half(value, 1),
++                                _ => Held::Unknown,
++                            };
++                            span.held.push(high);
++                        }
++                        continue;
++                    }
 +                    &Source::Value(value) => Ok(func.dfg.resolve_aliases(value)),
 +                    Source::Variable(variable) => {
 +                        let events =
@@ -997,6 +1028,100 @@ new file mode 100644
 +            }
 +        }
 +        self.variables = variables;
++    }
++
++    /// Replaces each `Held::Half`. Cranelift has a 128-bit integer in two registers and places no labels on
++    /// such a value, but on each half. The halves are the operands of the instruction that made it, or else
++    /// the results of an `isplit` added after it. Cranelift takes the results of an `isplit` for other names of the
++    /// registers it reads, so it is no code, and their labels hold wherever the integer is live. But an
++    /// `isplit` that nothing uses is dropped with its labels, so what uses the integer now uses an `iconcat` of
++    /// the two, which is no code either.
++    fn split_values(&mut self, func: &mut Function) {
++        let mut halves: FxHashMap<Value, [Held; 2]> = FxHashMap::default();
++        let mut joined: FxHashMap<Value, Value> = FxHashMap::default();
++        let mut added: FxHashSet<Inst> = FxHashSet::default();
++        for held in
++            self.variables.iter_mut().flat_map(|var| &mut var.spans).flat_map(|s| &mut s.held)
++        {
++            let &mut Held::Half(value, half) = held else { continue };
++            let halves = halves.entry(value).or_insert_with(|| {
++                if let ValueDef::Result(inst, 0) = func.dfg.value_def(value) {
++                    let args = func.dfg.inst_args(inst);
++                    match func.dfg.insts[inst].opcode() {
++                        Opcode::Iconcat => {
++                            return [args[0], args[1]]
++                                .map(|half| Held::new(func, Some(func.dfg.resolve_aliases(half))));
++                        }
++                        // A narrower one is extended into another register.
++                        Opcode::Uextend if func.dfg.value_type(args[0]) == types::I64 => {
++                            let low = func.dfg.resolve_aliases(args[0]);
++                            return [Held::new(func, Some(low)), Held::Const([0; 8].into())];
++                        }
++                        _ => {}
++                    }
++                }
++                let def = func.dfg.value_def(value);
++                let mut cursor = FuncCursor::new(func);
++                match def {
++                    ValueDef::Result(inst, _) => cursor.goto_after_inst(inst),
++                    ValueDef::Param(block, _) => cursor.goto_first_insertion_point(block),
++                    ValueDef::Union(..) => unreachable!(),
++                }
++                let (low, high) = cursor.ins().isplit(value);
++                joined.insert(value, cursor.ins().iconcat(low, high));
++                added.insert(cursor.func.dfg.value_def(low).unwrap_inst());
++                [Held::Labeled(low.as_u32()), Held::Labeled(high.as_u32())]
++            });
++            *held = halves[half].clone();
++        }
++        if joined.is_empty() {
++            return;
++        }
++
++        let entry = func.layout.entry_block();
++        let blocks: Vec<Block> = func.layout.blocks().collect();
++        for block in blocks {
++            let insts: Vec<_> = func.layout.block_insts(block).collect();
++            for inst in insts {
++                if added.contains(&inst) || folds_operands(func, inst) {
++                    continue;
++                }
++                let dfg = &mut func.dfg;
++                for index in 0..dfg.inst_args(inst).len() {
++                    let value = dfg.resolve_aliases(dfg.inst_args(inst)[index]);
++                    if let Some(&joined) = joined.get(&value) {
++                        dfg.inst_args_mut(inst)[index] = joined;
++                    }
++                }
++                if !dfg.insts[inst].opcode().is_branch() {
++                    continue;
++                }
++                // Not a block's own parameter: Cranelift removes one that all paths bring the same value to,
++                // and would no longer see that a loop brings back the parameter itself.
++                let passed: FxHashMap<Value, Value> = dfg.insts[inst]
++                    .branch_destination(&dfg.jump_tables, &dfg.exception_tables)
++                    .iter()
++                    .flat_map(|target| target.args(&dfg.value_lists))
++                    .filter_map(|arg| arg.as_value())
++                    .filter_map(|arg| {
++                        let value = dfg.resolve_aliases(arg);
++                        let joined = *joined.get(&value)?;
++                        let own = matches!(dfg.value_def(value), ValueDef::Param(block, _) if Some(block) != entry);
++                        (!own).then_some((arg, joined))
++                    })
++                    .collect();
++                if passed.is_empty() {
++                    continue;
++                }
++                let targets = dfg.insts[inst]
++                    .branch_destination_mut(&mut dfg.jump_tables, &mut dfg.exception_tables);
++                for target in targets {
++                    target.update_args(&mut dfg.value_lists, |arg| {
++                        arg.map_value(|value| passed.get(&value).copied().unwrap_or(value))
++                    });
++                }
++            }
++        }
 +    }
 +
 +    /// The value an SSA variable with several holds in each block, by data flow over Cranelift's blocks.
@@ -1145,6 +1270,9 @@ new file mode 100644
 +impl Held {
 +    fn new(func: &Function, value: Option<Value>) -> Self {
 +        let Some(value) = value else { return Held::Unknown };
++        if func.dfg.value_type(value) == types::I128 {
++            return Held::Half(value, 0);
++        }
 +        let size = func.dfg.value_type(value).bytes() as usize;
 +        if let ValueDef::Result(inst, 0) = func.dfg.value_def(value) {
 +            match func.dfg.insts[inst] {
@@ -1164,6 +1292,23 @@ new file mode 100644
 +            }
 +        }
 +        Held::Labeled(value.as_u32())
++    }
++}
++
++/// Whether Cranelift makes other code of the instruction for how its operands are computed, which an
++/// `isplit` and `iconcat` in between would hide: a sum or product of extended integers, and the high half
++/// of a product.
++fn folds_operands(func: &Function, inst: Inst) -> bool {
++    let made_by = |arg: &Value| match func.dfg.value_def(func.dfg.resolve_aliases(*arg)) {
++        ValueDef::Result(inst, _) => Some(func.dfg.insts[inst].opcode()),
++        _ => None,
++    };
++    let mut args = func.dfg.inst_args(inst).iter().map(made_by);
++    match func.dfg.insts[inst].opcode() {
++        Opcode::Iadd => args.all(|by| by == Some(Opcode::Uextend)),
++        Opcode::Imul => args.all(|by| matches!(by, Some(Opcode::Uextend | Opcode::Sextend))),
++        Opcode::Isplit => args.all(|by| by == Some(Opcode::Imul)),
++        _ => false,
 +    }
 +}
 +
@@ -1657,7 +1802,7 @@ new file mode 100644
 +                            address[..bytes.len()].copy_from_slice(bytes);
 +                            expression.op_constu(u64::from_le_bytes(address).wrapping_add(first));
 +                        }
-+                        (Held::Unknown | Held::Labeled(_), None) => unreachable!(),
++                        (Held::Unknown | Held::Half(..) | Held::Labeled(_), None) => unreachable!(),
 +                    },
 +                }
 +                for offset in offsets {
@@ -1683,8 +1828,15 @@ new file mode 100644
 +                            expression.op_breg(frame_pointer, compiled.slot_offset(slot) + offset);
 +                            expression.op(gimli::DW_OP_stack_value);
 +                        }
++                        // lldb reads no piece from an implicit value.
++                        (Held::Const(bytes), None) if !whole && bytes.len() <= 8 => {
++                            let mut value = [0; 8];
++                            value[..bytes.len()].copy_from_slice(bytes);
++                            expression.op_constu(u64::from_le_bytes(value));
++                            expression.op(gimli::DW_OP_stack_value);
++                        }
 +                        (Held::Const(bytes), None) => expression.op_implicit_value(bytes.clone()),
-+                        (Held::Unknown | Held::Labeled(_), None) => unreachable!(),
++                        (Held::Unknown | Held::Half(..) | Held::Labeled(_), None) => unreachable!(),
 +                    }
 +                    if !whole {
 +                        expression.op_piece(size);

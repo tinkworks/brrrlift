@@ -53,7 +53,7 @@ gdb_session() { # <stops, steps or addresses> <program>
     -ex 'set print elements 20' -ex 'set print symbol off') show=(-ex 'echo ==variables\n' -ex 'info args' -ex 'info locals' -ex 'echo ==end\n')
   if [[ $1 == stops ]]; then
     args+=(-ex 'break locals::stop' -ex run)
-    for ((i = 0; i < 75; i++)); do
+    for ((i = 0; i < 85; i++)); do
       for f in 1 2 3; do args+=(-ex "frame $f" "${show[@]}"); done
       args+=(-ex continue)
     done
@@ -65,7 +65,7 @@ gdb_session() { # <stops, steps or addresses> <program>
     done
   else
     args+=(-ex 'skip -rfu ^(std|core|alloc)::' -ex 'break locals::main' -ex run)
-    for ((i = 0; i < 460; i++)); do args+=(-ex 'frame 0' "${show[@]}" -ex step); done
+    for ((i = 0; i < 620; i++)); do args+=(-ex 'frame 0' "${show[@]}" -ex step); done
   fi
   limited 280 rustup run "$toolchain" rust-gdb -q -nx -batch "${args[@]}" "$2"
 }
@@ -75,7 +75,7 @@ lldb_session() { # <stops, steps or addresses> <program>
   local args=(--no-lldbinit --batch --one-line-before-file "command script import \"$sysroot/lib/rustlib/etc/lldb_lookup.py\"")
   if [[ $1 == stops ]]; then
     args+=(-o 'breakpoint set --name locals::stop' -o run)
-    for ((i = 0; i < 75; i++)); do
+    for ((i = 0; i < 85; i++)); do
       for f in 1 2 3; do args+=(-o "frame select $f" -o 'frame variable'); done
       args+=(-o continue)
     done
@@ -88,7 +88,7 @@ lldb_session() { # <stops, steps or addresses> <program>
   else
     args+=(-o 'settings set target.process.thread.step-avoid-regexp ^(std|core|alloc|<alloc|<core|<std|<&|<bool|<.. as core)'
       -o 'breakpoint set --name locals::main' -o run)
-    for ((i = 0; i < 460; i++)); do args+=(-o 'frame select 0' -o 'frame variable' -o 'thread step-in'); done
+    for ((i = 0; i < 620; i++)); do args+=(-o 'frame select 0' -o 'frame variable' -o 'thread step-in'); done
   fi
   limited 280 xcrun lldb "${args[@]}" "$2"
 }
