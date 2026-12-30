@@ -57,6 +57,7 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
   a type the backend can't describe shows as its bytes, never as a wrong value.
 - `patches/checks/locals.sh`, `locals.rs`, `locals.py`: arguments and local variables, a coroutine's too, stopped at calls and stepped
   through, in gdb and lldb on LLVM's build and the backend's, and the addresses of captured `str`s, slices and `dyn`s.
+  `optimized.rs` is built with `-O` and gone through by instruction: each function is a way an optimized build could show a wrong value.
   Must not break: a variable shows its value or that it has
   none, never bytes that aren't its value; and debug info doesn't grow with the square of a function's `let`s.
 - `docs/ci-jobs.md`, `scripts/measure-job.sh`: which CI jobs and modes gain from Cranelift, measured, and the script

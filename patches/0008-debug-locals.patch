@@ -153,7 +153,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/mod.rs b/compiler/ru
 +
 +            if let Some(variables) = self.variables.take() {
 +                let compiled = context.compiled_code().unwrap();
-+                variables.emit(debug_context, isa, func_id, entry_id, compiled);
++                variables.emit(debug_context, isa, func_id, entry_id, &context.func, compiled);
 +            }
          }
      }
@@ -161,7 +161,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs b/compi
 new file mode 100644
 --- /dev/null
 +++ b/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs
-@@ -0,0 +1,1997 @@
+@@ -0,0 +1,2293 @@
 +//! Debuginfo for arguments and local variables: `DW_TAG_formal_parameter` and `DW_TAG_variable` in
 +//! their lexical scopes, with full debuginfo only, as from the LLVM backend.
 +//!
@@ -186,7 +186,21 @@ new file mode 100644
 +//! Statements are told apart by their *point*, a number for each statement and terminator in the order of
 +//! the MIR. Every instruction's source location names a [`Run`], which has the point.
 +//!
-+//! With optimizations variables have no place: Cranelift then moves instructions between statements.
++//! With optimizations three more things have to be known:
++//!
++//! - Cranelift moves instructions that only compute a value, also into other blocks, and each keeps the source
++//!   location it had. A value has a label, so it is what the variable held in the statement the debugger shows,
++//!   wherever that instruction is now. Memory has what the instructions before this one left in it. Those with an
++//!   effect stay in order, so memory is only trusted in code that still is between the ones it was between
++//!   ([`Compiled::settle`]).
++//! - Cranelift leaves out a store that a later one overwrites. In between, memory has an older value
++//!   ([`Memory::stale`]).
++//! - rustc makes one local of two whose values are never needed at the same time: a variable's then goes on to hold
++//!   another one's value ([`keep_their_values`]).
++//!
++//! A value that Cranelift computes in another way, or finds computed already, loses its label, and the variable
++//! its value. What stays: a variable declared without a value (`let x;`) can show the one it gets before it is
++//! assigned, where copy propagation has removed the assignment.
 +
 +use std::collections::hash_map::Entry;
 +
@@ -208,7 +222,7 @@ new file mode 100644
 +use rustc_index::bit_set::DenseBitSet;
 +use rustc_middle::mir::Location;
 +use rustc_middle::mir::interpret::Scalar as ConstScalar;
-+use rustc_middle::mir::visit::{MutatingUseContext, PlaceContext, Visitor};
++use rustc_middle::mir::visit::{MutatingUseContext, NonMutatingUseContext, PlaceContext, Visitor};
 +use rustc_middle::ty::{CoroutineArgs, CoroutineArgsExt};
 +use rustc_session::config::{DebugInfo, OptLevel};
 +use rustc_target::spec::Arch;
@@ -250,6 +264,9 @@ new file mode 100644
 +    entered: bool,
 +    /// Whether it is nothing but a jump, and all of its block.
 +    jump: bool,
++    /// Whether Cranelift may have moved it: with optimizations only, and then a statement's other instructions
++    /// are a run of their own.
++    moves: bool,
 +}
 +
 +/// An SSA variable was assigned `value`, or read and found to hold it.
@@ -347,9 +364,83 @@ new file mode 100644
 +    spans: Vec<Span>,
 +}
 +
++/// What the function's instructions do to memory, in order, before Cranelift optimizes it.
++#[derive(Default)]
++struct Memory {
++    blocks: Vec<BlockMemory>,
++}
++
++#[derive(Default, Clone)]
++struct BlockMemory {
++    /// The stores and calls, and the points they are at.
++    accesses: Vec<(Inst, u32)>,
++    successors: SmallVec<[u32; 2]>,
++}
++
++/// By block: from which to which point, both included, memory may lack a store that Cranelift left out. Sorted,
++/// and none overlap.
++type Stale = FxHashMap<u32, Vec<(u32, u32)>>;
++
++impl Memory {
++    /// A store can only be left out if the next one overwrites it, with no call and nothing that reads it in
++    /// between. `func` is the optimized function.
++    fn stale(&self, func: &Function) -> Stale {
++        let mut stale = Stale::default();
++        let is_left_out = |inst| func.layout.inst_block(inst).is_none();
++        let is_block = |block| func.layout.is_block_inserted(Block::from_u32(block));
++        let mut entered: FxHashSet<u32> = FxHashSet::default();
++        let mut next: Vec<(u32, bool)> = (0..self.blocks.len() as u32)
++            .filter(|&block| {
++                is_block(block)
++                    && self.blocks[block as usize]
++                        .accesses
++                        .iter()
++                        .any(|&(inst, _)| is_left_out(inst))
++            })
++            .map(|block| (block, false))
++            .collect();
++        while let Some((block, from_before)) = next.pop() {
++            if from_before && !entered.insert(block) {
++                continue;
++            }
++            let ranges = stale.entry(block).or_default();
++            let mut from = from_before.then_some(0);
++            let BlockMemory { accesses, successors } = &self.blocks[block as usize];
++            for &(inst, point) in accesses {
++                if is_left_out(inst) {
++                    from.get_or_insert(if point == NO_POINT { 0 } else { point });
++                } else if let Some(from) = from.take() {
++                    ranges.push((from, point));
++                }
++            }
++            if let Some(from) = from {
++                ranges.push((from, NO_POINT));
++                next.extend(
++                    successors.iter().filter(|&&block| is_block(block)).map(|&block| (block, true)),
++                );
++            }
++        }
++        for ranges in stale.values_mut() {
++            ranges.sort_unstable();
++            ranges.dedup_by(|next, last| {
++                let joins = next.0 <= last.1;
++                if joins {
++                    last.1 = last.1.max(next.1);
++                }
++                joins
++            });
++        }
++        stale
++    }
++}
++
 +pub(super) struct Tracker {
 +    /// Whether variables get a place.
 +    placed: bool,
++    /// Whether Cranelift optimizes the function.
++    optimized: bool,
++    /// With optimizations only.
++    memory: Memory,
 +    tracked: DenseBitSet<Local>,
 +    effects: Effects,
 +    coroutine: Option<Coroutine>,
@@ -388,13 +479,18 @@ new file mode 100644
 +            }
 +        }
 +        let (effects, points) = Effects::none(mir);
++        let optimized = tcx.sess.opts.optimize != OptLevel::No;
++        let coroutine = Coroutine::of(mir);
 +        self.variables = Some(Box::new(Tracker {
-+            placed: tcx.sess.opts.optimize == OptLevel::No
++            // MIR optimizations may leave a coroutine's body in a shape that doesn't show its states.
++            placed: !(optimized && coroutine.is_none() && Coroutine::argument(mir).is_some())
 +                && matches!(tcx.sess.target.arch, Arch::X86_64 | Arch::AArch64)
 +                && tcx.data_layout.endian == rustc_abi::Endian::Little,
++            optimized,
++            memory: Memory::default(),
 +            tracked,
 +            effects,
-+            coroutine: Coroutine::of(mir),
++            coroutine,
 +            suspended: FxHashMap::default(),
 +            point: NO_POINT,
 +            scope: OUTERMOST_SOURCE_SCOPE,
@@ -464,6 +560,7 @@ new file mode 100644
 +        return;
 +    };
 +    let mir = fx.mir;
++    let kept = tracker.optimized.then(|| keep_their_values(mir));
 +    for var in &mir.var_debug_info {
 +        // The variables of a function that MIR inlining put into this one would need an entry for that
 +        // function (`DW_TAG_inlined_subroutine`): without it they would look like this function's. A
@@ -482,7 +579,9 @@ new file mode 100644
 +                // What is in a variant is only there in some states: without knowing them it has no place.
 +                let in_unknown_state = matches!(owner, Owner::Local(_))
 +                    && place.projection.iter().any(|elem| matches!(elem, PlaceElem::Downcast(..)));
-+                let (at, sources) = if tracker.placed && !in_unknown_state {
++                let is_shared = matches!(owner, Owner::Local(local)
++                    if kept.as_ref().is_some_and(|kept| !kept.contains(local)));
++                let (at, sources) = if tracker.placed && !in_unknown_state && !is_shared {
 +                    place_of(fx, place)
 +                } else {
 +                    (Place::Unknown, smallvec![])
@@ -538,6 +637,62 @@ new file mode 100644
 +        }
 +    }
 +    fx.func_debug_cx.as_mut().unwrap().variables = Some(tracker);
++}
++
++/// The locals of an optimized body that surely hold their own variable's value only. Where a local is copied to
++/// another one and not needed after that, rustc's `DestinationPropagation` makes one of the two. That is seen by
++/// what it doesn't do: it leaves alone a local that is borrowed, and removes the `StorageLive` and `StorageDead`
++/// of those it joins. One that is assigned only once has the same value under each of its names.
++fn keep_their_values(mir: &Body<'_>) -> DenseBitSet<Local> {
++    struct Find {
++        assigned: IndexVec<Local, u32>,
++        alone: DenseBitSet<Local>,
++    }
++
++    impl<'tcx> Visitor<'tcx> for Find {
++        fn visit_place(&mut self, place: &mir::Place<'tcx>, context: PlaceContext, _: Location) {
++            if place.is_indirect_first_projection() {
++                return;
++            }
++            match context {
++                PlaceContext::MutatingUse(
++                    MutatingUseContext::Borrow | MutatingUseContext::RawBorrow,
++                )
++                | PlaceContext::NonMutatingUse(
++                    NonMutatingUseContext::SharedBorrow | NonMutatingUseContext::RawBorrow,
++                ) => {
++                    self.alone.insert(place.local);
++                }
++                // A drop leaves nothing behind.
++                PlaceContext::MutatingUse(MutatingUseContext::Drop) => {}
++                PlaceContext::MutatingUse(_) => self.assigned[place.local] += 1,
++                _ => {}
++            }
++        }
++
++        fn visit_local(&mut self, local: Local, context: PlaceContext, _: Location) {
++            if context.is_storage_marker() {
++                self.alone.insert(local);
++            }
++        }
++    }
++
++    let mut find = Find {
++        assigned: IndexVec::from_elem(0, &mir.local_decls),
++        alone: DenseBitSet::new_empty(mir.local_decls.len()),
++    };
++    // Its caller assigns an argument.
++    for argument in mir.args_iter() {
++        find.assigned[argument] = 1;
++    }
++    find.visit_body(mir);
++    let mut kept = find.alone;
++    for (local, &assigned) in find.assigned.iter_enumerated() {
++        if assigned <= 1 {
++            kept.insert(local);
++        }
++    }
++    kept
 +}
 +
 +/// The variables a coroutine keeps that are initialized in each state it can be suspended in, if `instance` is
@@ -600,7 +755,8 @@ new file mode 100644
 +}
 +
 +impl Coroutine {
-+    fn of<'tcx>(mir: &Body<'tcx>) -> Option<Self> {
++    /// The argument that points to the coroutine, if `mir` has one.
++    fn argument(mir: &Body<'_>) -> Option<Local> {
 +        if mir.arg_count == 0 {
 +            return None;
 +        }
@@ -611,9 +767,11 @@ new file mode 100644
 +        {
 +            ty = args.type_at(0);
 +        }
-+        if !ty.builtin_deref(true)?.is_coroutine() {
-+            return None;
-+        }
++        ty.builtin_deref(true)?.is_coroutine().then_some(argument)
++    }
++
++    fn of<'tcx>(mir: &Body<'tcx>) -> Option<Self> {
++        let argument = Self::argument(mir)?;
 +        let start = &mir.basic_blocks[START_BLOCK];
 +        let mut coroutine = Coroutine { pointers: smallvec![argument], switch: START_BLOCK };
 +        for statement in &start.statements {
@@ -863,6 +1021,17 @@ new file mode 100644
 +        }
 +    }
 +
++    /// What is left of assignments that MIR optimizations removed: the variable's own value is another one now.
++    fn left_out(&mut self, assignments: &StmtDebugInfos<'tcx>) {
++        for assignment in assignments.iter() {
++            match assignment {
++                StmtDebugInfo::AssignRef(local, _) | StmtDebugInfo::InvalidAssign(local) => {
++                    self.add(Owner::Local(*local), Effect::Gone);
++                }
++            }
++        }
++    }
++
 +    /// `effect` on `place`, if that is all of what a variable is in.
 +    fn add_whole(&mut self, place: mir::Place<'tcx>, effect: Effect) {
 +        if let (owner, []) = owner_of(self.coroutine, place) {
@@ -897,6 +1066,7 @@ new file mode 100644
 +impl<'tcx> Visitor<'tcx> for FindEffects<'_, 'tcx> {
 +    fn visit_statement(&mut self, statement: &Statement<'tcx>, location: Location) {
 +        self.point = self.effects.first_points[location.block] + location.statement_index as u32;
++        self.left_out(&statement.debuginfos);
 +        match &statement.kind {
 +            StatementKind::Assign(assign) => {
 +                // To get at what a pointer in the coroutine points to, MIR copies the pointer first. That one is
@@ -917,6 +1087,7 @@ new file mode 100644
 +
 +    fn visit_terminator(&mut self, terminator: &Terminator<'tcx>, location: Location) {
 +        self.point = self.effects.first_points[location.block] + location.statement_index as u32;
++        self.left_out(&self.mir.basic_blocks[location.block].after_last_stmt_debuginfos);
 +        self.super_terminator(terminator, location);
 +        match &terminator.kind {
 +            // What is behind a pointer isn't the variable's, and an assigned field has its new value next.
@@ -1162,6 +1333,9 @@ new file mode 100644
 +        // one for no location.
 +        self.first_run = func.params.base_srcloc().bits();
 +        let mut block_runs = vec![0..0; func.dfg.num_blocks()];
++        if self.optimized {
++            self.memory.blocks = vec![BlockMemory::default(); func.dfg.num_blocks()];
++        }
 +        let blocks: Vec<Block> = func.layout.blocks().collect();
 +        for &block in &blocks {
 +            let first = self.runs.len();
@@ -1169,12 +1343,21 @@ new file mode 100644
 +            let mut last = None;
 +            for inst in insts {
 +                let loc = func.srcloc(inst);
++                let moves = self.optimized && may_move(func, inst);
++                if self.optimized {
++                    let point =
++                        self.source_locs.get(loc.bits() as usize).map_or(NO_POINT, |loc| loc.1);
++                    let opcode = func.dfg.insts[inst].opcode();
++                    if opcode.can_store() || opcode.is_call() {
++                        self.memory.blocks[block.as_u32() as usize].accesses.push((inst, point));
++                    }
++                }
 +                if loc.is_default() {
 +                    last = None;
 +                    continue;
 +                }
-+                if last != Some(loc) {
-+                    last = Some(loc);
++                if last != Some((loc, moves)) {
++                    last = Some((loc, moves));
 +                    let (position, point, scope) = self.source_locs[loc.bits() as usize];
 +                    self.runs.push(Run {
 +                        position,
@@ -1186,6 +1369,7 @@ new file mode 100644
 +                        entered: false,
 +                        jump: func.dfg.insts[inst].opcode() == Opcode::Jump
 +                            && func.layout.first_inst(block) == Some(inst),
++                        moves,
 +                    });
 +                }
 +                let run = self.runs.len() - 1;
@@ -1196,6 +1380,16 @@ new file mode 100644
 +            block_runs[block.as_u32() as usize] = first..self.runs.len();
 +        }
 +
++        if self.optimized {
++            for &block in &blocks {
++                let Some(jump) = func.layout.last_inst(block) else { continue };
++                self.memory.blocks[block.as_u32() as usize].successors = func.dfg.insts[jump]
++                    .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables)
++                    .iter()
++                    .map(|target| target.block(&func.dfg.value_lists).as_u32())
++                    .collect();
++            }
++        }
 +        for block in blocks {
 +            let Some(last) = block_runs[block.as_u32() as usize].clone().last() else { continue };
 +            let (file, line, _) = self.runs[last].position;
@@ -1204,8 +1398,18 @@ new file mode 100644
 +                .branch_destination(&func.dfg.jump_tables, &func.dfg.exception_tables);
 +            for target in targets {
 +                let target = target.block(&func.dfg.value_lists).as_u32() as usize;
-+                if let Some(run) = self.runs[block_runs[target].clone()].first_mut() {
-+                    run.entered |= (run.position.0, run.position.1) != (file, line);
++                let runs = &mut self.runs[block_runs[target].clone()];
++                let Some(first) = runs.first() else { continue };
++                let (point, position) = (first.point, first.position);
++                // Of a statement that is several runs, the first may be moved away.
++                for run in runs {
++                    if (run.point, run.position) != (point, position) {
++                        break;
++                    }
++                    run.entered |= (position.0, position.1) != (file, line);
++                    if !run.moves {
++                        break;
++                    }
 +                }
 +            }
 +        }
@@ -1257,8 +1461,19 @@ new file mode 100644
 +            last_point = point + mir.basic_blocks[bb].statements.len() as u32 + 1;
 +        }
 +        here.iter().for_each(|var| change(Change::End(var, last_point, false)));
-+        for (var, span) in spans {
-+            self.variables[var].spans.push(span);
++        // Up to the end of the block that asks which state the coroutine is in, nobody knows what it has.
++        let known = self.coroutine.as_ref().map_or(0, |coroutine| {
++            let statements = mir.basic_blocks[coroutine.switch].statements.len() as u32;
++            self.effects.first_points[coroutine.switch] + statements + 1
++        });
++        for (var, mut span) in spans {
++            let var = &mut self.variables[var];
++            if matches!(var.owner, Some(Owner::Saved(..))) {
++                span.from = span.from.max(known);
++            }
++            if span.from < span.to {
++                var.spans.push(span);
++            }
 +        }
 +    }
 +
@@ -1367,6 +1582,10 @@ new file mode 100644
 +                        }
 +                        _ => {}
 +                    }
++                }
++                // With optimizations these instructions could make a difference to the code.
++                if self.optimized {
++                    return [Held::Unknown, Held::Unknown];
 +                }
 +                let def = func.dfg.value_def(value);
 +                let mut cursor = FuncCursor::new(func);
@@ -1603,6 +1822,18 @@ new file mode 100644
 +    }
 +}
 +
++/// Whether Cranelift's optimizations may move the instruction: a load too, if its flags say so.
++fn may_move(func: &Function, inst: Inst) -> bool {
++    let opcode = func.dfg.insts[inst].opcode();
++    !(opcode.can_store()
++        || opcode.is_call()
++        || opcode.is_branch()
++        || opcode.is_terminator()
++        || opcode.is_return()
++        || opcode.can_trap()
++        || opcode.other_side_effects())
++}
++
 +/// Whether Cranelift makes other code of the instruction for how its operands are computed, which an
 +/// `isplit` and `iconcat` in between would hide: a sum or product of extended integers, and the high half
 +/// of a product.
@@ -1674,6 +1905,8 @@ new file mode 100644
 +    end: u32,
 +    cold: bool,
 +    returns: bool,
++    /// Whether memory is as the statement finds it.
++    settled: bool,
 +}
 +
 +/// Where an SSA value is while `start..end` runs.
@@ -1726,11 +1959,13 @@ new file mode 100644
 +    fn new(
 +        isa: &dyn TargetIsa,
 +        compiled: &'a CompiledCode,
++        func: &Function,
 +        tracker: &Tracker,
 +        gap: impl Fn(u32, u32) -> bool,
 +    ) -> Option<Self> {
 +        let registers = Registers::new(isa)?;
 +        let mut code = vec![];
++        let settled = Self::settle(compiled, func, tracker);
 +        for loc in compiled.buffer.get_srclocs_sorted() {
 +            let Some(run) = tracker.run(loc.loc) else { continue };
 +            let mut end = loc.end;
@@ -1745,7 +1980,8 @@ new file mode 100644
 +            }
 +            if run.point != NO_POINT {
 +                let Run { point, cold, returns, .. } = *run;
-+                code.push(Code { point, start: loc.start, end, cold, returns });
++                let settled = settled.as_ref().is_none_or(|settled| settled.contains(&loc.start));
++                code.push(Code { point, start: loc.start, end, cold, returns, settled });
 +            }
 +        }
 +        code.sort_unstable_by_key(|code| (code.point, code.start));
@@ -1754,6 +1990,7 @@ new file mode 100644
 +            let (this, next) = (code[index], code[index + 1]);
 +            let on = this.end <= next.start
 +                && this.cold == next.cold
++                && this.settled == next.settled
 +                && !next.returns
 +                && gap(this.end, next.start);
 +            unbroken[index] = if on { unbroken[index + 1] } else { index + 1 };
@@ -1761,6 +1998,60 @@ new file mode 100644
 +        let mut calls: Vec<u32> = compiled.buffer.call_sites().map(|call| call.ret_addr).collect();
 +        calls.sort_unstable();
 +        Some(Compiled { registers, compiled, code, unbroken, calls })
++    }
++
++    /// With optimizations: the starts of the code that finds memory as its statement did before them.
++    ///
++    /// Code that can't be moved does, unless a store was left out before it. Code that may have been moved does if
++    /// the next code that can't be is of its block and not of an earlier statement, and so is the one before, the
++    /// other way round. That one may also be of another block: then nothing has touched memory since this one was
++    /// entered, or, if it is in a block before this one now, since that came here.
++    fn settle(
++        compiled: &CompiledCode,
++        func: &Function,
++        tracker: &Tracker,
++    ) -> Option<FxHashSet<u32>> {
++        if !tracker.optimized {
++            return None;
++        }
++        let stale = tracker.memory.stale(func);
++        let is_stale = |run: &Run| {
++            stale.get(&run.block).is_some_and(|ranges| {
++                let next = ranges.partition_point(|&(from, _)| from <= run.point);
++                next > 0 && run.point <= ranges[next - 1].1
++            })
++        };
++        let mut code: Vec<(u32, &Run)> = compiled
++            .buffer
++            .get_srclocs_sorted()
++            .iter()
++            .filter_map(|loc| Some((loc.start, tracker.run(loc.loc)?)))
++            .collect();
++        code.sort_by_key(|&(start, _)| start);
++        let mut settled = FxHashSet::default();
++        let mut next: Option<&Run> = None;
++        let mut after: Vec<bool> = vec![false; code.len()];
++        for (index, &(_, run)) in code.iter().enumerate().rev() {
++            if !run.moves {
++                next = Some(run);
++            }
++            after[index] = next.is_some_and(|next| {
++                next.block == run.block && next.point != NO_POINT && run.point <= next.point
++            });
++        }
++        let mut last: Option<&Run> = None;
++        for (&(start, run), after) in code.iter().zip(after) {
++            if !run.moves {
++                last = Some(run);
++            }
++            let before = last.is_none_or(|last| {
++                last.block != run.block || last.point == NO_POINT || last.point <= run.point
++            });
++            if before && after && !is_stale(run) {
++                settled.insert(start);
++            }
++        }
++        Some(settled)
 +    }
 +
 +    /// The code before whose instructions the variable has its value.
@@ -1860,6 +2151,7 @@ new file mode 100644
 +        isa: &dyn TargetIsa,
 +        func_id: FuncId,
 +        function: UnitEntryId,
++        func: &Function,
 +        compiled: &CompiledCode,
 +    ) {
 +        let mut scope_code: IndexVec<SourceScope, Vec<(u32, u32)>> =
@@ -1897,7 +2189,8 @@ new file mode 100644
 +        }
 +
 +        let base = address_for_func(func_id);
-+        let compiled = if self.placed { Compiled::new(isa, compiled, &self, gap) } else { None };
++        let compiled =
++            if self.placed { Compiled::new(isa, compiled, func, &self, gap) } else { None };
 +        let mut live_values = FxHashMap::default();
 +        let mut pieces = 0;
 +        let mut entries: IndexVec<SourceScope, Option<UnitEntryId>> =
@@ -2035,6 +2328,9 @@ new file mode 100644
 +        // The code, and there where each of the labeled values is.
 +        let mut parts: Vec<(Code, SmallVec<[Option<ValueAt>; 2]>)> =
 +            compiled.code_of(span, pieces).into_iter().map(|code| (code, smallvec![])).collect();
++        if matches!(self.place, Place::Memory { base: Base::Slot(_) | Base::Source, .. }) {
++            parts.retain(|(code, _)| code.settled);
++        }
 +        for held in &span.held {
 +            let &Held::Labeled(value) = held else {
 +                parts.iter_mut().for_each(|(_, at)| at.push(None));

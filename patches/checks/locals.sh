@@ -6,6 +6,8 @@
 # slice, `dyn` and struct with such a tail that a closure captured must be at the address the program has for each. Then:
 # `llvm-dwarfdump --verify` finds no errors in the backend's objects, `debug = 1` has no variables, and the object of a
 # function with many variables isn't much larger than LLVM's.
+# Then locals.rs and optimized.rs built with `-O` on the backend: what a variable shows, at each stop and, in optimized.rs, at
+# each instruction, must be what it holds there in LLVM's build without optimizations.
 #
 #   locals.sh <toolchain> <backend> <empty work directory>
 set -euo pipefail
@@ -34,25 +36,29 @@ fi
 command -v python3 >/dev/null || { echo "::error::python3 is not installed"; exit 1; }
 
 mkdir -p "$work"
-cp "$here/locals.rs" "$work/"
+cp "$here/locals.rs" "$here/optimized.rs" "$work/"
 cd "$work"
 sysroot=$(rustup run "$toolchain" rustc --print sysroot)
 
 compile() { # <output> <flags...>
   local out=$1
   shift
-  RUSTC_BOOTSTRAP=1 rustup run "$toolchain" rustc --edition 2021 "$@" locals.rs -o "$out"
+  RUSTC_BOOTSTRAP=1 rustup run "$toolchain" rustc --edition 2021 "$@" "$program.rs" -o "$out"
 }
+program=locals
 
 # The variables whose address locals.rs passes to `is_at`, in the order of the calls.
 behind=(text items object record items text)
 
+# The functions of optimized.rs, each with a breakpoint: `nexti` goes over a call unless it meets one there.
+functions=(joined chosen overwritten moved nested changed unread swapped)
+
 # More rounds than either build needs: the ones after the program's end print nothing locals.py reads.
-gdb_session() { # <stops, steps or addresses> <program>
+gdb_session() { # <stops, steps, addresses or instructions> <program>
   local args=(-ex 'set pagination off' -ex 'set debuginfod enabled off' -ex 'set print frame-arguments none'
     -ex 'set print elements 20' -ex 'set print symbol off') show=(-ex 'echo ==variables\n' -ex 'info args' -ex 'info locals' -ex 'echo ==end\n')
   if [[ $1 == stops ]]; then
-    args+=(-ex 'break locals::stop' -ex run)
+    args+=(-ex "break $program::stop" -ex run)
     for ((i = 0; i < 110; i++)); do
       for f in 1 2 3; do args+=(-ex "frame $f" "${show[@]}"); done
       args+=(-ex continue)
@@ -63,6 +69,10 @@ gdb_session() { # <stops, steps or addresses> <program>
       args+=(-ex 'frame 0' -ex "echo ==passed $name\n" -ex 'print pointer'
         -ex 'frame 1' -ex "echo ==shown $name\n" -ex "print &$name" -ex 'echo ==end\n' -ex continue)
     done
+  elif [[ $1 == instructions ]]; then
+    for name in "${functions[@]}"; do args+=(-ex "break $program::$name"); done
+    args+=(-ex run)
+    for ((i = 0; i < 1500; i++)); do args+=(-ex 'frame 0' "${show[@]}" -ex nexti); done
   else
     args+=(-ex 'skip -rfu ^(std|core|alloc)::' -ex 'break locals::main' -ex run)
     for ((i = 0; i < 1500; i++)); do args+=(-ex 'frame 0' "${show[@]}" -ex step); done
@@ -70,14 +80,14 @@ gdb_session() { # <stops, steps or addresses> <program>
   limited 280 rustup run "$toolchain" rust-gdb -q -nx -batch "${args[@]}" "$2"
 }
 
-lldb_session() { # <stops, steps or addresses> <program>
+lldb_session() { # <stops, steps, addresses or instructions> <program>
   # What rust-lldb does: load rustc's formatters first.
   # The commands are in a file: lldb writes those of `-o` into a pipe before it reads any, and waits forever once they
   # are more than the pipe holds (64 KiB). Those after the program's end fail, which must not stop the ones before it.
   local commands=() args=(--no-lldbinit --batch --one-line-before-file "command script import \"$sysroot/lib/rustlib/etc/lldb_lookup.py\""
     --one-line-before-file 'settings set interpreter.stop-command-source-on-error false' --source "$2.$1.lldb")
   if [[ $1 == stops ]]; then
-    commands+=('breakpoint set --name locals::stop' run)
+    commands+=("breakpoint set --name $program::stop" run)
     for ((i = 0; i < 110; i++)); do
       for f in 1 2 3; do commands+=("frame select $f" 'frame variable'); done
       commands+=(continue)
@@ -88,6 +98,10 @@ lldb_session() { # <stops, steps or addresses> <program>
       commands+=('frame select 0' "script print('==passed $name')" 'frame variable pointer'
         'frame select 1' "script print('==shown $name')" "frame variable &$name" "script print('==end')" continue)
     done
+  elif [[ $1 == instructions ]]; then
+    for name in "${functions[@]}"; do commands+=("breakpoint set --name $program::$name"); done
+    commands+=(run)
+    for ((i = 0; i < 1500; i++)); do commands+=('frame select 0' 'frame variable' 'thread step-inst-over'); done
   else
     commands+=('settings set target.process.thread.step-avoid-regexp ^(std|core|alloc|<alloc|<core|<std|<&|<bool|<.. as core)'
       'breakpoint set --name locals::main' run)
@@ -98,27 +112,50 @@ lldb_session() { # <stops, steps or addresses> <program>
 }
 
 fail=0
+session() { # <mode> <program>, whose transcript is <program>.<mode>
+  local code=0
+  "${debugger}_session" "$1" "./$2" >"$2.$1" 2>&1 || code=$?
+  # Commands after the program's end fail, and so may the debugger then.
+  [[ $code -ne 124 ]] || { tail -50 "$2.$1"; echo "::error::$debugger on $2 took over 280 seconds"; fail=1; }
+}
 compile llvm -g
 compile clif -g -Zcodegen-backend="$backend"
 for mode in stops steps addresses; do
-  for b in llvm clif; do
-    code=0
-    "${debugger}_session" "$mode" "./$b" >"$b.$mode" 2>&1 || code=$?
-    # Commands after the program's end fail, and so may the debugger then.
-    [[ $code -ne 124 ]] || { tail -50 "$b.$mode"; echo "::error::$debugger on $b took over 280 seconds"; fail=1; }
-  done
+  for b in llvm clif; do session "$mode" "$b"; done
   python3 -I "$here/locals.py" "$mode" locals.rs "llvm.$mode" "clif.$mode" || fail=1
 done
 
+# Optimized, as rustc does it and without MIR inlining, which leaves few of a small program's functions. LLVM's build isn't
+# optimized: it shows what each variable holds.
+compile inlined -g -O -Zcodegen-backend="$backend"
+compile called -g -O -Zinline-mir=no -Zcodegen-backend="$backend"
+for b in inlined called; do
+  session stops "$b"
+  python3 -I "$here/locals.py" optimized-stops locals.rs llvm.stops "$b.stops" || fail=1
+done
+program=optimized
+compile optimized-llvm -g
+compile optimized-inlined -g -O -Zcodegen-backend="$backend"
+compile optimized-called -g -O -Zinline-mir=no -Zcodegen-backend="$backend"
+for b in llvm inlined called; do session instructions "optimized-$b"; done
+for b in inlined called; do
+  python3 -I "$here/locals.py" instructions optimized.rs optimized-llvm.instructions "optimized-$b.instructions" || fail=1
+done
+for b in llvm called; do session stops "optimized-$b"; done
+python3 -I "$here/locals.py" optimized-asked optimized.rs optimized-llvm.stops optimized-called.stops || fail=1
+program=locals
+
 mkdir objects limited
 compile objects/clif -g -Zcodegen-backend="$backend" -C save-temps -C codegen-units=1
+mkdir optimized
+compile optimized/clif -g -O -Zcodegen-backend="$backend" -C save-temps -C codegen-units=1
 compile limited/clif -C debuginfo=1 -Zcodegen-backend="$backend" -C save-temps -C codegen-units=1
 for d in objects limited; do
   objects=("$d"/*.rcgu.o)
   [[ -e ${objects[0]} ]] || { echo "::error::rustc left no objects in $d"; exit 1; }
   "${dwarfdump[@]}" --debug-info "${objects[@]}" >"$d.txt"
 done
-for o in objects/*.rcgu.o; do
+for o in objects/*.rcgu.o optimized/*.rcgu.o; do
   "${dwarfdump[@]}" --verify "$o" >"$o.verify" 2>&1 || { cat "$o.verify"; echo "::error::$o has errors in its debug info"; fail=1; }
 done
 arguments=$(grep -c DW_TAG_formal_parameter objects.txt || true)

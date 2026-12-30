@@ -376,11 +376,17 @@ releases need. Releases that exist now were published before the setting, so the
   - gdb breaks on a line, steps over and into calls, `finish`es with the returned value and walks the stack as on LLVM
     (`patches/checks/debugger.sh`). It calls a type's method `{impl#2}::add` where LLVM's build has `Counter::add`.
   - With patch 0008 both debuggers show a function's arguments and local variables, in their scopes, in a build with full
-    debuginfo and without optimizations. A variable has its value or none (gdb: `<optimized out>`, lldb: `<variable not
+    debuginfo. A variable has its value or none (gdb: `<optimized out>`, lldb: `<variable not
     available>`): none before it is assigned, after it or a part of it is moved, after it is dropped, and, for a
     number, pointer or pair kept in registers, once the code no longer needs all of it. LLVM's debug builds keep every
     variable to the end of the function, so they show more, and also what is in memory before a variable is assigned
-    and after it is moved. Without a value yet: all variables in an optimized build, where only names and types are there.
+    and after it is moved.
+    In an optimized build more variables have none: a number or pointer that Cranelift computes in another way or doesn't
+    keep, an `i128` or `u128` in registers, a variable in memory where Cranelift has moved the code or left out a store, and
+    one that is assigned more than once where rustc may have given its place to another one. The variables of a function
+    that rustc inlined aren't there. A variable declared without a value (`let x;`) can show the one it gets before it is
+    assigned. Builds up to `-27` of 1.99.1 and 1.100.1 have only names and types there
+    ([#100](https://github.com/tinkworks/brrrlift/issues/100)).
     The variables that an `async` function, block or other coroutine keeps while it is suspended show in its body in
     each state, and in the code that drops it suspended, up to its last drop. Builds up to `-26` of 1.99.1 and
     1.100.1 have no value for them ([#99](https://github.com/tinkworks/brrrlift/issues/99)). A function with scopes nested more
@@ -388,7 +394,9 @@ releases need. Releases that exist now were published before the setting, so the
     `&dyn` or `Box` of one captures that: its variable is a `str`, without a length, so gdb prints its address, as on
     LLVM. Builds up to `-25` show no value for it ([#98](https://github.com/tinkworks/brrrlift/issues/98)).
     `patches/checks/locals.sh` stops a program 104 times and steps through all of it, and fails if the backend's
-    build shows another value than LLVM's; where LLVM's has none, it prints the backend's. The code is the same as
+    build shows another value than LLVM's; where LLVM's has none, it prints the backend's. It also builds that program and
+    `patches/checks/optimized.rs` with `-O` on the backend, and goes through the second one instruction at a time: each
+    value must be one that LLVM's unoptimized build has at that line. The code is the same as
     without the patch. nagz's test build (`cargo test --workspace --no-run`, `debug = "full"`, not incremental, nagz at
     `0141d80`, 1.100.1, 2 cores of a 16-core Mac in use by other builds, 2026-12-22, median of 3) takes 20.9 s, 19.8 s
     without the patch and 27.2 s on LLVM; its objects and rlibs are 436 MB, 373 MB and 521 MB. Builds before the patch have

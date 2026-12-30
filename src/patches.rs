@@ -45,6 +45,8 @@ pub(crate) const PATCHES: &[(&str, &str)] = &[
     // has its value: before it is assigned, after a move or drop, and once nothing needs a value kept in a register, the
     // debugger says there is none (#36). The backend wrote none at all. The code stays the same byte for byte.
     // Cranelift labels no 128-bit integer in registers, so each half of one is labeled on its own (#97).
+    // With optimizations Cranelift moves code and leaves out stores, and rustc makes one local of two: there a variable has
+    // a place only where none of that can have changed what it shows (#100).
     // `git diff -U2`, without `index` lines. `patches/checks/locals.sh` compares gdb's and lldb's view with LLVM's.
     ("0008-debug-locals", include_str!("../patches/0008-debug-locals.patch")),
     // `label` blocks in `asm!` (asm goto, #38). The backend compiles each `asm!` as a function of its own, which now

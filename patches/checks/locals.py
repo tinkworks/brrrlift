@@ -5,9 +5,16 @@ debugger must say that there is none.
   locals.py stops <locals.rs> <llvm transcript> <clif transcript>   also what the comments in locals.rs ask for
   locals.py steps <locals.rs> <llvm transcript> <clif transcript>   lines stepped through, where both stop at them
   locals.py addresses <locals.rs> <llvm transcript> <clif transcript>   where captured variables without a size are
+
+The next three are for an optimized build on the backend. LLVM's is unoptimized in each: that shows what a variable holds.
+
+  locals.py optimized-stops <locals.rs> <llvm transcript> <clif transcript>   what has no value has none there either
+  locals.py optimized-asked <optimized.rs> <llvm transcript> <clif transcript>   also what the comments ask for
+  locals.py instructions <optimized.rs> <llvm transcript> <clif transcript>   at every instruction
 """
 
 import difflib
+import os
 import re
 import sys
 
@@ -17,6 +24,8 @@ FRAME = re.compile(r"^(?:frame )?#\d+:? +(?:0x\w+ (?:in )?)?(?:\S+`)?(.*?)(?: ?\
 # lldb's `(type) name = value` or gdb's `name = value`. More lines of the value follow it.
 VARIABLE = re.compile(r"^(?:(\(.*?\)) )?([a-z_]\w*) = (.*)")
 NO_NAME = re.compile(r"^\(.*?\)  = ")
+# gdb's words for an enum that has none: its pretty printer reads the tag without asking.
+NO_ENUM = re.compile(r"^<error reading variable \w+ \(Cannot access memory at address 0x0\)>")
 # lldb shows one variant of a coroutine whatever state it is in, so also memory that holds nothing yet or no longer. gdb
 # shows the state's, and names no types here.
 COROUTINE = re.compile(r"\{(?:async|coroutine|gen)\w*_env#")
@@ -26,8 +35,8 @@ UNREADABLE = "error: "
 ABOUT_FILE = re.compile(r"^error: \S+ 0x[0-9a-f]+: ")
 
 
-def read(path):
-    """The stops in a transcript, as `(function, line, {(name, type, which of that name): value})`. The key `None` is
+def read(path, source):
+    """The stops in `source` in a transcript, as `(function, line, {(name, type, which of that name): value})`. The key `None` is
     there if the debugger couldn't read a variable."""
     stops, place, values = [], None, None
     with open(path, errors="replace") as transcript:
@@ -37,7 +46,7 @@ def read(path):
                 continue  # Xcode's lldb says so once, at a moment of its own.
             frame = FRAME.match(line.strip())
             if frame:
-                place = (last_name(frame[1]), int(frame[3])) if frame[2] == "locals.rs" else None
+                place = (last_name(frame[1]), int(frame[3])) if frame[2] == source else None
                 values = None
             elif line == "==variables" or line.startswith("(lldb) frame variable"):
                 values = []
@@ -80,8 +89,8 @@ def numbered(values):
 
 
 class Comparison:
-    def __init__(self, stepping):
-        self.stepping = stepping
+    def __init__(self, stepping, optimized):
+        self.stepping, self.optimized = stepping, optimized
         self.same = self.none = self.alone = self.coroutines = self.unreadable = 0
         self.errors = []
 
@@ -96,7 +105,7 @@ class Comparison:
                 continue
             name = key[0]
             theirs = [stop[key] for stop in llvm if key in stop]
-            if value.startswith(NONE):
+            if value.startswith(NONE) or self.optimized and NO_ENUM.match(value):
                 self.none += 1
             elif value in theirs:
                 self.same += 1
@@ -110,10 +119,11 @@ class Comparison:
             elif theirs and COROUTINE.search(key[1] or ""):
                 self.coroutines += 1
             else:
-                self.error(function, line, f"{name} is {value} on the backend, {theirs} on LLVM")
+                self.error(function, line, f"{name} is {value} on the backend, {list(dict.fromkeys(theirs))} on LLVM")
 
 
-def stops(source, llvm, clif, result):
+def stops(source, llvm, clif, result, all_asked=True):
+    """Without `all_asked`, only what the comments say has no value."""
     lines = open(source).read().splitlines()
     asked = 0
     # LLVM's debug info has frames for calls that rustc inlined, so a caller may be further out there. Every place
@@ -122,7 +132,7 @@ def stops(source, llvm, clif, result):
     matcher = difflib.SequenceMatcher(None, *places, autojunk=False)
     for kind, i, j, k, m in matcher.get_opcodes():
         for build, (function, line) in [("LLVM", at) for at in places[0][i:j]] + [("the backend", at) for at in places[1][k:m]]:
-            if kind != "equal" and "//" in lines[line - 1]:
+            if kind != "equal" and all_asked and "//" in lines[line - 1]:
                 result.error(function, line, f"only {build} stops here")
             elif kind != "equal":
                 print(f"only on {build}: a frame of {function}, line {line}")
@@ -130,12 +140,17 @@ def stops(source, llvm, clif, result):
     for (function, line, theirs), (_, _, ours) in pairs:
         result.compare(function, line, [theirs], ours)
         named, named_ours = (sorted(key for key in build if key) for build in (theirs, ours))
-        if None not in theirs and [key[0] for key in named] != [key[0] for key in named_ours]:
+        # MIR optimizations leave out some variables.
+        if not result.optimized and None not in theirs and [key[0] for key in named] != [key[0] for key in named_ours]:
             result.error(function, line, f"variables {named_ours} on the backend, {named} on LLVM")
         for name in lines[line - 1].partition("//")[2].split():
+            if not all_asked and not name.startswith("!"):
+                continue
             asked += 1
             values = [value for key, value in ours.items() if key and key[0] == name.lstrip("!")]
             shown = [value for value in values if not value.startswith(NONE)]
+            if not values and not all_asked:
+                continue
             if not values or bool(shown) == name.startswith("!"):
                 result.error(function, line, f"`{name}` is asked for, the backend's is {values}")
     for line, text in enumerate(lines, 1):
@@ -169,6 +184,23 @@ def steps(llvm, clif, result):
     return len(pairs)
 
 
+def instructions(llvm, clif, result):
+    """Every value the backend's build shows at a line must be one that LLVM's has at an instruction of that line, or where
+    it goes from there: the instruction that assigns a variable needn't be the line's last."""
+    at = {}
+    for number, (function, line, values) in enumerate(llvm):
+        after = [stop[2] for stop in llvm[number + 1 : number + 2] if stop[0] == function]
+        at.setdefault((function, line), []).extend([values, *after])
+    compared = 0
+    for function, line, values in clif:
+        if theirs := at.get((function, line)):
+            compared += 1
+            # A scope can start sooner on the backend.
+            known = {key: value for key, value in values.items() if key is None or any(key in stop for stop in theirs)}
+            result.compare(function, line, theirs, known)
+    return compared
+
+
 def addresses(source, llvm, clif):
     """A `str` is only an address to gdb, and a `dyn` nothing to either debugger, so that the values are the same says
     little about them. Here the variable's address must be the one the program passed to `is_at`."""
@@ -200,16 +232,22 @@ def main():
     mode, source, llvm, clif = sys.argv[1:]
     if mode == "addresses":
         sys.exit(addresses(source, llvm, clif))
-    llvm, clif = read(llvm), read(clif)
-    result = Comparison(mode == "steps")
-    if mode == "stops":
-        count, least, what = stops(source, llvm, clif, result), 100, "variables asked for by name"
-    else:
+    llvm, clif = (read(path, os.path.basename(source)) for path in (llvm, clif))
+    result = Comparison(mode == "steps", mode not in ("stops", "steps"))
+    least_same = 100
+    if mode in ("stops", "optimized-stops", "optimized-asked"):
+        count, what = stops(source, llvm, clif, result, mode != "optimized-stops"), "variables asked for by name"
+        least, least_same = {"stops": (100, 100), "optimized-stops": (15, 300), "optimized-asked": (30, 40)}[mode]
+    elif mode == "steps":
         count, least, what = steps(llvm, clif, result), 200, "lines both step through"
-    for error in result.errors:
+    elif mode == "instructions":
+        count, least, what = instructions(llvm, clif, result), 300, "instructions"
+    else:
+        sys.exit(__doc__)
+    for error in dict.fromkeys(result.errors):
         print(f"::error::{error}")
     # A comparison of nothing is no success.
-    if count < least or result.same < 100:
+    if count < least or result.same < least_same:
         sys.exit(f"::error::only {count} {what}, {result.same} values compared")
     print(
         f"{mode}: {count} {what}; {result.same} values the same, {result.none} times none on the backend, "
