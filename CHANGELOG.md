@@ -77,7 +77,7 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
   ([#58](https://github.com/tinkworks/brrrlift/issues/58)). It needs a build that has patch 0011, or one built with this
   version.
 - gdb and lldb show a `str`, slice or `dyn` that a closure captured, as on LLVM, where they said that it has no value
-  ([#98](https://github.com/tinkworks/brrrlift/issues/98)). It needs a build later than `-24`, or one built with this
+  ([#98](https://github.com/tinkworks/brrrlift/issues/98)). It needs a build later than `-25`, or one built with this
   version.
 
 ## [0.1.0] - 2026-12-21

@@ -383,7 +383,7 @@ releases need. Releases that exist now were published before the setting, so the
     and after it is moved. Without a value yet: variables an `async` block or other coroutine keeps, and all of them in
     an optimized build, where only names and types are there. A function with scopes nested more than 2,000 deep (each
     `let` is one) has no variables. A closure that uses only what is behind a `&str`, slice, `&dyn` or `Box` of one captures that: its variable
-    is a `str`, without a length, so gdb prints its address, as on LLVM. Builds up to `-24` show no value for it
+    is a `str`, without a length, so gdb prints its address, as on LLVM. Builds up to `-25` show no value for it
     ([#98](https://github.com/tinkworks/brrrlift/issues/98)).
     `patches/checks/locals.sh` stops a program 71 times and steps through all of it, and fails if the backend's
     build shows another value than LLVM's; where LLVM's has none, it prints the backend's. The code is the same as
