@@ -2,8 +2,8 @@
 //! and uses it in another. same-code.sh compares their code with full debug info and without variables.
 
 #![no_std]
-#![allow(unused_variables)]
-#![allow(arithmetic_overflow)] // `0 - 7`: overflow checks are off
+#![allow(unused_variables, reason = "every function has the same parameters")]
+#![allow(arithmetic_overflow, reason = "`0 - 7`: overflow checks are off")]
 
 /// A function for each operation on the variable, all with the same first one.
 macro_rules! uses {

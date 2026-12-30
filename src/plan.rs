@@ -339,21 +339,28 @@ pub(crate) fn target_dir_flag(args: &[OsString]) -> Option<OsString> {
     cargo_options(args, "--target-dir").into_iter().next().map(|(dir, _)| dir)
 }
 
+/// `value` as one word of a POSIX shell: as it is when no shell reads anything in it, else in single quotes.
+fn shell_word(value: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+=:,@%".contains(c);
+    if !value.is_empty() && value.chars().all(plain) { value.into() } else { format!("'{}'", value.replace('\'', r"'\''")) }
+}
+
 /// The command that empties the target directory a `--all-cranelift` build with `toolchain` and `args` used. It finds the
 /// compiler, its backend and the workspace as that build did, so it repeats what named them. For a directory that is not
 /// `tagged` with a `CACHEDIR.TAG`, `CARGO_TARGET_DIR` names it: cargo refuses to clean one that `--target-dir` names.
+/// It can be pasted into a shell: its values are quoted where they need it.
 pub(crate) fn clean_command(toolchain: Option<&str>, args: &[OsString], tagged: bool) -> String {
     let mut out = match target_dir_flag(args) {
-        Some(dir) if !tagged => format!("CARGO_TARGET_DIR={} brrrlift cargo", dir.display()),
+        Some(dir) if !tagged => format!("CARGO_TARGET_DIR={} brrrlift cargo", shell_word(&dir.to_string_lossy())),
         _ => String::from("brrrlift cargo"),
     };
     if let Some(t) = toolchain {
-        out += &format!(" --toolchain {t}");
+        out += &format!(" --toolchain {}", shell_word(t));
     }
     out += " --all-cranelift clean";
     for name in ["--manifest-path", "--target-dir"].into_iter().filter(|name| tagged || *name != "--target-dir") {
         if let Some((value, _)) = cargo_options(args, name).first() {
-            out += &format!(" {name} {}", value.display());
+            out += &format!(" {name} {}", shell_word(&value.to_string_lossy()));
         }
     }
     out
@@ -727,6 +734,21 @@ mod tests {
         let untagged = "CARGO_TARGET_DIR=mine brrrlift cargo --all-cranelift clean --manifest-path d/Cargo.toml";
         assert_eq!(clean_command(None, &args, false), untagged);
         assert_eq!(clean_command(None, &os(&["build"]), false), "brrrlift cargo --all-cranelift clean", "no flag to replace");
+    }
+
+    #[test]
+    fn the_clean_command_is_quoted_for_a_shell_where_it_needs_it() {
+        let args = os(&["build", "--target-dir", "my dir", "--manifest-path=it's/Cargo.toml"]);
+        let tagged = r"brrrlift cargo --all-cranelift clean --manifest-path 'it'\''s/Cargo.toml' --target-dir 'my dir'";
+        assert_eq!(clean_command(None, &args, true), tagged);
+        let untagged = r"CARGO_TARGET_DIR='my dir' brrrlift cargo --all-cranelift clean --manifest-path 'it'\''s/Cargo.toml'";
+        assert_eq!(clean_command(None, &args, false), untagged);
+        for plain in ["/a/b-c_d.e", "1.99.1", "a+b=c:d,e@f%g"] {
+            assert_eq!(shell_word(plain), plain);
+        }
+        for quoted in ["", "~/a", "$HOME", "a;b", "a*", "a\\b", "a\nb", "`a`", "#a", "\u{e9}"] {
+            assert_eq!(shell_word(quoted), format!("'{quoted}'"));
+        }
     }
 
     #[test]
