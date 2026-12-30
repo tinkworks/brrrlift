@@ -2120,4 +2120,54 @@ esac
         assert_eq!(out.status.signal(), Some(9), "killed as rustc was: {}", text(&out.stderr));
         assert!(fs::read_to_string(&records).unwrap().lines().any(|l| l.ends_with("\tsignal 9")), "the signal is recorded");
     }
+
+    /// `locals.py steps` on transcripts of lldb: a variable that LLVM's build doesn't have at a line passes only with a
+    /// value that LLVM's shows for it, in the same function and with the same type, at another stop.
+    #[test]
+    fn stepping_accepts_a_variable_only_the_backend_has_with_llvms_value_from_another_stop() {
+        const LOCALS_PY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/patches/checks/locals.py");
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("locals_steps");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // 250 lines of `main` with one variable each, enough for the check to count as one. `late` is also at 101, and in another function at 200.
+        let transcript = |at_100: &str| -> String {
+            (1..=250)
+                .map(|line| {
+                    let (function, more) = match line {
+                        100 => ("main", at_100),
+                        101 => ("main", "(u32) late = 7\n"),
+                        200 => ("other", "(u32) late = 9\n"),
+                        _ => ("main", ""),
+                    };
+                    format!(
+                        "    frame #0: 0x0000555555555555 steps`locals::{function} at locals.rs:{line}:5\n\
+                         (lldb) frame variable\n(u32) line = {line}\n{more}(lldb) thread step-in\n"
+                    )
+                })
+                .collect::<Vec<_>>()
+                .concat()
+        };
+        fs::write(dir.join("llvm.steps"), transcript("")).unwrap();
+        let check = |at_100: &str| {
+            fs::write(dir.join("clif.steps"), transcript(at_100)).unwrap();
+            let mut cmd = Command::new("python3");
+            cmd.args(["-I", LOCALS_PY, "steps", "locals.rs", "llvm.steps", "clif.steps"]).current_dir(&dir);
+            let out = cmd.output().unwrap();
+            (out.status.code(), text(&out.stdout) + &text(&out.stderr))
+        };
+        let (code, said) = check("(u32) late = 7\n");
+        assert_eq!(code, Some(0), "{said}");
+        assert!(said.contains("only on the backend: main, line 100: late = 7"), "{said}");
+        for (what, variable) in [
+            ("a value LLVM's never shows", "(u32) late = 987654\n"),
+            ("a name LLVM's never shows", "(u32) not_there = 7\n"),
+            ("another type", "(u64) late = 7\n"),
+            ("another function's value", "(u32) late = 9\n"),
+            ("no type, as in gdb", "late = 7\n"),
+        ] {
+            let (code, said) = check(variable);
+            assert_eq!(code, Some(1), "{what}: {said}");
+            assert!(said.contains("::error::main, line 100: "), "{what}: {said}");
+        }
+    }
 }

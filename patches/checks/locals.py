@@ -89,8 +89,10 @@ def numbered(values):
 
 
 class Comparison:
-    def __init__(self, stepping, optimized):
-        self.stepping, self.optimized = stepping, optimized
+    def __init__(self, optimized):
+        self.optimized = optimized
+        # The values LLVM's build shows anywhere, as `(function, name, type, value)`: only `steps` fills it, only in lldb.
+        self.elsewhere = set()
         self.same = self.none = self.alone = self.coroutines = self.unreadable = 0
         self.errors = []
 
@@ -112,8 +114,8 @@ class Comparison:
             elif not theirs and any(None in stop for stop in llvm):
                 self.unreadable += 1
             # Stepping in lldb, the backend's may stop at a line once more than LLVM's, where a variable already is in
-            # scope. gdb, which gives no types, has no such stop.
-            elif all(other.startswith(NONE) for other in theirs) and (theirs or (self.stepping and key[1])):
+            # scope: then with a value it has on LLVM at another stop. gdb, which gives no types, has no such stop.
+            elif all(other.startswith(NONE) for other in theirs) and (theirs or (function, *key[:2], value) in self.elsewhere):
                 self.alone += 1
                 print(f"only on the backend: {function}, line {line}: {name} = {value.splitlines()[0]}")
             elif theirs and COROUTINE.search(key[1] or ""):
@@ -169,6 +171,9 @@ def steps(llvm, clif, result):
                 joined.append(((function, line), [values]))
         return joined
 
+    result.elsewhere = {
+        (function, *key[:2], value) for function, _, stop in llvm for key, value in stop.items() if key and key[1]
+    }
     # LLVM's code goes back to some lines the backend's doesn't.
     llvm, clif = lines(llvm), lines(clif)
     matcher = difflib.SequenceMatcher(None, [at for at, _ in llvm], [at for at, _ in clif], autojunk=False)
@@ -233,7 +238,7 @@ def main():
     if mode == "addresses":
         sys.exit(addresses(source, llvm, clif))
     llvm, clif = (read(path, os.path.basename(source)) for path in (llvm, clif))
-    result = Comparison(mode == "steps", mode not in ("stops", "steps"))
+    result = Comparison(mode not in ("stops", "steps"))
     least_same = 100
     if mode in ("stops", "optimized-stops", "optimized-asked"):
         count, what = stops(source, llvm, clif, result, mode != "optimized-stops"), "variables asked for by name"
