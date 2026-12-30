@@ -58,6 +58,12 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
 - gdb and lldb show the variables that an `async` function, block or other coroutine keeps while it is suspended, also
   seen from inside its body ([#99](https://github.com/tinkworks/brrrlift/issues/99)). It needs build `-27` or later, or
   one built with this version.
+- gdb and lldb show the values of arguments and local variables in an optimized program with full debuginfo built with the
+  backend, where it can tell them, or that there is none
+  ([#100](https://github.com/tinkworks/brrrlift/issues/100)). It needs a build later than `-27`, or one built with this
+  version.
+- gdb and lldb no longer show wrong values for what a coroutine captured at the first instructions of its body when it is
+  resumed.
 - `asm!` with a `sym` operand compiles on the backend ([#37](https://github.com/tinkworks/brrrlift/issues/37)). It needs a
   build made with this version. In `global_asm!` and naked functions, a `sym` naming a function that isn't exported from
   its codegen unit now fails at link time, where it was a compile error.
