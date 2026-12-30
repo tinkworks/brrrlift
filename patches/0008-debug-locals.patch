@@ -161,7 +161,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs b/compi
 new file mode 100644
 --- /dev/null
 +++ b/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs
-@@ -0,0 +1,2516 @@
+@@ -0,0 +1,2521 @@
 +//! Debuginfo for arguments and local variables: `DW_TAG_formal_parameter` and `DW_TAG_variable` in
 +//! their lexical scopes, with full debuginfo only, as from the LLVM backend.
 +//!
@@ -1932,7 +1932,7 @@ new file mode 100644
 +    places: FxHashMap<ValueAt, Vec<(u32, u32)>>,
 +    /// By a store to an address that isn't in the instruction.
 +    any_frame: Vec<(u32, u32)>,
-+    /// Where moves start, by where the instruction after them does.
++    /// Where the moves up to an offset start, for each offset at which one of them ends.
 +    moves: FxHashMap<u32, u32>,
 +}
 +
@@ -1951,7 +1951,8 @@ new file mode 100644
 +/// the end of the moves and the jump after them.
 +///
 +/// The last instruction that needs a value may also write its result over it. Where moves come after that one, the
-+/// range goes on over them too, so a value in a register that nothing needs after moves has none in them either.
++/// range goes on over them too, so a value in a register that nothing needs after moves has none in them either. That
++/// instruction after them may look like a move itself, so the range may end at any of them, not only after the last.
 +///
 +/// No other instruction writes to a place while it has a value. So one that only looks like a move, or on x86-64 the
 +/// middle of one that does, at most takes away a value for a few bytes.
@@ -1972,9 +1973,10 @@ new file mode 100644
 +    let to_frame_pointer =
 +        compiled.buffer.frame_layout().map_or(0, |frame| i64::from(frame.frame_to_fp_offset));
 +    let mut found = Overwritten::default();
-+    // The end of the moves from an offset on, without and with a jump after them. From the end: each needs those of
-+    // what comes after it.
-+    let mut moves_ends: Vec<u32> = (0..=code.len() as u32).collect();
++    // The start and end of each move, the last one first.
++    let mut moves: Vec<(u32, u32)> = vec![];
++    // The end of the moves from an offset on, with a jump after them. From the end: each needs that of what comes
++    // after it.
 +    let mut ends: Vec<u32> = vec![0; code.len() + 1];
 +    ends[code.len()] = code.len() as u32;
 +    for start in (0..code.len()).rev().filter(|start| start % step == 0) {
@@ -1984,9 +1986,7 @@ new file mode 100644
 +        };
 +        let after = start + len;
 +        ends[start] = ends[after];
-+        moves_ends[start] = moves_ends[after];
-+        // The first of them is the last one here.
-+        found.moves.insert(moves_ends[start], start as u32);
++        moves.push((start as u32, after as u32));
 +        let range = (after as u32, ends[after]);
 +        if range.0 == range.1 {
 +            continue;
@@ -2004,6 +2004,11 @@ new file mode 100644
 +            Move::ToFrame(None, _) => found.any_frame.push(range),
 +            Move::Address => {}
 +        }
++    }
++    // From the start: each needs where those before it start. On x86-64 two may end at one offset.
++    for &(start, after) in moves.iter().rev() {
++        let first = found.moves.get(&start).copied().unwrap_or(start);
++        found.moves.entry(after).and_modify(|known| *known = first.min(*known)).or_insert(first);
 +    }
 +    found.places.values_mut().for_each(|ranges| ranges.reverse());
 +    found.any_frame.reverse();

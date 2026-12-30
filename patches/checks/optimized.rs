@@ -155,6 +155,16 @@ fn traded(first: u64, second: u64, third: u64) -> u64 {
     first ^ third ^ two ^ second ^ one
 }
 
+// The same right before a return, whose first instructions restore registers, which on x86-64 look like such moves too: the
+// result goes over `third` and from there to both of the registers it is returned in.
+#[inline(never)]
+fn returned(first: u64, second: u64, third: u64) -> (u64, u64) {
+    black_box(passed(second, first));
+    stop(); // first third
+    let both = third ^ first;
+    (both, both)
+}
+
 #[inline(never)]
 fn passed(a: u64, b: u64) -> u64 {
     black_box(a.wrapping_mul(31) ^ b)
@@ -171,5 +181,6 @@ fn main() {
     black_box(unread(black_box(3)));
     let mut two = Two { a: 100, b: 200, c: [1, 2, 3] };
     black_box(traded(black_box(1100), black_box(2310), black_box(5023)));
+    black_box(returned(black_box(1100), black_box(2310), black_box(5023)));
     swapped(Two { a: 5, b: 6, c: [7, 8, 9] }, &mut two);
 }
