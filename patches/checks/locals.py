@@ -11,6 +11,11 @@ The next three are for an optimized build on the backend. LLVM's is unoptimized 
   locals.py optimized-stops <locals.rs> <llvm transcript> <clif transcript>   what has no value has none there either
   locals.py optimized-asked <optimized.rs> <llvm transcript> <clif transcript>   also what the comments ask for
   locals.py instructions <optimized.rs> <llvm transcript> <clif transcript>   at every instruction
+
+The last two are for generic functions of a dependency, in a build without optimizations. LLVM's has none in the dependency either.
+
+  locals.py dependency-optimized <dependency.rs> <llvm transcript> <clif transcript>   also what the comments ask for
+  locals.py dependency <dependency.rs> <llvm transcript> <clif transcript>   what isn't shown there only for `-O` has a value
 """
 
 import difflib
@@ -124,8 +129,9 @@ class Comparison:
                 self.error(function, line, f"{name} is {value} on the backend, {list(dict.fromkeys(theirs))} on LLVM")
 
 
-def stops(source, llvm, clif, result, all_asked=True):
-    """Without `all_asked`, only what the comments say has no value."""
+def stops(source, llvm, clif, result, all_asked=True, optimized_dependency=True):
+    """Without `all_asked`, only what the comments say has no value. `?name` has none if the dependency is optimized, and its
+    value if it isn't; `!name` is only asked for in the first."""
     lines = open(source).read().splitlines()
     asked = 0
     # LLVM's debug info has frames for calls that rustc inlined, so a caller may be further out there. Every place
@@ -146,14 +152,15 @@ def stops(source, llvm, clif, result, all_asked=True):
         if not result.optimized and None not in theirs and [key[0] for key in named] != [key[0] for key in named_ours]:
             result.error(function, line, f"variables {named_ours} on the backend, {named} on LLVM")
         for name in lines[line - 1].partition("//")[2].split():
-            if not all_asked and not name.startswith("!"):
+            if not all_asked and not name.startswith("!") or not optimized_dependency and name.startswith("!"):
                 continue
+            hidden = name.startswith("!") or optimized_dependency and name.startswith("?")
             asked += 1
-            values = [value for key, value in ours.items() if key and key[0] == name.lstrip("!")]
+            values = [value for key, value in ours.items() if key and key[0] == name.lstrip("!?")]
             shown = [value for value in values if not value.startswith(NONE)]
             if not values and not all_asked:
                 continue
-            if not values or bool(shown) == name.startswith("!"):
+            if not values or bool(shown) == hidden:
                 result.error(function, line, f"`{name}` is asked for, the backend's is {values}")
     for line, text in enumerate(lines, 1):
         if re.search(r"\bstop\(\)[;,] // ", text) and not any(stop[1] == line for stop in clif):
@@ -196,13 +203,25 @@ def instructions(llvm, clif, result):
     for number, (function, line, values) in enumerate(llvm):
         after = [stop[2] for stop in llvm[number + 1 : number + 2] if stop[0] == function]
         at.setdefault((function, line), []).extend([values, *after])
-    compared = 0
+    shown = {(function, key, value) for function, _, values in llvm for key, value in values.items() if key}
+    compared, sooner = 0, {}
     for function, line, values in clif:
         if theirs := at.get((function, line)):
             compared += 1
-            # A scope can start sooner on the backend.
-            known = {key: value for key, value in values.items() if key is None or any(key in stop for stop in theirs)}
+            known = {}
+            for key, value in values.items():
+                none = value.startswith(NONE) or NO_ENUM.match(value)
+                if key is None or none or any(key in stop for stop in theirs):
+                    known[key] = value
+                # A scope can start sooner on the backend: then with a value the variable has on LLVM at another line.
+                elif (function, key, value) in shown:
+                    result.alone += 1
+                    sooner[f"{function}, line {line}: {key[0]} = {value.splitlines()[0]}"] = None
+                else:
+                    result.error(function, line, f"{key[0]} is {value} on the backend, and never on LLVM, which has none here")
             result.compare(function, line, theirs, known)
+    for text in sooner:
+        print(f"only on the backend: {text}")
     return compared
 
 
@@ -240,9 +259,17 @@ def main():
     llvm, clif = (read(path, os.path.basename(source)) for path in (llvm, clif))
     result = Comparison(mode not in ("stops", "steps"))
     least_same = 100
-    if mode in ("stops", "optimized-stops", "optimized-asked"):
-        count, what = stops(source, llvm, clif, result, mode != "optimized-stops"), "variables asked for by name"
-        least, least_same = {"stops": (100, 100), "optimized-stops": (15, 300), "optimized-asked": (30, 40)}[mode]
+    asking = {
+        "stops": (100, 100),
+        "optimized-stops": (15, 300),
+        "optimized-asked": (30, 40),
+        "dependency-optimized": (20, 8),
+        "dependency": (10, 15),
+    }
+    if mode in asking:
+        count = stops(source, llvm, clif, result, mode != "optimized-stops", mode != "dependency")
+        what = "variables asked for by name"
+        least, least_same = asking[mode]
     elif mode == "steps":
         count, least, what = steps(llvm, clif, result), 200, "lines both step through"
     elif mode == "instructions":

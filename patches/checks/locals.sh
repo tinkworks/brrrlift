@@ -8,6 +8,8 @@
 # function with many variables isn't much larger than LLVM's.
 # Then locals.rs and optimized.rs built with `-O` on the backend: what a variable shows, at each stop and, in optimized.rs, at
 # each instruction, must be what it holds there in LLVM's build without optimizations.
+# Then dependent.rs, a program without optimizations that uses dependency.rs's generic functions, with that dependency built
+# with `-O` and without: no variable shows the value of another one that rustc gave its place to.
 #
 #   locals.sh <toolchain> <backend> <empty work directory>
 set -euo pipefail
@@ -36,7 +38,7 @@ fi
 command -v python3 >/dev/null || { echo "::error::python3 is not installed"; exit 1; }
 
 mkdir -p "$work"
-cp "$here/locals.rs" "$here/optimized.rs" "$work/"
+cp "$here/locals.rs" "$here/optimized.rs" "$here/dependency.rs" "$here/dependent.rs" "$work/"
 cd "$work"
 sysroot=$(rustup run "$toolchain" rustc --print sysroot)
 
@@ -58,7 +60,7 @@ gdb_session() { # <stops, steps, addresses or instructions> <program>
   local args=(-ex 'set pagination off' -ex 'set debuginfod enabled off' -ex 'set print frame-arguments none'
     -ex 'set print elements 20' -ex 'set print symbol off') show=(-ex 'echo ==variables\n' -ex 'info args' -ex 'info locals' -ex 'echo ==end\n')
   if [[ $1 == stops ]]; then
-    args+=(-ex "break $program::stop" -ex run)
+    args+=(-ex "break ${library:-$program}::stop" -ex run)
     for ((i = 0; i < 110; i++)); do
       for f in 1 2 3; do args+=(-ex "frame $f" "${show[@]}"); done
       args+=(-ex continue)
@@ -87,7 +89,7 @@ lldb_session() { # <stops, steps, addresses or instructions> <program>
   local commands=() args=(--no-lldbinit --batch --one-line-before-file "command script import \"$sysroot/lib/rustlib/etc/lldb_lookup.py\""
     --one-line-before-file 'settings set interpreter.stop-command-source-on-error false' --source "$2.$1.lldb")
   if [[ $1 == stops ]]; then
-    commands+=("breakpoint set --name $program::stop" run)
+    commands+=("breakpoint set --name ${library:-$program}::stop" run)
     for ((i = 0; i < 110; i++)); do
       for f in 1 2 3; do commands+=("frame select $f" 'frame variable'); done
       commands+=(continue)
@@ -143,6 +145,26 @@ for b in inlined called; do
 done
 for b in llvm called; do session stops "optimized-$b"; done
 python3 -I "$here/locals.py" optimized-asked optimized.rs optimized-llvm.stops optimized-called.stops || fail=1
+
+# LLVM's dependency isn't optimized: with `-O` it would show the values of joined variables too.
+library=dependency
+dependent() { # <output> <dependency's flags> <flags of both...>
+  local out=$1 optimize=$2
+  shift 2
+  mkdir "$out-lib"
+  program=dependency
+  # shellcheck disable=SC2086 # `$optimize` is a flag or nothing.
+  compile "$out-lib/libdependency.rlib" --crate-type rlib -g $optimize "$@"
+  program=dependent
+  compile "$out" -g --extern "dependency=$out-lib/libdependency.rlib" "$@"
+  session stops "$out"
+}
+dependent dependent-llvm ''
+dependent dependent-optimized -O -Zcodegen-backend="$backend"
+dependent dependent-clif '' -Zcodegen-backend="$backend"
+python3 -I "$here/locals.py" dependency-optimized dependency.rs dependent-llvm.stops dependent-optimized.stops || fail=1
+python3 -I "$here/locals.py" dependency dependency.rs dependent-llvm.stops dependent-clif.stops || fail=1
+library=
 program=locals
 
 mkdir objects limited

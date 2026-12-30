@@ -389,6 +389,12 @@ releases need. Releases that exist now were published before the setting, so the
     that rustc inlined aren't there. A variable declared without a value (`let x;`) can show the one it gets before it is
     assigned. Builds up to `-27` of 1.99.1 and 1.100.1 have only names and types there
     ([#100](https://github.com/tinkworks/brrrlift/issues/100)).
+    A generic function of a dependency is compiled from the dependency's MIR, so in one that was built with optimizations, as
+    the standard library is, a variable that is assigned more than once has none in an unoptimized build either. LLVM shows
+    the other variable's value there: `mid` in the `merge` of a slice's `sort` is 40 where it is 100. Left, in such a function
+    of a few lines only: one that shares its place with a value without a name can show that. Builds up to `-29` show what
+    LLVM shows
+    ([#112](https://github.com/tinkworks/brrrlift/issues/112)).
     The variables that an `async` function, block or other coroutine keeps while it is suspended show in its body in
     each state, and in the code that drops it suspended, up to its last drop. Builds up to `-26` of 1.99.1 and
     1.100.1 have no value for them ([#99](https://github.com/tinkworks/brrrlift/issues/99)). A function with scopes nested more
@@ -400,6 +406,8 @@ releases need. Releases that exist now were published before the setting, so the
     differ in lldb, which shows one variant of it whatever state it is in, and so memory that holds nothing: the check only
     counts those. It also builds that program and `patches/checks/optimized.rs` with `-O` on the backend, and goes through
     the second one instruction at a time: each value must be one that LLVM's unoptimized build has at that line.
+    And it builds a program without optimizations whose dependency (`patches/checks/dependency.rs`) has them, and again
+    without.
     The code is the same as without the patch, except where an `i128` or `u128` is in registers: there Cranelift may
     choose other registers, with a move more or less, and on x86_64 a product with a constant reads it from memory.
     `patches/checks/same-code.sh` compares the other instructions of 616 functions. On aarch64 such a number has no value

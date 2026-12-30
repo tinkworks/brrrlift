@@ -2058,6 +2058,54 @@ esac
     }
 
     /// The script as `RUSTC_WRAPPER`, around a fake rustc that holds 60 MiB and runs a linker that holds 150 MiB.
+    /// `locals.py instructions` on transcripts of gdb: a variable that LLVM's build doesn't have at a line isn't left out. It
+    /// passes, and is printed, with a value that LLVM's shows for it elsewhere in the function, and is an error with another.
+    #[test]
+    fn an_instruction_with_a_variable_only_the_backend_has_is_compared_with_llvms_other_lines() {
+        const LOCALS_PY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/patches/checks/locals.py");
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("locals_instructions");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // One instruction on each of 350 lines, `late` in scope at 200 and, in another function, at 300.
+        let transcript = |at_100: &str| -> String {
+            (1..=350)
+                .map(|line| {
+                    let (function, more) = match line {
+                        100 => ("main", at_100),
+                        200 => ("main", "late = 7\n"),
+                        300 => ("other", "late = 9\n"),
+                        _ => ("main", ""),
+                    };
+                    format!("#0  optimized::{function} () at optimized.rs:{line}\n==variables\nline = {line}\n{more}==end\n")
+                })
+                .collect::<Vec<_>>()
+                .concat()
+        };
+        fs::write(dir.join("llvm"), transcript("")).unwrap();
+        let check = |at_100: &str| {
+            fs::write(dir.join("clif"), transcript(at_100)).unwrap();
+            let mut cmd = Command::new("python3");
+            let out = cmd.args(["-I", LOCALS_PY, "instructions", "optimized.rs", "llvm", "clif"]).current_dir(&dir).output().unwrap();
+            (out.status.code(), text(&out.stdout) + &text(&out.stderr))
+        };
+        let (code, said) = check("late = 7\n");
+        assert_eq!(code, Some(0), "{said}");
+        assert!(said.contains("only on the backend: main, line 100: late = 7\n"), "{said}");
+        assert!(said.contains(" 1 times only there"), "{said}");
+        let (code, said) = check("late = <optimized out>\n");
+        assert_eq!(code, Some(0), "{said}");
+        assert!(said.contains(" 1 times none on the backend"), "{said}");
+        for (what, variable) in [
+            ("a value LLVM's never shows", "late = 987654\n"),
+            ("a name LLVM's never shows", "not_there = 7\n"),
+            ("another function's value", "late = 9\n"),
+        ] {
+            let (code, said) = check(variable);
+            assert_eq!(code, Some(1), "{what}: {said}");
+            assert!(said.contains("::error::main, line 100: "), "{what}: {said}");
+        }
+    }
+
     #[test]
     fn the_memory_wrapper_records_rustc_and_its_link_apart_and_exits_as_rustc_did() {
         use std::os::unix::process::ExitStatusExt;
