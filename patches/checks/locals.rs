@@ -3,7 +3,12 @@
 // is at says what the backend must show there: `name` has LLVM's value, `!name` has none. For every other variable it may say either, but never another value than LLVM's.
 // A number or pointer is asked for only where the code still needs it: after that the backend no longer keeps it.
 #![allow(dead_code, unused_assignments, unused_variables)]
+#![feature(coroutines, coroutine_trait, stmt_expr_attributes)]
+use std::future::Future;
 use std::hint::black_box;
+use std::ops::{Coroutine, CoroutineState};
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
 
 #[inline(never)]
 fn stop() {
@@ -362,6 +367,159 @@ impl Counter {
     }
 }
 
+/// Suspends once.
+struct Later(bool);
+impl Future for Later {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        if std::mem::replace(&mut self.0, true) { Poll::Ready(()) } else { Poll::Pending }
+    }
+}
+
+/// Polls `future` to its end, or `most` times and then drops it.
+fn poll(future: impl Future<Output = ()>, most: u32) {
+    let mut future = Box::pin(future);
+    for _ in 0..most {
+        if future.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready() {
+            break;
+        }
+    }
+}
+
+async fn kept(number: u32, text: String, pair: Pair) {
+    let sum = number + 1;
+    let late: u64;
+    let list = vec![1u8, 2];
+    stop(); // sum text pair list !late
+    Later(false).await;
+    stop(); // sum text pair list !late
+    let taken = list;
+    Later(false).await;
+    late = black_box(3);
+    stop(); // sum text pair !list taken late
+    Later(false).await;
+    stop(); // sum text pair !list taken late
+    drop(text);
+    Later(false).await;
+    stop(); // sum !text pair taken late
+    black_box((number, sum, pair, &taken, late));
+}
+
+async fn branches(which: bool, loud: Loud) {
+    let late: Large;
+    if which {
+        let here = [7u64; 4];
+        Later(false).await;
+        stop(); // here !late which loud
+        black_box(&here);
+        drop(loud);
+        Later(false).await;
+        stop(); // here !late which !loud
+        late = Large { id: 4, name: String::from("late"), data: [here[0] as u32; 6] };
+    } else {
+        let there = [Pair { first: 5, second: 6 }; 3];
+        Later(false).await;
+        stop(); // there !late which loud
+        late = Large { id: there[0].first, name: String::from("other"), data: [8; 6] };
+    }
+    Later(false).await;
+    stop(); // late which !loud
+    black_box(&late);
+}
+
+async fn rounds(limit: u32) {
+    let mut total = 0;
+    for i in 0..limit {
+        let each: u32;
+        let row: [u64; 5];
+        stop(); // i total limit !each !row
+        Later(false).await;
+        stop(); // i total limit !each !row
+        each = i * 2;
+        row = [u64::from(i); 5];
+        total += each;
+        Later(false).await;
+        stop(); // i total limit each row
+        black_box((each, &row));
+    }
+    stop(); // total limit
+    Later(false).await;
+    black_box(total);
+}
+
+async fn borrowed(numbers: &[u32], count: &mut u32) {
+    let first = &numbers[0];
+    let own = [*first; 3];
+    let inside = &own[1..];
+    Later(false).await;
+    *count += 1;
+    stop(); // numbers count first own inside
+    black_box((first, inside, count));
+}
+
+async fn outer(name: &str) {
+    let mut count = 7;
+    let before = String::from(name);
+    borrowed(&[4, 5], &mut count).await; // name count before
+    stop(); // name count before
+    let captured = Small { a: 21, b: 22 };
+    let block = async {
+        let own = u64::from(captured.a);
+        Later(false).await;
+        stop(); // own captured before
+        black_box((own, &captured, &before));
+    };
+    block.await;
+    let owned = Pair { first: 23, second: 24 };
+    let block = async move {
+        stop(); // owned before
+        Later(false).await;
+        stop(); // owned before
+        let length = before.len();
+        Later(false).await;
+        stop(); // owned before length
+        black_box((&owned, length));
+    };
+    block.await;
+    stop(); // name count captured !before owned
+    black_box((name, count, &captured, &owned));
+}
+
+/// Dropped in its first or its second state: each `Loud` then stops with this function's last line around it.
+async fn dropped(number: u64, text: String) {
+    let first = Loud(31);
+    let pair = Pair { first: number, second: 32 };
+    Later(false).await;
+    let second = Loud(33);
+    let array = [number; 3];
+    Later(false).await;
+    let never = Loud(34);
+    black_box((&first, pair, &second, array, &never, &text));
+} // number text
+
+fn yields(start: u32) {
+    let text = "yielded";
+    let mut coroutine = #[coroutine]
+    move |by: u32| {
+        let next = start + by;
+        stop(); // next by start text
+        black_box(by);
+        let sent = yield next;
+        let both = [next, sent];
+        stop(); // next sent both start text
+        let last = yield sent;
+        stop(); // next sent last both start text
+        black_box((next, sent, last, both, start, text));
+    };
+    let first = Pin::new(&mut coroutine).resume(1);
+    let mut moved = coroutine;
+    let second = Pin::new(&mut moved).resume(2);
+    let end = Pin::new(&mut moved).resume(3);
+    stop(); // start
+    assert!(matches!((first, second, end), (CoroutineState::Yielded(_), CoroutineState::Yielded(2), CoroutineState::Complete(()))));
+    black_box(start);
+}
+
 fn main() {
     let large = Large { id: 1 << 40, name: String::from("large"), data: [1, 2, 3, 4, 5, 6] };
     scalars(-1, -300, 70_000, 1 << 40, 3 << 100, true, 'é', 1.25, -2.5);
@@ -404,4 +562,12 @@ fn main() {
     let mut counter = Counter { value: 3 };
     black_box(counter.add(4));
     black_box(counter.finish());
+    poll(kept(50, String::from("kept"), Pair { first: 51, second: 52 }), 9);
+    poll(branches(black_box(true), Loud(60)), 9);
+    poll(branches(black_box(false), Loud(61)), 9);
+    poll(rounds(2), 9);
+    poll(outer("outer"), 9);
+    poll(dropped(70, String::from("first")), 1);
+    poll(dropped(71, String::from("second")), 2);
+    yields(80);
 }

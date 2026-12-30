@@ -380,12 +380,14 @@ releases need. Releases that exist now were published before the setting, so the
     available>`): none before it is assigned, after it or a part of it is moved, after it is dropped, and, for a
     number, pointer or pair kept in registers, once the code no longer needs all of it. LLVM's debug builds keep every
     variable to the end of the function, so they show more, and also what is in memory before a variable is assigned
-    and after it is moved. Without a value yet: variables an `async` block or other coroutine keeps, and all of them in
-    an optimized build, where only names and types are there. A function with scopes nested more than 2,000 deep (each
-    `let` is one) has no variables. A closure that uses only what is behind a `&str`, slice, `&dyn` or `Box` of one captures that: its variable
-    is a `str`, without a length, so gdb prints its address, as on LLVM. Builds up to `-25` show no value for it
-    ([#98](https://github.com/tinkworks/brrrlift/issues/98)).
-    `patches/checks/locals.sh` stops a program 71 times and steps through all of it, and fails if the backend's
+    and after it is moved. Without a value yet: all variables in an optimized build, where only names and types are there.
+    The variables that an `async` function, block or other coroutine keeps while it is suspended show in its body in
+    each state, and in the code that drops it suspended, up to its last drop. Backends without the fix of
+    [#99](https://github.com/tinkworks/brrrlift/issues/99) have no value for them. A function with scopes nested more
+    than 2,000 deep (each `let` is one) has no variables. A closure that uses only what is behind a `&str`, slice,
+    `&dyn` or `Box` of one captures that: its variable is a `str`, without a length, so gdb prints its address, as on
+    LLVM. Builds up to `-25` show no value for it ([#98](https://github.com/tinkworks/brrrlift/issues/98)).
+    `patches/checks/locals.sh` stops a program 104 times and steps through all of it, and fails if the backend's
     build shows another value than LLVM's; where LLVM's has none, it prints the backend's. The code is the same as
     without the patch. nagz's test build (`cargo test --workspace --no-run`, `debug = "full"`, not incremental, nagz at
     `0141d80`, 1.100.1, 2 cores of a 16-core Mac in use by other builds, 2026-12-22, median of 3) takes 20.9 s, 19.8 s

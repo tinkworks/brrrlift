@@ -55,7 +55,7 @@ Builds and installs upstream's Cranelift codegen backend for each pinned Rust to
   type patch 0006 describes, printed in gdb and lldb on LLVM's build and the backend's; 15 function items and enums with a
   128-bit tag, which must show what the source says; and `llvm-dwarfdump --verify` on the backend's objects. Must not break:
   a type the backend can't describe shows as its bytes, never as a wrong value.
-- `patches/checks/locals.sh`, `locals.rs`, `locals.py`: arguments and local variables, stopped at calls and stepped
+- `patches/checks/locals.sh`, `locals.rs`, `locals.py`: arguments and local variables, a coroutine's too, stopped at calls and stepped
   through, in gdb and lldb on LLVM's build and the backend's, and the addresses of captured `str`s, slices and `dyn`s.
   Must not break: a variable shows its value or that it has
   none, never bytes that aren't its value; and debug info doesn't grow with the square of a function's `let`s.
