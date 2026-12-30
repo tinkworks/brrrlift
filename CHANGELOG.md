@@ -85,6 +85,9 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
 - gdb and lldb show an `i128` or `u128` argument or variable that is in registers, where they said it has no value
   ([#97](https://github.com/tinkworks/brrrlift/issues/97)). It needs a build later than `-24`, or one built with this
   version.
+- aarch64: full debuginfo no longer makes an `&`, `|` or `^` of an `i128` or `u128` with a complement two instructions longer
+  in an unoptimized program built with the backend ([#105](https://github.com/tinkworks/brrrlift/issues/105)). It needs
+  a build with this version's patches.
 - x86_64: a program that calls an AVX-512 or AVX512-FP16 `min` or `max` (`_mm512_min_ps`, `_mm_mask_min_ss`, `_mm_min_ph`
   and their siblings) or `_mm_minpos_epu16` no longer aborts on the backend
   ([#58](https://github.com/tinkworks/brrrlift/issues/58)). It needs a build that has patch 0011, or one built with this

@@ -161,7 +161,7 @@ diff --git a/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs b/compi
 new file mode 100644
 --- /dev/null
 +++ b/compiler/rustc_codegen_cranelift/src/debuginfo/variables.rs
-@@ -0,0 +1,2521 @@
+@@ -0,0 +1,2539 @@
 +//! Debuginfo for arguments and local variables: `DW_TAG_formal_parameter` and `DW_TAG_variable` in
 +//! their lexical scopes, with full debuginfo only, as from the LLVM backend.
 +//!
@@ -181,9 +181,10 @@ new file mode 100644
 +//!   instructions the register allocator may move other values to where this one was, and Cranelift's range goes
 +//!   on over that ([`overwritten`]).
 +//!
-+//! None of it changes the code: labels and source locations are all that differ, and for an `i128` or
-+//! `u128` instructions that become no code ([`Tracker::split_values`]). An SSA value nothing needs any more
-+//! is gone, though, and with it the variable, until it is assigned again.
++//! None of it changes what the code does: labels and source locations are all that differ, and for an `i128`
++//! or `u128` instructions that become no code ([`Tracker::split_values`]). With those the register allocator may
++//! choose other registers, and on x86-64 a product with a constant reads it from memory. An SSA value nothing
++//! needs any more is gone, though, and with it the variable, until it is assigned again.
 +//!
 +//! Statements are told apart by their *point*, a number for each statement and terminator in the order of
 +//! the MIR. Every instruction's source location names a [`Run`], which has the point.
@@ -209,8 +210,8 @@ new file mode 100644
 +use cranelift_codegen::cursor::{Cursor, FuncCursor};
 +use cranelift_codegen::flowgraph::ControlFlowGraph;
 +use cranelift_codegen::ir::{
-+    InstructionData, Opcode, RelSourceLoc, StackSlot, ValueDef, ValueLabel, ValueLabelAssignments,
-+    ValueLabelStart,
++    DataFlowGraph, InstructionData, Opcode, RelSourceLoc, StackSlot, ValueDef, ValueLabel,
++    ValueLabelAssignments, ValueLabelStart,
 +};
 +use cranelift_codegen::isa::TargetIsa;
 +use cranelift_codegen::{CompiledCode, LabelValueLoc};
@@ -441,6 +442,8 @@ new file mode 100644
 +    placed: bool,
 +    /// Whether Cranelift optimizes the function.
 +    optimized: bool,
++    /// Whether the code is for aarch64.
++    aarch64: bool,
 +    /// With optimizations only.
 +    memory: Memory,
 +    tracked: DenseBitSet<Local>,
@@ -489,6 +492,7 @@ new file mode 100644
 +                && matches!(tcx.sess.target.arch, Arch::X86_64 | Arch::AArch64)
 +                && tcx.data_layout.endian == rustc_abi::Endian::Little,
 +            optimized,
++            aarch64: tcx.sess.target.arch == Arch::AArch64,
 +            memory: Memory::default(),
 +            tracked,
 +            effects,
@@ -1618,6 +1622,9 @@ new file mode 100644
 +                let dfg = &mut func.dfg;
 +                for index in 0..dfg.inst_args(inst).len() {
 +                    let value = dfg.resolve_aliases(dfg.inst_args(inst)[index]);
++                    if self.aarch64 && folds_complement(dfg, inst, value) {
++                        continue;
++                    }
 +                    if let Some(&joined) = joined.get(&value) {
 +                        dfg.inst_args_mut(inst)[index] = joined;
 +                    }
@@ -1851,6 +1858,17 @@ new file mode 100644
 +        Opcode::Isplit => args.all(|by| by == Some(Opcode::Imul)),
 +        _ => false,
 +    }
++}
++
++/// Whether Cranelift makes one instruction for each half of this one and of the one that made this operand,
++/// as it does on aarch64: an and, or or xor with a complement, and the complement of a xor. The other operand
++/// of such an instruction isn't looked at, so it can be an `iconcat`.
++fn folds_complement(dfg: &DataFlowGraph, inst: Inst, operand: Value) -> bool {
++    let ValueDef::Result(made_by, _) = dfg.value_def(operand) else { return false };
++    matches!(
++        (dfg.insts[inst].opcode(), dfg.insts[made_by].opcode()),
++        (Opcode::Band | Opcode::Bor | Opcode::Bxor, Opcode::Bnot) | (Opcode::Bnot, Opcode::Bxor)
++    )
 +}
 +
 +/// The registers debuginfo needs to know about, by their DWARF numbers.
