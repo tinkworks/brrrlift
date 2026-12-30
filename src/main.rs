@@ -231,7 +231,7 @@ fn limit_backends(dir: &Path, vars: &[(&'static str, OsString)], toolchain: Opti
         Ok(Some(n)) => {
             // Without the tag cargo didn't make the directory, so other files may be in it: cleaning removes those too.
             let tagged = has_cachedir_tag(dir);
-            let clean = plan::clean_command(toolchain, args, tagged);
+            let clean = plan::clean_command(toolchain, args, tagged, plan::Shell::HOST);
             let all = if tagged { "" } else { ", and every other file in that directory (it has no valid CACHEDIR.TAG)" };
             if n > MOST_BACKENDS {
                 return Err(format!(

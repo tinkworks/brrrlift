@@ -33,7 +33,8 @@ User-visible changes, in the [Keep a Changelog](https://keepachangelog.com/en/1.
   fresh. The old crates stay beside the new ones; `brrrlift cargo` says when there are some, and how to remove them.
   A target directory takes 5 backends: `brrrlift cargo` refuses a sixth until it is cleaned. The command it names for
   that can be pasted into a shell, also for a path with a space
-  ([#102](https://github.com/tinkworks/brrrlift/issues/102)).
+  ([#102](https://github.com/tinkworks/brrrlift/issues/102)), and on Windows into `cmd.exe`, except the one that
+  sets `CARGO_TARGET_DIR` ([#116](https://github.com/tinkworks/brrrlift/issues/116)).
   The first `--all-cranelift` build with this version compiles everything once.
 - `brrrlift cargo` or `env` inside a `brrrlift env` environment, or in a test that `brrrlift cargo` runs, no longer makes
   brrrlift its own inner wrapper, which started itself without end.
