@@ -229,18 +229,21 @@ fn limit_backends(dir: &Path, vars: &[(&'static str, OsString)], toolchain: Opti
     match note_backend(dir, &backend_id(backend)?) {
         Ok(None) => {}
         Ok(Some(n)) => {
-            let clean = plan::clean_command(toolchain, args);
+            // Without the tag cargo didn't make the directory, so other files may be in it: cleaning removes those too.
+            let tagged = has_cachedir_tag(dir);
+            let clean = plan::clean_command(toolchain, args, tagged);
+            let all = if tagged { "" } else { ", and every other file in that directory (it has no valid CACHEDIR.TAG)" };
             if n > MOST_BACKENDS {
                 return Err(format!(
                     "{} may hold the crates of {MOST_BACKENDS} backends, and this one is new there: no more may pile up. \
-                     `{clean}` removes them all, when no build or test runs there; or give this \
+                     `{clean}` removes them all{all}, when no build or test runs there; or give this \
                      build another target directory",
                     dir.display()
                 )
                 .into());
             }
             eprintln!(
-                "brrrlift: {} may hold the crates of {n} backends: `{clean}` removes them all, \
+                "brrrlift: {} may hold the crates of {n} backends: `{clean}` removes them all{all}, \
                  when no build or test runs there (at most {MOST_BACKENDS} may build there)",
                 dir.display()
             );
@@ -553,6 +556,12 @@ fn claim_target_dir(dir: &Path, mode: plan::Mode, link: impl Fn(&Path, &Path) ->
 /// A `CACHEDIR.TAG` (<https://bford.info/cachedir/>), known by its first line: `cargo clean --target-dir` deletes no directory
 /// without one, and backup tools skip one that has it.
 const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# Created by brrrlift, for cargo's target directory.\n";
+
+/// Whether `dir` has a `CACHEDIR.TAG` that cargo takes for one: by its signature, the start of its first line.
+fn has_cachedir_tag(dir: &Path) -> bool {
+    let signature = CACHEDIR_TAG.lines().next().unwrap_or_default();
+    fs::read(dir.join("CACHEDIR.TAG")).is_ok_and(|tag| tag.starts_with(signature.as_bytes()))
+}
 
 /// The property list "com.apple.backupd", in hex: the value of the attribute that keeps a folder out of Time Machine.
 const BACKUP_EXCLUDED: &str = "62706c6973743030\

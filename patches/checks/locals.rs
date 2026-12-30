@@ -52,7 +52,7 @@ impl Drop for Loud {
 }
 
 fn scalars(i: i8, j: i16, k: i32, l: i64, u: u128, b: bool, c: char, f: f32, d: f64) {
-    stop(); // i j k l b c f d
+    stop(); // i j k l u b c f d
     let sum = l + i as i64;
     let half = d / 2.0;
     stop(); // sum half l d
@@ -281,6 +281,33 @@ fn used_up(n: u64) {
     stop(); // !n
 }
 
+// 128-bit integers, which are in two registers: arguments, and values that are computed, extended and constant.
+fn wide(a: i128, b: u128, small: u64, near: i32) {
+    let sum = a + 1;
+    let extended = u128::from(small);
+    let negative = i128::from(near);
+    let number = 0x0123_4567_89ab_cdef_1122_3344_5566_7788u128;
+    let pair = (b, small);
+    stop(); // a b small sum extended negative number pair
+    black_box((a, b, small, sum, extended));
+    black_box((negative, number, pair));
+}
+
+fn wide_looped(mut total: u128) {
+    for i in 0..3 {
+        total = total + total + i;
+        stop(); // total i
+        black_box(i);
+    }
+    black_box(total);
+}
+
+#[inline(never)]
+fn wide_used_up(n: u128) {
+    black_box((n ^ 0xffff, n + 3, n + 5, n + 7, n + 9));
+    stop(); // !n
+}
+
 struct Counter {
     value: u32,
 }
@@ -486,6 +513,9 @@ fn main() {
     field_assigned(black_box(true));
     field_assigned(black_box(false));
     passed_on(black_box(20));
+    wide(black_box(-(5 << 100)), black_box(7 << 90), black_box(8), black_box(-9));
+    wide_looped(black_box(1 << 70));
+    wide_used_up(black_box(1 << 80));
     let mut counter = Counter { value: 3 };
     black_box(counter.add(4));
     black_box(counter.finish());

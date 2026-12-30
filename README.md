@@ -199,7 +199,12 @@ answers cargo, which is part of every crate's fingerprint; the same bytes instal
   still need them. When a new backend builds where others did, `brrrlift cargo` says how many there may be and what
   removes them: `brrrlift cargo --all-cranelift clean`. A target directory takes 5 backends: `brrrlift cargo` refuses to
   build with a sixth there (exit 1) until it is cleaned, or in another target directory. Builds with `brrrlift env` go to
-  the same `target/brrrlift` and are neither counted nor refused.
+  the same `target/brrrlift` and are neither counted nor refused. A backend is counted before cargo runs, so a build that
+  cargo then rejects (an unknown flag) takes one of the 5 places too. Commands that compile nothing (`cargo fmt`,
+  `cargo pkgid`) are neither counted nor refused.
+- cargo refuses to clean a directory that `--target-dir` names when it has no valid `CACHEDIR.TAG`, as one that was there before
+  the first build. `brrrlift cargo` then names `CARGO_TARGET_DIR=DIR brrrlift cargo --all-cranelift clean`, which works
+  there, and removes every other file in the directory too.
 - With a beta compiler and a backend built here again at the same path, every crate is compiled again, but rustc may take
   parts from the old backend's incremental files: remove `target/brrrlift/debug/incremental`, or set `CARGO_INCREMENTAL=0`.
 
@@ -373,20 +378,20 @@ releases need. Releases that exist now were published before the setting, so the
   - With patch 0008 both debuggers show a function's arguments and local variables, in their scopes, in a build with full
     debuginfo and without optimizations. A variable has its value or none (gdb: `<optimized out>`, lldb: `<variable not
     available>`): none before it is assigned, after it or a part of it is moved, after it is dropped, and, for a
-    number, pointer or pair kept in a register, once the code no longer needs it. LLVM's debug builds keep every
+    number, pointer or pair kept in registers, once the code no longer needs all of it. LLVM's debug builds keep every
     variable to the end of the function, so they show more, and also what is in memory before a variable is assigned
-    and after it is moved. Without a value yet: an `i128` or `u128` that isn't in memory, a `str`, slice or `dyn` that a
-    closure captured, and all of them in an optimized build, where only names and types are there. The variables that an
-    `async` function, block or other coroutine keeps while it is suspended show in its body in each state, and in the
-    code that drops it suspended, up to its last drop. Backends without the fix of
-    [#99](https://github.com/tinkworks/brrrlift/issues/99) have no value for them. A function with scopes nested more
-    than 2,000 deep (each `let` is one) has no variables. `patches/checks/locals.sh` stops a program 96 times and steps
-    through all of it, and fails if the backend's
+    and after it is moved. Without a value yet: a `str`, slice or `dyn` that a closure captured, and all of them in an
+    optimized build, where only names and types are there. The variables that an `async` function, block or other
+    coroutine keeps while it is suspended show in its body in each state, and in the code that drops it suspended, up to
+    its last drop. Backends without the fix of [#99](https://github.com/tinkworks/brrrlift/issues/99) have no value for
+    them. A function with scopes nested more than 2,000 deep (each `let` is one) has no variables.
+    `patches/checks/locals.sh` stops a program 101 times and steps through all of it, and fails if the backend's
     build shows another value than LLVM's; where LLVM's has none, it prints the backend's. The code is the same as
     without the patch. nagz's test build (`cargo test --workspace --no-run`, `debug = "full"`, not incremental, nagz at
     `0141d80`, 1.100.1, 2 cores of a 16-core Mac in use by other builds, 2026-12-22, median of 3) takes 20.9 s, 19.8 s
     without the patch and 27.2 s on LLVM; its objects and rlibs are 436 MB, 373 MB and 521 MB. Builds before the patch have
-    no variables at all ([#36](https://github.com/tinkworks/brrrlift/issues/36)).
+    no variables at all ([#36](https://github.com/tinkworks/brrrlift/issues/36)), and those up to `-24` of 1.99.1 and
+    1.100.1 no value for an `i128` or `u128` in registers ([#97](https://github.com/tinkworks/brrrlift/issues/97)).
   - With patch 0006 both debuggers print a static of these types as on LLVM: structs, tuple structs, generic and
     packed ones, enums (fieldless, with fields, with negative tags, niche-encoded like `Option<&T>` and
     `Option<Option<bool>>`), unions, references, raw pointers, `Box`, `&str`, slices, trait objects, function

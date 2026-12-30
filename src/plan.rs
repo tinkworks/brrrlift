@@ -257,14 +257,65 @@ fn wants_bitcode(args: &[String]) -> bool {
     lto || (!query && last("embed-bitcode").is_none_or(on))
 }
 
-/// Whether cargo may compile something for `args`. Only cargo's own commands that never do are named (an alias can't
-/// replace one), and only in first place, after a `+toolchain`: anything else counts as a build.
+/// cargo's commands that never compile. An alias can't replace one of cargo's own; one named `fmt` does replace it, and
+/// what that compiles is neither counted nor made to wait.
+const COMPILES_NOTHING: &[&str] = &[
+    "add",
+    "clean",
+    "config",
+    "fetch",
+    "fmt",
+    "generate-lockfile",
+    "help",
+    "info",
+    "init",
+    "locate-project",
+    "login",
+    "logout",
+    "metadata",
+    "new",
+    "owner",
+    "pkgid",
+    "read-manifest",
+    "remove",
+    "report",
+    "search",
+    "tree",
+    "uninstall",
+    "update",
+    "vendor",
+    "verify-project",
+    "version",
+    "yank",
+];
+
+/// Whether cargo may compile something for `args`: not for a command in `COMPILES_NOTHING`, nor where an option before the
+/// command asks for text (`--version`). An option that isn't known here counts as a build, as its value may look like a
+/// command.
 pub(crate) fn compiles(args: &[OsString]) -> bool {
-    let first = args.iter().find(|a| !a.as_encoded_bytes().starts_with(b"+")).and_then(|a| a.to_str());
-    !matches!(
-        first,
-        Some("-V" | "--version" | "version" | "-h" | "--help" | "help" | "--list" | "clean" | "fetch" | "metadata" | "tree" | "update")
-    )
+    let mut args = args.iter().map(|a| a.to_str().unwrap_or_default()).skip_while(|a| a.starts_with('+'));
+    while let Some(arg) = args.next() {
+        match arg {
+            "--version" | "--help" | "--list" | "--explain" => return false,
+            "--verbose" | "--quiet" | "--locked" | "--offline" | "--frozen" => {}
+            "--color" | "--config" | "-Z" | "-C" => {
+                args.next();
+            }
+            _ if ["--color=", "--config=", "-Z", "-C"].iter().any(|option| arg.starts_with(option)) => {}
+            _ if arg.starts_with("--explain=") => return false,
+            // Short ones may be written together: `-vV`.
+            _ => match arg.strip_prefix('-') {
+                Some(short) if !short.is_empty() && short.chars().all(|c| "vqVh".contains(c)) => {
+                    if short.contains(['V', 'h']) {
+                        return false;
+                    }
+                }
+                Some(_) => return true,
+                None => return !COMPILES_NOTHING.contains(&arg),
+            },
+        }
+    }
+    true
 }
 
 /// cargo's options `name` in `args`, as (value, the arguments that say it): `--name value` and `--name=value`, up to a
@@ -289,14 +340,18 @@ pub(crate) fn target_dir_flag(args: &[OsString]) -> Option<OsString> {
 }
 
 /// The command that empties the target directory a `--all-cranelift` build with `toolchain` and `args` used. It finds the
-/// compiler, its backend and the workspace as that build did, so it repeats what named them.
-pub(crate) fn clean_command(toolchain: Option<&str>, args: &[OsString]) -> String {
-    let mut out = String::from("brrrlift cargo");
+/// compiler, its backend and the workspace as that build did, so it repeats what named them. For a directory that is not
+/// `tagged` with a `CACHEDIR.TAG`, `CARGO_TARGET_DIR` names it: cargo refuses to clean one that `--target-dir` names.
+pub(crate) fn clean_command(toolchain: Option<&str>, args: &[OsString], tagged: bool) -> String {
+    let mut out = match target_dir_flag(args) {
+        Some(dir) if !tagged => format!("CARGO_TARGET_DIR={} brrrlift cargo", dir.display()),
+        _ => String::from("brrrlift cargo"),
+    };
     if let Some(t) = toolchain {
         out += &format!(" --toolchain {t}");
     }
     out += " --all-cranelift clean";
-    for name in ["--manifest-path", "--target-dir"] {
+    for name in ["--manifest-path", "--target-dir"].into_iter().filter(|name| tagged || *name != "--target-dir") {
         if let Some((value, _)) = cargo_options(args, name).first() {
             out += &format!(" {name} {}", value.display());
         }
@@ -595,10 +650,35 @@ mod tests {
 
     #[test]
     fn a_command_that_never_compiles_is_told_from_a_build() {
-        for no in [&["--version"][..], &["+1.99.1", "clean", "--target-dir", "x"], &["metadata"]] {
+        for no in [
+            &["--version"][..],
+            &["-vV"],
+            &["-v", "--help"],
+            &["--explain", "E0001"],
+            &["+1.99.1", "clean", "--target-dir", "x"],
+            &["metadata"],
+            &["fmt", "--check"],
+            &["pkgid"],
+            &["locate-project"],
+            &["-q", "clean"],
+            &["-vv", "--locked", "clean"],
+            &["--color", "always", "--config", "build", "-Zunstable-options", "-C", "test", "clean"],
+            &["--color=always", "--config=a=1", "pkgid"],
+        ] {
             assert!(!compiles(&os(no)), "{no:?}");
         }
-        for yes in [&[][..], &["build"], &["nextest", "run"], &["test", "clean"], &["-q", "clean"], &["+1.99.1"]] {
+        for yes in [
+            &[][..],
+            &["build"],
+            &["nextest", "run"],
+            &["test", "clean"],
+            &["-v", "test", "clean"],
+            &["--config", "clean", "build"],
+            &["--new-option", "clean"],
+            &["-", "clean"],
+            &["run", "fmt", "--help"],
+            &["+1.99.1"],
+        ] {
             assert!(compiles(&os(yes)), "{yes:?}");
         }
     }
@@ -639,10 +719,14 @@ mod tests {
 
     #[test]
     fn the_clean_command_names_the_builds_toolchain_workspace_and_directory() {
-        assert_eq!(clean_command(None, &os(&["build"])), "brrrlift cargo --all-cranelift clean");
-        assert_eq!(clean_command(Some("1.99.1"), &os(&["build"])), "brrrlift cargo --toolchain 1.99.1 --all-cranelift clean");
+        assert_eq!(clean_command(None, &os(&["build"]), true), "brrrlift cargo --all-cranelift clean");
+        assert_eq!(clean_command(Some("1.99.1"), &os(&["build"]), true), "brrrlift cargo --toolchain 1.99.1 --all-cranelift clean");
         let args = os(&["test", "--target-dir=mine", "--manifest-path", "d/Cargo.toml", "--", "--manifest-path", "no"]);
-        assert_eq!(clean_command(None, &args), "brrrlift cargo --all-cranelift clean --manifest-path d/Cargo.toml --target-dir mine");
+        let tagged = "brrrlift cargo --all-cranelift clean --manifest-path d/Cargo.toml --target-dir mine";
+        assert_eq!(clean_command(None, &args, true), tagged);
+        let untagged = "CARGO_TARGET_DIR=mine brrrlift cargo --all-cranelift clean --manifest-path d/Cargo.toml";
+        assert_eq!(clean_command(None, &args, false), untagged);
+        assert_eq!(clean_command(None, &os(&["build"]), false), "brrrlift cargo --all-cranelift clean", "no flag to replace");
     }
 
     #[test]
