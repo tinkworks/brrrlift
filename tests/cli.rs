@@ -796,6 +796,11 @@ mod unix {
             assert!(err.contains("of 5 backends, and this one is new there") && !err.contains("Checking"), "{err}");
             assert!(err.contains("`brrrlift cargo --all-cranelift clean`"), "{err}");
         }
+        // What compiles nothing still runs there, options before the command or not.
+        for args in [&["pkgid"][..], &["-v", "locate-project"], &["fmt", "--version"]] {
+            let out = s.run(&[&["cargo", "--all-cranelift"], args].concat());
+            assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        }
         assert!(s.run(&["cargo", "--all-cranelift", "check", "--quiet", "--target-dir", "other"]).status.success());
         // Every backend's are there still, and nothing is said about one that built here before.
         s.replace_backend("2");
@@ -825,6 +830,30 @@ mod unix {
         fs::create_dir_all(s.ws.join("mine/brrrlift-backends")).unwrap();
         let out = check();
         assert!(out.status.success() && text(&out.stderr).contains("can't note the backend in mine"), "{}", text(&out.stderr));
+    }
+
+    /// cargo cleans no directory that `--target-dir` names and that it didn't make: the command that is named must work there,
+    /// and say what else it removes.
+    #[test]
+    fn a_full_directory_that_was_there_before_can_be_cleaned_as_the_refusal_says() {
+        let s = Switch::new(small_workspace("untagged_directory"));
+        fs::create_dir_all(s.ws.join("mine")).unwrap();
+        fs::write(s.ws.join("mine/notes"), "not cargo's").unwrap();
+        let check = || s.run(&["cargo", "--all-cranelift", "check", "--quiet", "--target-dir", "mine"]);
+        for n in 1..=6 {
+            s.replace_backend(&n.to_string());
+            let out = check();
+            let err = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(i32::from(n == 6)), "{n}: {err}");
+            let named =
+                "`CARGO_TARGET_DIR=mine brrrlift cargo --all-cranelift clean` removes them all, and every other file in that directory";
+            assert_eq!(err.contains(named), n > 1, "{n}: {err}");
+        }
+        let out = s.command(&["cargo", "--all-cranelift", "clean"]).env("CARGO_TARGET_DIR", "mine").output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        assert!(!s.ws.join("mine").exists());
+        let out = check();
+        assert!(out.status.success(), "{}", text(&out.stderr));
     }
 
     /// The command must find the compiler, its backend and the workspace that the build found.
