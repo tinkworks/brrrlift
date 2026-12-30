@@ -205,7 +205,9 @@ answers cargo, which is part of every crate's fingerprint; the same bytes instal
 - cargo refuses to clean a directory that `--target-dir` names when it has no valid `CACHEDIR.TAG` (a symlink is none), as
   one that was there before the first build. `brrrlift cargo` then names
   `CARGO_TARGET_DIR=DIR brrrlift cargo --all-cranelift clean`, which works there, and removes every other file in the
-  directory too.
+  directory too. That line is for a POSIX shell, on Windows too (Git Bash). In `cmd.exe`, run `set "CARGO_TARGET_DIR=DIR"`
+  first, then the rest of the line, with double quotes for single ones; the variable stays set in that window. The
+  command brrrlift names for any other directory is quoted for `cmd.exe` on Windows.
 - With a beta compiler and a backend built here again at the same path, every crate is compiled again, but rustc may take
   parts from the old backend's incremental files: remove `target/brrrlift/debug/incremental`, or set `CARGO_INCREMENTAL=0`.
 

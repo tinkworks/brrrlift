@@ -339,28 +339,55 @@ pub(crate) fn target_dir_flag(args: &[OsString]) -> Option<OsString> {
     cargo_options(args, "--target-dir").into_iter().next().map(|(dir, _)| dir)
 }
 
-/// `value` as one word of a POSIX shell: as it is when no shell reads anything in it, else in single quotes.
-fn shell_word(value: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+=:,@%".contains(c);
-    if !value.is_empty() && value.chars().all(plain) { value.into() } else { format!("'{}'", value.replace('\'', r"'\''")) }
+/// Whose quoting a command to paste follows.
+#[derive(Clone, Copy)]
+pub(crate) enum Shell {
+    Posix,
+    /// `cmd.exe`, to which `'` is no quote.
+    Cmd,
+}
+
+impl Shell {
+    pub(crate) const HOST: Self = if cfg!(windows) { Self::Cmd } else { Self::Posix };
+
+    /// `value` as one word: as it is when the shell reads nothing in it, else in quotes. No quotes keep `cmd.exe` from
+    /// putting a variable's value for `%NAME%`.
+    fn word(self, value: &str) -> String {
+        let plain = |c: char| {
+            c.is_ascii_alphanumeric()
+                || match self {
+                    Self::Posix => "/._-+=:,@%".contains(c),
+                    Self::Cmd => r"\/._-+:".contains(c),
+                }
+        };
+        if !value.is_empty() && value.chars().all(plain) {
+            return value.into();
+        }
+        match self {
+            Self::Posix => format!("'{}'", value.replace('\'', r"'\''")),
+            // The program reads `\"` as a quote of the value, so the backslashes before the closing one are doubled.
+            Self::Cmd => format!("\"{value}{}\"", &value[value.trim_end_matches('\\').len()..]),
+        }
+    }
 }
 
 /// The command that empties the target directory a `--all-cranelift` build with `toolchain` and `args` used. It finds the
 /// compiler, its backend and the workspace as that build did, so it repeats what named them. For a directory that is not
 /// `tagged` with a `CACHEDIR.TAG`, `CARGO_TARGET_DIR` names it: cargo refuses to clean one that `--target-dir` names.
-/// It can be pasted into a shell: its values are quoted where they need it.
-pub(crate) fn clean_command(toolchain: Option<&str>, args: &[OsString], tagged: bool) -> String {
-    let mut out = match target_dir_flag(args) {
-        Some(dir) if !tagged => format!("CARGO_TARGET_DIR={} brrrlift cargo", shell_word(&dir.to_string_lossy())),
-        _ => String::from("brrrlift cargo"),
+/// It can be pasted into `shell`: its values are quoted where they need it. The one with `CARGO_TARGET_DIR` is always a
+/// POSIX shell's: only there does `NAME=value` before a command set a variable.
+pub(crate) fn clean_command(toolchain: Option<&str>, args: &[OsString], tagged: bool, shell: Shell) -> String {
+    let (shell, mut out) = match target_dir_flag(args) {
+        Some(dir) if !tagged => (Shell::Posix, format!("CARGO_TARGET_DIR={} brrrlift cargo", Shell::Posix.word(&dir.to_string_lossy()))),
+        _ => (shell, String::from("brrrlift cargo")),
     };
     if let Some(t) = toolchain {
-        out += &format!(" --toolchain {}", shell_word(t));
+        out += &format!(" --toolchain {}", shell.word(t));
     }
     out += " --all-cranelift clean";
     for name in ["--manifest-path", "--target-dir"].into_iter().filter(|name| tagged || *name != "--target-dir") {
         if let Some((value, _)) = cargo_options(args, name).first() {
-            out += &format!(" {name} {}", shell_word(&value.to_string_lossy()));
+            out += &format!(" {name} {}", shell.word(&value.to_string_lossy()));
         }
     }
     out
@@ -726,29 +753,49 @@ mod tests {
 
     #[test]
     fn the_clean_command_names_the_builds_toolchain_workspace_and_directory() {
-        assert_eq!(clean_command(None, &os(&["build"]), true), "brrrlift cargo --all-cranelift clean");
-        assert_eq!(clean_command(Some("1.99.1"), &os(&["build"]), true), "brrrlift cargo --toolchain 1.99.1 --all-cranelift clean");
+        assert_eq!(clean_command(None, &os(&["build"]), true, Shell::Posix), "brrrlift cargo --all-cranelift clean");
+        assert_eq!(
+            clean_command(Some("1.99.1"), &os(&["build"]), true, Shell::Posix),
+            "brrrlift cargo --toolchain 1.99.1 --all-cranelift clean"
+        );
         let args = os(&["test", "--target-dir=mine", "--manifest-path", "d/Cargo.toml", "--", "--manifest-path", "no"]);
         let tagged = "brrrlift cargo --all-cranelift clean --manifest-path d/Cargo.toml --target-dir mine";
-        assert_eq!(clean_command(None, &args, true), tagged);
+        assert_eq!(clean_command(None, &args, true, Shell::Posix), tagged);
         let untagged = "CARGO_TARGET_DIR=mine brrrlift cargo --all-cranelift clean --manifest-path d/Cargo.toml";
-        assert_eq!(clean_command(None, &args, false), untagged);
-        assert_eq!(clean_command(None, &os(&["build"]), false), "brrrlift cargo --all-cranelift clean", "no flag to replace");
+        assert_eq!(clean_command(None, &args, false, Shell::Posix), untagged);
+        assert_eq!(clean_command(None, &os(&["build"]), false, Shell::Posix), "brrrlift cargo --all-cranelift clean", "no flag to replace");
     }
 
     #[test]
     fn the_clean_command_is_quoted_for_a_shell_where_it_needs_it() {
         let args = os(&["build", "--target-dir", "my dir", "--manifest-path=it's/Cargo.toml"]);
         let tagged = r"brrrlift cargo --all-cranelift clean --manifest-path 'it'\''s/Cargo.toml' --target-dir 'my dir'";
-        assert_eq!(clean_command(None, &args, true), tagged);
+        assert_eq!(clean_command(None, &args, true, Shell::Posix), tagged);
         let untagged = r"CARGO_TARGET_DIR='my dir' brrrlift cargo --all-cranelift clean --manifest-path 'it'\''s/Cargo.toml'";
-        assert_eq!(clean_command(None, &args, false), untagged);
+        assert_eq!(clean_command(None, &args, false, Shell::Posix), untagged);
         for plain in ["/a/b-c_d.e", "1.99.1", "a+b=c:d,e@f%g"] {
-            assert_eq!(shell_word(plain), plain);
+            assert_eq!(Shell::Posix.word(plain), plain);
         }
         for quoted in ["", "~/a", "$HOME", "a;b", "a*", "a\\b", "a\nb", "`a`", "#a", "\u{e9}"] {
-            assert_eq!(shell_word(quoted), format!("'{quoted}'"));
+            assert_eq!(Shell::Posix.word(quoted), format!("'{quoted}'"));
         }
+    }
+
+    #[test]
+    fn the_clean_command_is_quoted_for_cmd_on_windows() {
+        let args = os(&["build", "--target-dir", r"C:\out", "--manifest-path", r"C:\my ws\Cargo.toml"]);
+        let tagged = r#"brrrlift cargo --all-cranelift clean --manifest-path "C:\my ws\Cargo.toml" --target-dir C:\out"#;
+        assert_eq!(clean_command(None, &args, true, Shell::Cmd), tagged);
+        // `NAME=value` before a command is for a POSIX shell only, so all of that one is quoted for it.
+        let untagged = r"CARGO_TARGET_DIR='C:\out' brrrlift cargo --all-cranelift clean --manifest-path 'C:\my ws\Cargo.toml'";
+        assert_eq!(clean_command(None, &args, false, Shell::Cmd), untagged);
+        for plain in [r"C:\a\b-c_d.e", r"C:\out\", "1.99.1", "a/b+c"] {
+            assert_eq!(Shell::Cmd.word(plain), plain);
+        }
+        for quoted in ["", "my dir", "it's", "a&b", "a^b", "a,b", "a%b", r"a b\c", "\u{e9}"] {
+            assert_eq!(Shell::Cmd.word(quoted), format!("\"{quoted}\""));
+        }
+        assert_eq!(Shell::Cmd.word(r"C:\my dir\"), r#""C:\my dir\\""#, "the closing quote stays one");
     }
 
     #[test]
