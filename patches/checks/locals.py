@@ -4,6 +4,7 @@ debugger must say that there is none.
 
   locals.py stops <locals.rs> <llvm transcript> <clif transcript>   also what the comments in locals.rs ask for
   locals.py steps <locals.rs> <llvm transcript> <clif transcript>   lines stepped through, where both stop at them
+  locals.py addresses <locals.rs> <llvm transcript> <clif transcript>   where captured variables without a size are
 """
 
 import difflib
@@ -139,8 +140,37 @@ def steps(llvm, clif, result):
     return both
 
 
+def addresses(source, llvm, clif):
+    """A `str` is only an address to gdb, and a `dyn` nothing to either debugger, so that the values are the same says
+    little about them. Here the variable's address must be the one the program passed to `is_at`."""
+    calls = len(re.findall(r"^\s+is_at\(", open(source).read(), re.MULTILINE))
+    errors = []
+    for build, path in (("LLVM", llvm), ("the backend", clif)):
+        found, marker = [], None
+        with open(path, errors="replace") as transcript:
+            for line in transcript:
+                if line.startswith(("==passed ", "==shown ")):
+                    marker = line.split()
+                    found.append([*marker, None])
+                elif line.startswith("==end"):
+                    marker = None
+                elif marker and found[-1][2] is None and (address := re.search(r"\b0x[0-9a-f]+", line)):
+                    found[-1][2] = int(address[0], 16)
+        if calls == 0 or len(found) != 2 * calls:
+            errors.append(f"{len(found) / 2:g} addresses on {build}, {calls} calls of `is_at`")
+        for number, ((_, name, passed), (_, _, shown)) in enumerate(zip(found[::2], found[1::2]), 1):
+            if not passed or passed != shown:
+                errors.append(f"call {number} of `is_at`: `{name}` is at {passed and hex(passed)}, {build} has {shown and hex(shown)}")
+    for error in errors:
+        print(f"::error::{error}")
+    print(f"addresses: {calls} captured variables, {len(errors)} errors")
+    return bool(errors)
+
+
 def main():
     mode, source, llvm, clif = sys.argv[1:]
+    if mode == "addresses":
+        sys.exit(addresses(source, llvm, clif))
     llvm, clif = read(llvm), read(clif)
     result = Comparison()
     if mode == "stops":
