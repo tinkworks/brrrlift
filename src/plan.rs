@@ -357,7 +357,8 @@ impl Shell {
             c.is_ascii_alphanumeric()
                 || match self {
                     Self::Posix => "/._-+=:,@%".contains(c),
-                    Self::Cmd => r"\/._-+:".contains(c),
+                    // Not `\`: in double quotes, Git Bash reads a path as `cmd.exe` does.
+                    Self::Cmd => "/._-+:".contains(c),
                 }
         };
         if !value.is_empty() && value.chars().all(plain) {
@@ -784,18 +785,20 @@ mod tests {
     #[test]
     fn the_clean_command_is_quoted_for_cmd_on_windows() {
         let args = os(&["build", "--target-dir", r"C:\out", "--manifest-path", r"C:\my ws\Cargo.toml"]);
-        let tagged = r#"brrrlift cargo --all-cranelift clean --manifest-path "C:\my ws\Cargo.toml" --target-dir C:\out"#;
+        let tagged = r#"brrrlift cargo --all-cranelift clean --manifest-path "C:\my ws\Cargo.toml" --target-dir "C:\out""#;
         assert_eq!(clean_command(None, &args, true, Shell::Cmd), tagged);
         // `NAME=value` before a command is for a POSIX shell only, so all of that one is quoted for it.
         let untagged = r"CARGO_TARGET_DIR='C:\out' brrrlift cargo --all-cranelift clean --manifest-path 'C:\my ws\Cargo.toml'";
         assert_eq!(clean_command(None, &args, false, Shell::Cmd), untagged);
-        for plain in [r"C:\a\b-c_d.e", r"C:\out\", "1.99.1", "a/b+c"] {
+        for plain in ["C:/a/b-c_d.e", "1.99.1", "a/b+c"] {
             assert_eq!(Shell::Cmd.word(plain), plain);
         }
-        for quoted in ["", "my dir", "it's", "a&b", "a^b", "a,b", "a%b", r"a b\c", "\u{e9}"] {
+        for quoted in ["", "my dir", "it's", "a&b", "a^b", "a,b", "a%b", r"a b\c", r"C:\a\b-c_d.e", "\u{e9}"] {
             assert_eq!(Shell::Cmd.word(quoted), format!("\"{quoted}\""));
         }
-        assert_eq!(Shell::Cmd.word(r"C:\my dir\"), r#""C:\my dir\\""#, "the closing quote stays one");
+        for (ends_in_backslash, quoted) in [(r"C:\my dir\", r#""C:\my dir\\""#), (r"C:\out\", r#""C:\out\\""#)] {
+            assert_eq!(Shell::Cmd.word(ends_in_backslash), quoted, "the closing quote stays one");
+        }
     }
 
     #[test]
