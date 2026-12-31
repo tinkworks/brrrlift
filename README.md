@@ -207,7 +207,8 @@ answers cargo, which is part of every crate's fingerprint; the same bytes instal
   `CARGO_TARGET_DIR=DIR brrrlift cargo --all-cranelift clean`, which works there, and removes every other file in the
   directory too. That line is for a POSIX shell, on Windows too (Git Bash). In `cmd.exe`, run `set "CARGO_TARGET_DIR=DIR"`
   first, then the rest of the line, with double quotes for single ones; the variable stays set in that window. The
-  command brrrlift names for any other directory is quoted for `cmd.exe` on Windows.
+  command brrrlift names for any other directory is quoted for `cmd.exe` on Windows; Git Bash reads a path like `"C:\out"`
+  in it the same, but not one that starts with `\\` (a network share).
 - With a beta compiler and a backend built here again at the same path, every crate is compiled again, but rustc may take
   parts from the old backend's incremental files: remove `target/brrrlift/debug/incremental`, or set `CARGO_INCREMENTAL=0`.
 
